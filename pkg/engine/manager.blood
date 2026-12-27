@@ -203,26 +203,42 @@ pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
     st.push_log("checked: $name")
 }
 
-/// Torrents finished in the incomplete folder: (id, layout, final save path).
+/// A torrent whose files should move to its save path: (id, layout, destination). The first
+/// call for a torrent only stops its disk work; the move is handed out once no piece is
+/// still being written.
 pub fn claim_move(mut st: Session) -> Option<(u64, storage.Layout, str)> {
     for t in mut st.torrents {
         if !t.move_pending || t.remove > 0 { continue }
+        let .Some(l) = t.layout else { t.move_pending = false; continue }
+        if l.root == t.save_path { t.move_pending = false; t.in_temp = false; continue }
+        if !t.moving { t.moving = true; continue }
+        if !t.writing.is_empty() || t.state == .Checking { continue }
         t.move_pending = false
-        let .Some(l) = t.layout else { continue }
         return .Some((t.id, l.clone(), t.save_path.clone()))
     }
     .None
 }
 
-pub fn finish_move(mut st: Session, tid: u64, move l: storage.Layout, ok: bool) {
+/// `why` is empty when the move worked, else the reason it did not.
+pub fn finish_move(mut st: Session, tid: u64, move l: storage.Layout, why: str) {
     let .Some(ti) = st.find_id(tid) else { return }
     let name = st.torrents[ti].name.clone()
-    if ok {
-        st.torrents[ti].layout = .Some(move l)
+    st.torrents[ti].moving = false
+    st.torrents[ti].dirty = true
+    if why.is_empty() {
+        // keep any priority changes made while the files were moving
+        let nl = move l
+        if st.torrents[ti].layout is .Some(cur) { if cur.priority.len() == nl.priority.len() { nl.priority = cur.priority.clone() } }
+        st.torrents[ti].layout = .Some(move nl)
         st.torrents[ti].in_temp = false
-        st.torrents[ti].dirty = true
-        st.push_log("moved to save path: $name")
-    } else {
-        st.push_log("error: could not move $name out of the incomplete folder")
+        st.push_log("moved to ${st.torrents[ti].save_path}: $name")
+        return
     }
+    if st.torrents[ti].in_temp {
+        st.push_log("error: could not move $name out of the incomplete folder: $why")
+        return
+    }
+    // a relocation that failed: the files are where they were, so the save path goes back too
+    if st.torrents[ti].layout is .Some(cur) { st.torrents[ti].save_path = cur.root.clone() }
+    st.push_log("error: could not move $name: $why")
 }

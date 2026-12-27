@@ -227,8 +227,10 @@ pub struct TorrentRec {
     /// for measuring transfer speed without startup and shutdown time.
     pub first_block_ns: u64 = 0,
     pub last_verified_ns: u64 = 0,
-    /// Finished while in temp; the manager worker moves files to `save_path`.
+    /// The files should move to `save_path`: finished in the incomplete folder, or relocated.
     pub move_pending: bool = false,
+    /// The manager is moving the files; no disk reads or writes start until it is done.
+    pub moving: bool = false,
 }
 
 pub struct Session {

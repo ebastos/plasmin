@@ -220,22 +220,16 @@ priv fn set_layout_prio(mut t: TorrentRec, f: u64, prio: u8) {
     }
 }
 
-pub fn set_location(mut st: Session, hashes: str, path: str) needs { std.sys.Fs } {
+/// Sets a new save path. The manager worker moves the files, outside the session lock.
+pub fn set_location(mut st: Session, hashes: str, path: str) {
+    if path.is_empty() { return }
     for i in select(st, hashes) {
         st.torrents[i].save_path = path.clone()
+        st.torrents[i].dirty = true
         // still in the incomplete folder: files move to the new save path on completion
-        if st.torrents[i].in_temp { st.torrents[i].dirty = true; continue }
-        relocate(mut st.torrents[i], path)
+        if st.torrents[i].in_temp { continue }
+        if st.torrents[i].layout.is_some() { st.torrents[i].move_pending = true }
     }
-}
-
-priv fn relocate(mut t: TorrentRec, path: str) needs { std.sys.Fs } {
-    if t.layout is .Some(l) {
-        let nl = l.clone()
-        nl.move_to(path) ?? ()
-        t.layout = .Some(move nl)
-    }
-    t.dirty = true
 }
 
 pub fn rename(mut st: Session, hash: str, name: str) {

@@ -37,15 +37,20 @@ test "write read verify" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
+        let files = std.sync.Shared.new_mutex(Files {})
+        defer {
+            close_all(files)
+            std.sync.Shared.release_mutex(move files)
+        }
         let data = std.bytes.of_str("abcdefgh")
         let info = two_file_info(data)?
         let l = Layout.new(info, dir.path())
-        let before = l.check_all(info)
+        let before = l.check_all(files, info)
         assert !before[0] && !before[1]
-        l.write(0, data.view_of()[0..4])?
-        l.write(4, data.view_of()[4..8])?
-        assert l.read(1, 5)? == std.bytes.of_str("bcdef")
-        let after = l.check_all(info)
+        l.write(files, 0, data.view_of()[0..4])?
+        l.write(files, 4, data.view_of()[4..8])?
+        assert l.read(files, 1, 5)? == std.bytes.of_str("bcdef")
+        let after = l.check_all(files, info)
         assert after[0] && after[1]
     }
 }
@@ -69,6 +74,11 @@ test "writes refuse a symlink in place of a file, reads follow it" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
+        let files = std.sync.Shared.new_mutex(Files {})
+        defer {
+            close_all(files)
+            std.sync.Shared.release_mutex(move files)
+        }
         let data = std.bytes.of_str("abcdefgh")
         let info = two_file_info(data)?
         let l = Layout.new(info, dir.path())
@@ -77,11 +87,11 @@ test "writes refuse a symlink in place of a file, reads follow it" {
         std.sys.Fs.write(outside, std.bytes.of_str("XYZ"))?
         std.sys.Fs.make_dir_all(std.path.join(dir.path(), "t"))?
         std.sys.Fs.symlink(outside, l.paths[0])?
-        let r = try l.write(0, data.view_of()[0..4])
+        let r = try l.write(files, 0, data.view_of()[0..4])
         assert r.is_err()
         assert std.sys.Fs.read(outside)? == std.bytes.of_str("XYZ")
         // linked data can still be read for seeding
-        assert l.read(0, 3)? == std.bytes.of_str("XYZ")
+        assert l.read(files, 0, 3)? == std.bytes.of_str("XYZ")
     }
 }
 
@@ -89,16 +99,101 @@ test "missing files read as zeros around the data that exists" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
+        let files = std.sync.Shared.new_mutex(Files {})
+        defer {
+            close_all(files)
+            std.sync.Shared.release_mutex(move files)
+        }
         let data = std.bytes.of_str("abcdefgh")
         let info = two_file_info(data)?
         let l = Layout.new(info, dir.path())
         // only the second file (torrent bytes 3..8) exists
-        l.write(4, data.view_of()[4..8])?
-        assert l.read(0, 8)? == [0, 0, 0, 0, 'e', 'f', 'g', 'h']
-        assert l.read(2, 3)? == [0, 0, 'e']
-        // only the first file exists
+        l.write(files, 4, data.view_of()[4..8])?
+        assert l.read(files, 0, 8)? == [0, 0, 0, 0, 'e', 'f', 'g', 'h']
+        assert l.read(files, 2, 3)? == [0, 0, 'e']
+        // only the first file exists (cached handles go first, as before any delete)
+        assert release_paths(files, l.paths) == 0
         std.sys.Fs.remove(l.paths[1])?
-        l.write(0, data.view_of()[0..3])?
-        assert l.read(0, 8)? == ['a', 'b', 'c', 0, 0, 0, 0, 0]
+        l.write(files, 0, data.view_of()[0..3])?
+        assert l.read(files, 0, 8)? == ['a', 'b', 'c', 0, 0, 0, 0, 0]
+    }
+}
+
+test "handles are reused, capped, and closed before a move" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let files = std.sync.Shared.new_mutex(Files { cap: 2 })
+        defer {
+            close_all(files)
+            std.sync.Shared.release_mutex(move files)
+        }
+        let a = std.path.join(dir.path(), "a")
+        let b = std.path.join(dir.path(), "sub/b")
+        let c = std.path.join(dir.path(), "c")
+        // the same file gives the same handle, and a write handle also serves reads
+        let h1 = pin(files, a, true, 100)?
+        let h2 = pin(files, a, false, 0)?
+        assert h1 == h2
+        assert std.sys.Fs.stat(a)?.len == 100
+        unpin(files, h1)
+        unpin(files, h2)
+        // folders are made on demand; idle handles above the cap are closed, oldest first
+        let h3 = pin(files, b, true, 0)?
+        unpin(files, h3)
+        let h4 = pin(files, c, true, 0)?
+        unpin(files, h4)
+        let open = std.sync.Shared.with_mutex(files, { f => f.handles.len() })
+        assert open == 2
+        let kept = std.sync.Shared.with_mutex(files, { f => f.handles.find_index({ h => h.path == a }).is_some() })
+        assert !kept
+        // a handle in use survives release_paths until its user is done
+        let h5 = pin(files, c, false, 0)?
+        assert release_paths(files, [c.clone(), b.clone()]) == 1
+        let left = std.sync.Shared.with_mutex(files, { f => f.handles.len() })
+        assert left == 1
+        // and nobody new is handed the doomed handle
+        let h6 = pin(files, c, false, 0)?
+        assert h6 != h5
+        unpin(files, h5)
+        unpin(files, h6)
+        assert release_paths(files, [c.clone()]) == 0
+        let none = std.sync.Shared.with_mutex(files, { f => f.handles.len() })
+        assert none == 0
+    }
+}
+
+test "move_to puts every file back when one cannot be moved" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let files = std.sync.Shared.new_mutex(Files {})
+        defer {
+            close_all(files)
+            std.sync.Shared.release_mutex(move files)
+        }
+        let data = std.bytes.of_str("abcdefgh")
+        let info = two_file_info(data)?
+        let from = std.path.join(dir.path(), "from")
+        let to = std.path.join(dir.path(), "to")
+        let l = Layout.new(info, from)
+        l.write(files, 0, data)?
+        assert release_paths(files, l.paths) == 0
+        // "to/t/sub" exists as a file, so "to/t/sub/b" cannot be created
+        std.sys.Fs.make_dir_all(std.path.join(to, "t"))?
+        std.sys.Fs.write(std.path.join(to, "t/sub"), std.bytes.of_str("x"))?
+        let before = l.paths.clone()
+        let r = try l.move_to(to)
+        assert r.is_err()
+        assert l.root == from && l.paths == before
+        assert l.read(files, 0, 8)? == data
+        assert !(std.sys.Fs.exists(std.path.join(to, "t/a"))?)
+        // with the obstacle gone the move goes through
+        assert release_paths(files, l.paths) == 0
+        std.sys.Fs.remove(std.path.join(to, "t/sub"))?
+        l.move_to(to)?
+        assert l.root == to
+        assert l.read(files, 0, 8)? == data
+        assert !(std.sys.Fs.exists(before[0])?)
     }
 }

@@ -222,3 +222,40 @@ test "a block of the wrong size is handed back" {
     assert t.jobs[0].blocks[0] == 0
     assert t.jobs[0].received == 0
 }
+
+test "a new location is moved by the manager, with disk work stopped first" {
+    let st = Session { settings: Settings { save_path: "/tmp/a" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(1000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    set_location(mut st, h, "/tmp/b")
+    assert st.torrents[i].save_path == "/tmp/b"
+    assert st.torrents[i].move_pending
+    // the layout still points at the old place until the files have moved
+    if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/a" } else { assert false }
+    // first claim only stops disk work; a piece being written holds the move back
+    st.torrents[i].writing.push(0)
+    assert claim_move(mut st).is_none()
+    assert st.torrents[i].moving
+    assert claim_move(mut st).is_none()
+    st.torrents[i].writing.clear()
+    let job = claim_move(mut st)
+    let .Some(j) = move job else { assert false; return }
+    assert j.2 == "/tmp/b"
+    assert claim_move(mut st).is_none()
+    // a failed move leaves the torrent where it was
+    finish_move(mut st, j.0, j.1.clone(), "disk full")
+    assert !st.torrents[i].moving
+    assert st.torrents[i].save_path == "/tmp/a"
+    if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/a" } else { assert false }
+    // and one that works switches the layout
+    set_location(mut st, h, "/tmp/b")
+    let _ = claim_move(mut st)
+    let again = claim_move(mut st)
+    let .Some(k) = move again else { assert false; return }
+    let nl = k.1.clone()
+    nl.root = "/tmp/b"
+    finish_move(mut st, k.0, move nl, "")
+    assert !st.torrents[i].moving
+    if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/b" } else { assert false }
+}

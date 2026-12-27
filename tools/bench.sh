@@ -95,6 +95,9 @@ run=1
 while [ "$run" -le "$RUNS" ]; do
   rm -rf "$D/leech" "$D/state/leech"
   mkdir -p "$D/leech"
+  # let the previous run's writes and its delete reach the disk, or they slow this run down
+  sync
+  sleep 1
   TIMEFORMAT='%U %S'
   ( { time "$B" download "$magnet" -o "$D/leech" --no-dht --port "$BASE" --state "$D/state/leech" > "$D/leech.log" 2>&1; } 2> "$D/time.txt" ) &
   lp=$!

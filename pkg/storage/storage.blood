@@ -88,51 +88,223 @@ pub fn Layout.piece_priority(l: Layout, index: u64) -> u8 {
     p
 }
 
-/// Writes `data` at torrent offset `offset`. Padding files are never written.
-/// A symlink where a file should be is refused, not followed: the data would otherwise
-/// land on whatever the link points to. Reads still follow links, so linked data can be seeded.
-pub fn Layout.write(l: Layout, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for s in l.spans(offset, data.len()) {
+/// One contiguous run of torrent bytes inside one file, with everything needed to read or
+/// write it. A worker takes these for the piece at hand instead of copying the whole layout.
+pub struct Part { pub path: str, pub file_offset: u64, pub len: u64, pub buf_offset: u64, pub file_len: u64 }
+
+/// The parts covering torrent bytes [offset, offset+len). Padding files are left out: they are
+/// never written and always read as zeros.
+pub fn Layout.parts(l: Layout, offset: u64, len: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for s in l.spans(offset, len) {
         if l.pads[s.file] { continue }
-        let path = l.paths[s.file]
-        let dir = std.path.parent(path) ?? l.root.clone()
-        std.sys.Fs.make_dir_all(dir)?
-        let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let at: u64 = 0
-        while at < s.len {
-            let n = std.sys.Fs.write_at(fd, s.file_offset + at, data[s.buf_offset + at..s.buf_offset + s.len])?
-            if n == 0 { break }
-            at += n
-        }
+        out.push(Part { path: l.paths[s.file].clone(), file_offset: s.file_offset, len: s.len, buf_offset: s.buf_offset, file_len: l.lengths[s.file] })
+    }
+    move out
+}
+
+/// An open file kept for reuse.
+pub struct Handle {
+    pub path: str,
+    pub raw: i32,
+    pub write: bool,
+    /// Workers using the handle right now. It is never closed while this is above zero.
+    pub pins: u64 = 0,
+    pub used: u64 = 0,
+    /// Close when the last user is done: the file is about to be moved or deleted.
+    pub doomed: bool = false,
+}
+
+/// Open file handles shared by all workers, so a piece does not open and close its file.
+/// Handles are plain descriptor numbers; reads and writes are positional, so any number of
+/// workers can use one handle at once. At most `cap` idle handles stay open.
+pub struct Files { pub handles: Vec<Handle> = [], pub clock: u64 = 0, pub cap: u64 = 64 }
+
+priv fn close_raw(raw: i32) needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Pins a cached handle for `path`, if one fits. A write handle also serves reads.
+priv fn Files.take(mut f: Files, path: str, write: bool) -> Option<i32> {
+    f.clock += 1
+    let now = f.clock
+    for h in mut f.handles {
+        if h.doomed || h.path != path || (write && !h.write) { continue }
+        h.pins += 1
+        h.used = now
+        return .Some(h.raw)
+    }
+    .None
+}
+
+/// Registers a freshly opened handle, pinned. Returns the handle to use and those to close:
+/// ours when another worker registered the same file first, and the least recently used idle
+/// handles above the cap.
+priv fn Files.adopt(mut f: Files, path: str, write: bool, raw: i32) -> (i32, Vec<i32>) {
+    let close: Vec<i32> = []
+    if f.take(path, write) is .Some(theirs) {
+        close.push(raw)
+        return (theirs, move close)
+    }
+    f.handles.push(Handle { path: path.clone(), raw, write, pins: 1, used: f.clock })
+    while f.handles.len() > f.cap {
+        let victim: i32 = -1
+        let oldest: u64 = std.u64.MAX
+        for h in f.handles { if h.pins == 0 && h.used < oldest { oldest = h.used; victim = h.raw } }
+        if victim < 0 { break }
+        close.push(victim)
+        f.handles.retain { h => h.raw != victim }
+    }
+    (raw, move close)
+}
+
+/// Releases one pin. Returns the handle when it must now be closed.
+priv fn Files.drop_pin(mut f: Files, raw: i32) -> Option<i32> {
+    for h in mut f.handles {
+        if h.raw != raw { continue }
+        if h.pins > 0 { h.pins -= 1 }
+        if !(h.doomed && h.pins == 0) { return .None }
+    }
+    let before = f.handles.len()
+    f.handles.retain { h => !(h.raw == raw && h.doomed && h.pins == 0) }
+    if f.handles.len() < before { .Some(raw) } else { .None }
+}
+
+/// Takes the idle handles among `paths` out for closing and marks the busy ones to close on
+/// release. Returns the handles to close now and how many are still busy.
+priv fn Files.doom(mut f: Files, paths: [str]) -> (Vec<i32>, u64) {
+    let close: Vec<i32> = []
+    if f.handles.is_empty() { return (move close, 0) }
+    let open: Set<str> = Set.new()
+    for h in f.handles { open.insert(h.path.clone()) }
+    let hit: Set<str> = Set.new()
+    for p in paths { if open.contains(p) { hit.insert(p.clone()) } }
+    if hit.is_empty() { return (move close, 0) }
+    let busy: u64 = 0
+    for h in mut f.handles {
+        if !hit.contains(h.path) { continue }
+        h.doomed = true
+        if h.pins == 0 { close.push(h.raw) } else { busy += 1 }
+    }
+    f.handles.retain { h => !(h.doomed && h.pins == 0) }
+    (move close, busy)
+}
+
+/// Pins an open handle for `path`, opening the file if none is cached. Every `pin` needs one
+/// `unpin`. A file opened for writing gets its folders created and is sized to `size` at once,
+/// so unwritten ranges read as zeros and the filesystem can lay the file out in one go.
+/// A symlink where a file should be written is refused, not followed: the data would land
+/// on whatever the link points to. Reads follow links, so linked data can be seeded.
+pub fn pin(files: std.sync.Shared<std.sync.Mutex<Files>>, path: str, write: bool, size: u64) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hit = std.sync.Shared.with_mutex(files, { mut f => f.take(path, write) })
+    if hit is .Some(raw) { return raw }
+    if write {
+        if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    }
+    let fd = std.sys.Fs.open(path, if write { .ReadWriteCreateNoFollow } else { .Read })?
+    if write && size > 0 {
+        let cur: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        let short = if cur is .Some(st) { st.len < size } else { false }
+        if short { std.sys.Fs.truncate(fd, size) ?? () }
+    }
+    let raw = std.os.into_raw(move fd)
+    let r = std.sync.Shared.with_mutex(files, { mut f => f.adopt(path, write, raw) })
+    for c in r.1 { close_raw(c) }
+    r.0
+}
+
+pub fn unpin(files: std.sync.Shared<std.sync.Mutex<Files>>, raw: i32) needs { std.sys.Fs } {
+    let gone = std.sync.Shared.with_mutex(files, { mut f => f.drop_pin(raw) })
+    if gone is .Some(c) { close_raw(c) }
+}
+
+/// Closes the cached handles for `paths` before the files are moved or deleted. Returns how
+/// many are still in use; those close when their user is done, so call again until it is 0.
+pub fn release_paths(files: std.sync.Shared<std.sync.Mutex<Files>>, paths: [str]) -> u64 needs { std.sys.Fs } {
+    let r = std.sync.Shared.with_mutex(files, { mut f => f.doom(paths) })
+    for c in r.0 { close_raw(c) }
+    r.1
+}
+
+/// Closes every handle. Only for shutdown, once no worker is left to use them.
+pub fn close_all(files: std.sync.Shared<std.sync.Mutex<Files>>) needs { std.sys.Fs } {
+    let all = std.sync.Shared.with_mutex(files, { mut f => std.mem.take(mut f.handles) })
+    for h in all { close_raw(h.raw) }
+}
+
+priv fn write_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, data[done..data.len()])?
+        // a write that makes no progress must not pass for success
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        done += n
     }
 }
 
-/// Reads torrent bytes [offset, offset+len). Missing files or padding read as zeros.
-pub fn Layout.read(l: Layout, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out = std.bytes.Bytes.with_capacity(len)
-    for s in l.spans(offset, len) {
-        if l.pads[s.file] { continue }
-        let path = l.paths[s.file]
-        if !(std.sys.Fs.exists(path) ?? false) { continue }
-        // spans come in order; anything skipped or short before this one reads as zeros
-        if out.len() < s.buf_offset { out.resize(s.buf_offset, 0) }
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        loop (got: u64 = 0) {
-            if got >= s.len { break }
-            let n = std.sys.Fs.read_at(fd, s.file_offset + got, s.len - got, mut out)?
-            if n == 0 { break }
-            continue(got + n)
+/// Writes `data` to the files behind `parts` (as given by `Layout.parts` for the same range).
+pub fn write_parts(files: std.sync.Shared<std.sync.Mutex<Files>>, parts: [Part], data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in parts {
+        let raw = pin(files, p.path, true, p.file_len)?
+        let fd = std.os.from_raw(raw)
+        let r = try write_all(fd, p.file_offset, data[p.buf_offset..p.buf_offset + p.len])
+        let _ = std.os.into_raw(move fd)
+        unpin(files, raw)
+        if r is .Err(e) { fail e.with_path(p.path) }
+    }
+}
+
+/// Appends up to `want` bytes at file offset `at` to `out`. Returns how many arrived.
+priv fn read_some(fd: std.os.Fd, at: u64, want: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got: u64 = 0
+    while got < want {
+        let n = std.sys.Fs.read_at(fd, at + got, want - got, mut out)?
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+/// Reads `len` bytes described by `parts` into `out`, replacing its contents; the buffer can
+/// be reused from piece to piece. Without `strict`, a missing or short file reads as zeros,
+/// which is right for hash checks. With it, that is an error, which is right for serving
+/// peers: they must never be sent filler.
+pub fn read_parts_into(files: std.sync.Shared<std.sync.Mutex<Files>>, parts: [Part], len: u64, strict: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    for p in parts {
+        // parts come in order; anything skipped or short before this one reads as zeros
+        if out.len() < p.buf_offset { out.resize(p.buf_offset, 0) }
+        let pinned = try pin(files, p.path, false, 0)
+        let raw = match pinned {
+            .Ok(r) => r,
+            .Err(e) => {
+                if strict || !(e.kind is .NotFound) { fail e }
+                continue
+            }
+        }
+        let fd = std.os.from_raw(raw)
+        let r = try read_some(fd, p.file_offset, p.len, mut out)
+        let _ = std.os.into_raw(move fd)
+        unpin(files, raw)
+        match r {
+            .Ok(got) => { if strict && got < p.len { fail std.sys.IoError { kind: .UnexpectedEof, path: p.path.clone() } } }
+            .Err(e) => fail e.with_path(p.path),
         }
     }
     if out.len() < len { out.resize(len, 0) }
-    std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn Layout.verify_piece(l: Layout, info: metainfo.Info, index: u64) -> bool needs { std.sys.Fs } {
-    let data = l.read(l.piece_offset(index), l.piece_len(index)) catch { _ => return false }
-    piece_matches(info, index, data)
+/// Writes `data` at torrent offset `offset`. Padding files are never written.
+pub fn Layout.write(l: Layout, files: std.sync.Shared<std.sync.Mutex<Files>>, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_parts(files, l.parts(offset, data.len()), data)?
+}
+
+/// Reads torrent bytes [offset, offset+len). Missing files or padding read as zeros.
+pub fn Layout.read(l: Layout, files: std.sync.Shared<std.sync.Mutex<Files>>, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    read_parts_into(files, l.parts(offset, len), len, false, mut out)?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn piece_matches(info: metainfo.Info, index: u64, data: [u8]) -> bool {
@@ -142,10 +314,15 @@ pub fn piece_matches(info: metainfo.Info, index: u64, data: [u8]) -> bool {
     true
 }
 
-/// Full recheck: which pieces on disk already match their hashes.
-pub fn Layout.check_all(l: Layout, info: metainfo.Info) -> Vec<bool> needs { std.sys.Fs } {
+/// Full recheck: which pieces on disk already match their hashes. One buffer serves every piece.
+pub fn Layout.check_all(l: Layout, files: std.sync.Shared<std.sync.Mutex<Files>>, info: metainfo.Info) -> Vec<bool> needs { std.sys.Fs } {
     let out: Vec<bool> = []
-    for i in 0..info.piece_count() { out.push(l.verify_piece(info, i)) }
+    let buf = std.bytes.Bytes.with_capacity(l.piece_length)
+    for i in 0..info.piece_count() {
+        let len = l.piece_len(i)
+        let r = try read_parts_into(files, l.parts(l.piece_offset(i), len), len, false, mut buf)
+        out.push(r.is_ok() && piece_matches(info, i, buf.view_of()))
+    }
     move out
 }
 
@@ -154,22 +331,43 @@ pub fn Layout.delete_files(l: Layout) needs { std.sys.Fs } {
     for p in l.paths { std.sys.Fs.remove(p) ?? () }
 }
 
-/// Moves the files to a new save directory.
-pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for i in 0..l.paths.len() {
-        let rel = std.path.relative(l.root, l.paths[i])
-        let dst = std.path.join(new_root, rel)
-        if std.sys.Fs.exists(l.paths[i])? {
-            std.sys.Fs.make_dir_all(std.path.parent(dst) ?? new_root.clone())?
-            // rename fails across filesystems; copy then delete in that case
-            let r = try std.sys.Fs.rename(l.paths[i], dst)
-            if r.is_err() {
-                copy_file(l.paths[i], dst, l.lengths[i])?
-                std.sys.Fs.remove(l.paths[i]) ?? ()
-            }
-        }
-        l.paths[i] = move dst
+/// Moves one file, creating the destination folder. Falls back to copy and delete when a
+/// rename is not possible (another filesystem).
+priv fn move_file(src: str, dst: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(dst)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let r = try std.sys.Fs.rename(src, dst)
+    if r.is_ok() { return }
+    let copied = try copy_file(src, dst, len)
+    if copied is .Err(e) {
+        // never leave half a copy behind as if it were the file
+        std.sys.Fs.remove(dst) ?? ()
+        fail e
     }
+    std.sys.Fs.remove(src) ?? ()
+}
+
+/// Moves the files to a new save directory. All or nothing: if one file cannot be moved,
+/// those already moved are put back and the layout is left as it was.
+pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moved: Vec<(u64, str)> = []
+    let failure: Option<std.sys.IoError> = .None
+    for i in 0..l.paths.len() {
+        let dst = std.path.join(new_root, std.path.relative(l.root, l.paths[i]))
+        let there: Option<bool> = try std.sys.Fs.exists(l.paths[i])
+        if (there ?? false) && dst != l.paths[i] {
+            let r = try move_file(l.paths[i], dst, l.lengths[i])
+            if r is .Err(e) { failure = .Some(e.with_path(l.paths[i])); break }
+        }
+        moved.push((i, move dst))
+    }
+    if failure is .Some(e) {
+        for m in moved {
+            let back = try move_file(m.1, l.paths[m.0], l.lengths[m.0])
+            let _ = back
+        }
+        fail e
+    }
+    for m in move moved { l.paths[m.0] = move m.1 }
     l.root = new_root.clone()
 }
 
@@ -179,19 +377,13 @@ pub fn copy_file(src: str, dst: str, len: u64) needs { std.sys.Fs } fails { std.
     defer std.sys.Fs.close_quiet(move fi)
     let fo = std.sys.Fs.open(dst, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move fo)
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(len, 4194304))
     let at: u64 = 0
     while at < len {
-        let want = std.num.min(len - at, 4194304)
-        let buf = std.bytes.Bytes.with_capacity(want)
-        let n = std.sys.Fs.read_at(fi, at, want, mut buf)?
-        if n == 0 { break }
-        let v = buf.view_of()
-        let w: u64 = 0
-        while w < n {
-            let k = std.sys.Fs.write_at(fo, at + w, v[w..n])?
-            if k == 0 { break }
-            w += k
-        }
+        buf.clear()
+        let n = std.sys.Fs.read_at(fi, at, std.num.min(len - at, 4194304), mut buf)?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: src.clone() } }
+        write_all(fo, at, buf.view_of())?
         at += n
     }
 }

@@ -3,13 +3,17 @@ namespace engine
 @derive(Show, Eq)
 pub enum PeerError { Closed, Io { detail: str }, Protocol { detail: str }, Rejected }
 
-pub struct Finished { pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub layout: storage.Layout, pub senders: Vec<u64> }
+pub struct Finished { pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub parts: Vec<storage.Part>, pub senders: Vec<u64> }
+
+/// Where one piece lives on disk, for reading it to serve uploads.
+pub struct ReadPlan { pub index: u64, pub len: u64, pub parts: Vec<storage.Part> }
 
 pub struct TickOut {
     pub stop: bool = false,
     pub msgs: Vec<Vec<u8>> = [],
     pub uploads: Vec<BlockReq> = [],
-    pub layout: Option<storage.Layout> = .None,
+    /// One entry per piece that `uploads` reads from.
+    pub plans: Vec<ReadPlan> = [],
     pub throttle_dl: bool = false,
     /// Uploads are still queued after this batch.
     pub more_uploads: bool = false,
@@ -135,7 +139,7 @@ priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
 priv fn ext_msg(id: u8, move payload: Vec<u8>) -> Vec<u8> { wire.encode(.Extended { id, payload }) }
 
 /// Runs one peer connection to completion.
-pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
+pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
     let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
     let buf = std.bytes.Bytes.new()
@@ -154,7 +158,7 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
     let last_data = now_ns()
     // the piece most recently read from disk, to serve consecutive blocks without re-reading
     let cache_index: u64 = std.u64.MAX
-    let cache: Vec<u8> = []
+    let cache = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.with_capacity(1 << 20)
     while true {
         let now = now_ns()
@@ -163,24 +167,25 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
         tx.clear()
         for m in out.msgs { tx.push_bytes(m) }
         let sent_up: u64 = 0
-        if out.layout is .Some(l) {
-            for u in out.uploads {
-                let idx = u.index.to_u64()
-                if idx != cache_index {
-                    let plen = std.num.min(l.piece_length, l.total - idx * l.piece_length)
-                    cache = l.read(idx * l.piece_length, plen) catch { _ => continue }
-                    cache_index = idx
-                }
-                let b = u.begin.to_u64()
-                let e = b + u.length.to_u64()
-                if e > cache.len() { continue }
-                tx.push_u32_be(9 + u.length)
-                tx.push_byte(7)
-                tx.push_u32_be(u.index)
-                tx.push_u32_be(u.begin)
-                tx.push_bytes(cache.view_of()[b..e])
-                sent_up += u.length.to_u64()
+        for u in out.uploads {
+            let idx = u.index.to_u64()
+            if idx != cache_index {
+                cache_index = std.u64.MAX
+                let .Some(k) = out.plans.find_index({ p => p.index == idx }) else { continue }
+                // strict: a file that is missing or short is an error, never zeros sent to a peer
+                let r = try storage.read_parts_into(files, out.plans[k].parts, out.plans[k].len, true, mut cache)
+                if r.is_err() { continue }
+                cache_index = idx
             }
+            let b = u.begin.to_u64()
+            let e = b + u.length.to_u64()
+            if e > cache.len() { continue }
+            tx.push_u32_be(9 + u.length)
+            tx.push_byte(7)
+            tx.push_u32_be(u.index)
+            tx.push_u32_be(u.begin)
+            tx.push_bytes(cache.view_of()[b..e])
+            sent_up += u.length.to_u64()
         }
         if tx.len() > 0 { send_all(fd, tx.view_of())?; last_send = now }
         if sent_up > 0 { std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, sent_up) }) }
@@ -235,8 +240,8 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
         if consumed > 0 { buf.consume(consumed) }
         for f in move finished {
             let ok = sha1_eq(f.data, f.hash)
-            if ok { f.layout.write(f.index * f.layout.piece_length, f.data) catch { e => {
-                std.sync.Shared.with_mutex(s, { mut st => set_error(mut st, hello.tid, "write failed: ${e.kind}") })
+            if ok { storage.write_parts(files, f.parts, f.data) catch { e => {
+                std.sync.Shared.with_mutex(s, { mut st => set_error(mut st, hello.tid, "write failed: ${e.kind.message()} ${e.path}") })
             } } }
             let done_ns = now_ns()
             std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, f.index, ok, f.data.len(), f.senders, done_ns) })
@@ -355,6 +360,8 @@ priv fn tick_peer(mut st: Session, tid: u64, pid: u64, now: u64) -> TickOut {
 priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_global_ok: bool, ul_global_ok: bool, move out: TickOut) -> TickOut {
     let .Some(pi) = t.find_peer(pid) else { out.stop = true; return move out }
     if t.paused || t.remove > 0 || t.peers[pi].kill || t.state == .Checking || t.state == .Error { out.stop = true; return move out }
+    // files are being moved: wait, and start no disk work
+    if t.moving { out.throttle_dl = true; return move out }
     // seed-to-seed connections are useless: both sides have everything
     if t.state == .Seeding && t.peers[pi].connected && (t.peers[pi].has_all || (t.peers[pi].have.len > 0 && t.peers[pi].have.is_complete())) {
         // and do not redial this seed while we are seeding
@@ -468,7 +475,14 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
         let rest = t.peers[pi].uploads.slice(n, total)
         t.peers[pi].uploads = move rest
         out.more_uploads = !t.peers[pi].uploads.is_empty()
-        if t.layout is .Some(l) { out.layout = .Some(l.clone()) }
+        if t.layout is .Some(l) {
+            for u in out.uploads {
+                let idx = u.index.to_u64()
+                if out.plans.find_index({ p => p.index == idx }).is_some() { continue }
+                let len = l.piece_len(idx)
+                out.plans.push(ReadPlan { index: idx, len, parts: l.parts(l.piece_offset(idx), len) })
+            }
+        }
     }
     move out
 }
@@ -512,6 +526,11 @@ priv fn count_download(mut st: Session, ti: u64, n: u64, now: u64) {
 priv fn take_block(mut t: TorrentRec, pi: u64, pid: u64, index: u32, begin: u32, block: [u8]) -> (Option<Finished>, u64) {
     let n = block.len()
     let asked = remove_outstanding(mut t.peers[pi], index, begin)
+    if t.moving {
+        // nothing may complete a piece while the files move: hand the block back for later
+        t.release_block(pid, index, begin)
+        return (.None, n)
+    }
     if asked != 0 && asked.to_u64() != n {
         // not the block we asked for: drop the peer and request the block elsewhere
         t.peers[pi].kill = true
@@ -530,7 +549,8 @@ priv fn take_block(mut t: TorrentRec, pi: u64, pid: u64, index: u32, begin: u32,
     if t.store_block(pid, index, begin, block) is .Some(done) {
         let hash = if t.meta is .Some(meta) { meta.piece_hash(done.0) } else { [] }
         if t.layout is .Some(l) {
-            let fin = Finished { index: done.0, data: move done.1, hash: move hash, layout: l.clone(), senders: move done.2 }
+            let parts = l.parts(l.piece_offset(done.0), done.1.len())
+            let fin = Finished { index: done.0, data: move done.1, hash: move hash, parts: move parts, senders: move done.2 }
             return (.Some(move fin), n)
         }
     }

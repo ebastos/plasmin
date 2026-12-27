@@ -33,7 +33,7 @@ pub fn banned_in(list: str, a: std.sys.SocketAddr) -> bool {
     false
 }
 
-pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !is_shutdown(s) {
         let now = now_ns()
         let job = std.sync.Shared.with_mutex(s, { mut st => claim_outgoing(mut st, now) })
@@ -41,7 +41,7 @@ pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs {
         let fd_r = try std.sys.Net.connect(j.1, .Some(std.os.Timespec { sec: 6, nsec: 0 }))
         match move fd_r {
             .Ok(fd) => {
-                let _ = try run_peer(s, fd, j.0, false, [])
+                let _ = try run_peer(s, files, fd, j.0, false, [])
                 std.sys.Net.close_quiet(move fd)
             }
             .Err(_) => {}
@@ -49,6 +49,7 @@ pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs {
         std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, j.0.tid, j.0.pid) })
     }
     std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
 }
 
 priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.SocketAddr) -> Option<Hello> {
@@ -65,7 +66,7 @@ priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.Socket
     .None
 }
 
-pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !is_shutdown(s) {
         let r = try std.sys.Net.accept(listener)
         let fd = match move r { .Ok(f) => move f, .Err(_) => { sleep_ms(100); continue } }
@@ -79,7 +80,7 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, listene
                 if hello is .Some(h) {
                     let tid = h.tid
                     let pid = h.pid
-                    let _ = try run_peer(s, fd, h.clone(), true, buf.view_of())
+                    let _ = try run_peer(s, files, fd, h.clone(), true, buf.view_of())
                     std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, tid, pid) })
                 }
             }
@@ -87,6 +88,7 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, listene
         std.sys.Net.close_quiet(move fd)
     }
     std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
 }
 
 pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, n: u64) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
@@ -132,14 +134,24 @@ pub fn url_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http
     std.sync.Shared.release_mutex(move s)
 }
 
-pub fn checker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn checker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Fs, std.sys.Clock } {
     while !is_shutdown(s) {
         let job = std.sync.Shared.with_mutex(s, { mut st => claim_check(mut st) })
         let .Some(j) = move job else { sleep_ms(300); continue }
-        let have = j.2.check_all(j.1)
+        let have = j.2.check_all(files, j.1)
         std.sync.Shared.with_mutex(s, { mut st => finish_check(mut st, j.0, have) })
     }
     std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
+}
+
+/// Closes the cached handles of `paths`, waiting up to about five seconds for workers still
+/// using them, so the files can be moved or deleted (an open handle blocks that on Windows).
+priv fn let_go(files: std.sync.Shared<std.sync.Mutex<storage.Files>>, paths: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        if storage.release_paths(files, paths) == 0 { return }
+        sleep_ms(5)
+    }
 }
 
 priv fn take_removed(mut st: Session) -> Vec<(str, Option<storage.Layout>, bool)> {
@@ -167,7 +179,7 @@ priv fn all_done(st: Session) -> bool {
     true
 }
 
-pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, exit_when_done: bool) needs { std.sys.Fs, std.sys.Clock } {
+pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, exit_when_done: bool) needs { std.sys.Fs, std.sys.Clock } {
     let tick: u64 = 0
     let dir = std.sync.Shared.with_mutex(s, { st => st.state_dir.clone() })
     while true {
@@ -180,18 +192,23 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, exit_whe
             if exit_when_done && all_done(st) { st.shutdown = true }
             st.shutdown
         })
-        // move finished torrents out of the incomplete folder, outside the lock
+        // move files to their save path (out of the incomplete folder, or to a new location),
+        // outside the lock and with the torrent's disk work stopped
         let mv = std.sync.Shared.with_mutex(s, { mut st => claim_move(mut st) })
         if mv is .Some(m) {
             let nl = m.1.clone()
+            let_go(files, nl.paths)
             let r = try nl.move_to(m.2)
-            let ok = r.is_ok()
-            std.sync.Shared.with_mutex(s, { mut st => finish_move(mut st, m.0, move nl, ok) })
+            let why = if r is .Err(e) { "${e.kind.message()} ${e.path}" } else { "" }
+            std.sync.Shared.with_mutex(s, { mut st => finish_move(mut st, m.0, move nl, why) })
         }
         let removed = std.sync.Shared.with_mutex(s, { mut st => take_removed(mut st) })
         for r in removed {
             forget_files(dir, r.0)
-            if r.2 { if r.1 is .Some(l) { l.delete_files() } }
+            if r.1 is .Some(l) {
+                let_go(files, l.paths)
+                if r.2 { l.delete_files() }
+            }
         }
         if tick % 15 == 0 || stop {
             let saves = std.sync.Shared.with_mutex(s, { mut st => collect_saves(mut st, stop) })
@@ -200,6 +217,7 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, exit_whe
         if stop { break }
     }
     std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
 }
 
 /// Runs the engine until `shutdown` is set. Opens the listening port and all workers.
@@ -220,16 +238,20 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs 
     }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
+    let files = std.sync.Shared.new_mutex(storage.Files {})
     scope {
         let tasks = Vec.new_linear()
-        tasks.push_linear(fork { manager_worker(move s.share(), opts.exit_when_done) })
-        tasks.push_linear(fork { checker_worker(move s.share()) })
+        tasks.push_linear(fork { manager_worker(move s.share(), move files.share(), opts.exit_when_done) })
+        tasks.push_linear(fork { checker_worker(move s.share(), move files.share()) })
         tasks.push_linear(fork { url_worker(move s.share()) })
         tasks.push_linear(fork { dht_worker(move s.share()) })
         for i in 0..opts.tracker_workers { tasks.push_linear(fork { tracker_worker(move s.share(), i) }) }
-        for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share()) }) }
-        for _ in 0..opts.incoming_workers { tasks.push_linear(fork { incoming_worker(move s.share(), listener) }) }
+        for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share(), move files.share()) }) }
+        for _ in 0..opts.incoming_workers { tasks.push_linear(fork { incoming_worker(move s.share(), move files.share(), listener) }) }
         std.Vec.drain_with(move tasks, { move t => t.join_ok() })
     }
+    // every worker has stopped, so nothing is using a handle
+    storage.close_all(files)
+    std.sync.Shared.release_mutex(move files)
 }
 
