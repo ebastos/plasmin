@@ -47,8 +47,9 @@ priv fn same(a: Snap, b: Snap) -> bool {
 }
 
 /// Makes `cur` the current snapshot. Nothing new is stored, and `rid` does not move, when it
-/// says the same as the one before.
+/// says the same as the one before, or when an older request finished after a newer snapshot.
 pub fn WebSync.keep(mut w: WebSync, move cur: Snap, now: u64) {
+    if now < w.built_ns { return }
     w.built_ns = now
     w.stale = false
     let n = w.snaps.len()
@@ -57,7 +58,7 @@ pub fn WebSync.keep(mut w: WebSync, move cur: Snap, now: u64) {
     next.rid = w.next_rid
     w.next_rid += 1
     w.snaps.push(move next)
-    if w.snaps.len() > SNAPS_KEPT { let _ = try w.snaps.remove(0) }
+    if w.snaps.len() > SNAPS_KEPT { let _ = w.snaps.remove(0) catch { NotFound { .. } => return } }
 }
 
 priv fn fields_of(src: [u8]) -> Vec<(str, str)> fails { std.json.Bad, std.Malformed } {

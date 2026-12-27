@@ -87,3 +87,211 @@ test "maindata sends everything first, then only changes" {
     w.stale = true
     assert !w.fresh(501)
 }
+
+test "WebSync.keep rejects out-of-order older snapshots" {
+    let w = WebSync {}
+    w.keep(snap([("aa", "{\"name\":\"newer\"}")], ["t1"], "{\"dl\":10}"), 200)
+    assert w.built_ns == 200
+    assert w.snaps.len() == 1
+    assert w.next_rid == 2
+    assert !w.stale
+    // an older slower request finishing after now=200 must not overwrite snaps or bump rid
+    w.keep(snap([("aa", "{\"name\":\"older\"}")], ["t0"], "{\"dl\":1}"), 150)
+    assert w.built_ns == 200
+    assert w.snaps.len() == 1
+    assert w.next_rid == 2
+    assert w.answer(0).contains("\"name\":\"newer\"")
+    assert !w.answer(0).contains("\"name\":\"older\"")
+    // if stale was set by a mutation, an older snapshot must not clear stale either
+    w.stale = true
+    w.keep(snap([("aa", "{\"name\":\"stale-old\"}")], [], "{}"), 199)
+    assert w.stale
+    assert w.snaps.len() == 1
+    assert w.next_rid == 2
+    // a newer snapshot is accepted and clears stale
+    w.keep(snap([("aa", "{\"name\":\"latest\"}")], ["t2"], "{\"dl\":20}"), 250)
+    assert !w.stale
+    assert w.built_ns == 250
+    assert w.snaps.len() == 2
+    assert w.next_rid == 3
+    assert w.answer(0).contains("\"name\":\"latest\"")
+}
+
+priv fn make_req(target: str, ct: str, body: str) -> http.Request fails { http.Rejected } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("POST $target HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n")
+    if !ct.is_empty() { b.push_str("Content-Type: $ct\r\n") }
+    b.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    let head_end = b.len()
+    b.push_str(body)
+    let raw = b.view_of()
+    let head = http.parse_head(raw, head_end)?
+    let body_span = std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() }
+    http.Request { head, body_span, rx: move b }
+}
+
+test "read_form and parse_multipart handle extra Content-Type params, empty boundary, and 0-byte files" {
+    // extra parameter following unquoted boundary
+    let body1 = "--BOUND123\r\nContent-Disposition: form-data; name=\"category\"\r\n\r\nlinux\r\n--BOUND123\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"empty.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n\r\n--BOUND123--\r\n"
+    let .Ok(r1) = try make_req("/api/v2/torrents/add", "multipart/form-data; boundary=BOUND123; charset=utf-8", body1) else { assert false; return }
+    let f1 = read_form(r1)
+    assert f1.get("category") == .Some("linux")
+    assert f1.files.len() == 1
+    assert f1.files[0].is_empty()
+
+    // quoted boundary containing semicolon and followed by another parameter
+    let body2 = "--B;42\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nalpha,beta\r\n--B;42\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\nXYZ\r\n--B;42--\r\n"
+    let .Ok(r2) = try make_req("/api/v2/torrents/add", "multipart/form-data; boundary=\"B;42\"; charset=utf-8", body2) else { assert false; return }
+    let f2 = read_form(r2)
+    assert f2.get("tags") == .Some("alpha,beta")
+    assert f2.files.len() == 1
+    assert f2.files[0] == std.bytes.of_str("XYZ")
+
+    // empty or missing boundary must be ignored safely
+    let junk = "--\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nval\r\n----\r\n"
+    for ct in ["multipart/form-data; boundary=", "multipart/form-data; boundary=\"\"", "multipart/form-data; boundary=; charset=utf-8", "multipart/form-data"] {
+        let .Ok(r) = try make_req("/api/v2/torrents/add", ct, junk) else { assert false; return }
+        let f = read_form(r)
+        assert f.fields.is_empty()
+        assert f.files.is_empty()
+    }
+    let f_direct = Form {}
+    parse_multipart(mut f_direct, std.bytes.of_str(junk), "")
+    assert f_direct.fields.is_empty()
+    assert f_direct.files.is_empty()
+}
+
+test "torrents/add handles 0-byte files cleanly and records real added_on timestamp" {
+    provide { std.sys.Host } {
+        let st = engine.new_session("/tmp/plasmin-web-test")
+        let s = std.sync.Shared.new_mutex(move st)
+        let w = std.sync.Shared.new_mutex(WebSync { stale: false })
+        defer {
+            std.sync.Shared.release_mutex(move w)
+            std.sync.Shared.release_mutex(move s)
+        }
+        provide { PlasminWeb(s, w), http.Exchange.FromApp } {
+            let .Ok(srv) = try http.TestServer.new() else { assert false; return }
+
+            // 1. 0-byte raw .torrent upload returns 415 instead of crashing, and does not mark stale
+            let r_empty = srv.call(
+                http.TestReq.post("/api/v2/torrents/add")
+                    .host("127.0.0.1:8080")
+                    .header("content-type", "application/x-bittorrent")
+                    .body_bytes([])
+            )
+            assert r_empty.status == 415
+            assert (r_empty.body_text() ?? "").contains("empty .torrent file")
+            assert !std.sync.Shared.with_mutex(w, { ws => ws.stale })
+
+            // 2. 0-byte multipart file + http URL does not trap out-of-bounds and queues the URL
+            let mp = "--BND\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\nhttp://example.com/file.torrent\r\n--BND\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"zero.torrent\"\r\n\r\n\r\n--BND--\r\n"
+            let r_mix = srv.call(
+                http.TestReq.post("/api/v2/torrents/add")
+                    .host("127.0.0.1:8080")
+                    .header("content-type", "multipart/form-data; boundary=BND; charset=utf-8")
+                    .body_text(mp)
+            )
+            assert r_mix.status == 200
+            let queued = std.sync.Shared.with_mutex(s, { sess => sess.url_queue.len() })
+            assert queued == 1
+
+            // 3. Magnet add records a real unix timestamp in added_on (> 0) and marks stale
+            std.sync.Shared.with_mutex(w, { mut ws => ws.stale = false })
+            let ih = "0123456789abcdef0123456789abcdef01234567"
+            let r_mag = srv.call(
+                http.TestReq.post("/api/v2/torrents/add")
+                    .host("127.0.0.1:8080")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body_text("urls=magnet%3A%3Fxt%3Durn%3Abtih%3A$ih")
+            )
+            assert r_mag.status == 200
+            assert std.sync.Shared.with_mutex(w, { ws => ws.stale })
+            let added_on = std.sync.Shared.with_mutex(s, { sess =>
+                let .Some(i) = sess.find(ih) else { return 0 }
+                sess.torrents[i].added_on
+            })
+            assert added_on > 0
+        }
+    }
+}
+
+test "rejected mutations do not mark WebSync stale, and export handles missing metadata and multi-tracker announce-list" {
+    provide { std.sys.Host } {
+        let st = engine.new_session("/tmp/plasmin-web-test-2")
+        let s = std.sync.Shared.new_mutex(move st)
+        let w = std.sync.Shared.new_mutex(WebSync { stale: false })
+        defer {
+            std.sync.Shared.release_mutex(move w)
+            std.sync.Shared.release_mutex(move s)
+        }
+        provide { PlasminWeb(s, w), http.Exchange.FromApp } {
+            let .Ok(srv) = try http.TestServer.new() else { assert false; return }
+
+            // 401 bad Host must not mark stale
+            let r_host = srv.call(http.TestReq.post("/api/v2/transfer/setDownloadLimit").host("evil.example:8080").body_text("limit=100"))
+            assert r_host.status == 401
+            assert !std.sync.Shared.with_mutex(w, { ws => ws.stale })
+
+            // 403 bad Origin must not mark stale
+            let r_orig = srv.call(http.TestReq.post("/api/v2/transfer/setDownloadLimit").host("127.0.0.1:8080").header("origin", "https://evil.example").body_text("limit=100"))
+            assert r_orig.status == 403
+            assert !std.sync.Shared.with_mutex(w, { ws => ws.stale })
+
+            // 405 GET on mutating endpoint must not mark stale
+            let r_get = srv.call(http.TestReq.get("/api/v2/transfer/setDownloadLimit?limit=100").host("127.0.0.1:8080"))
+            assert r_get.status == 405
+            assert !std.sync.Shared.with_mutex(w, { ws => ws.stale })
+
+            // 400 invalid JSON preferences must not mark stale
+            let r_bad = srv.call(http.TestReq.post("/api/v2/app/setPreferences").host("127.0.0.1:8080").body_text("json=not-json"))
+            assert r_bad.status == 400
+            assert !std.sync.Shared.with_mutex(w, { ws => ws.stale })
+
+            // Add magnet without metadata: export must return 404 (not empty 200)
+            let ih = "abcdef0123456789abcdef0123456789abcdef01"
+            let r_add = srv.call(
+                http.TestReq.post("/api/v2/torrents/add")
+                    .host("127.0.0.1:8080")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body_text("urls=$ih")
+            )
+            assert r_add.status == 200
+            let r_exp404 = srv.call(http.TestReq.get("/api/v2/torrents/export?hash=$ih").host("127.0.0.1:8080"))
+            assert r_exp404.status == 404
+
+            // Attach info metadata + multi-tier trackers (without torrent_file) and verify export round-trips
+            let pieces = Vec.filled(20, 0xaa)
+            let info_dict = bencode.encode(.Dict([
+                bencode.entry("length", .Int(16384)),
+                bencode.entry("name", bencode.str_value("demo.bin")),
+                bencode.entry("piece length", .Int(16384)),
+                bencode.entry("pieces", .Bytes(move pieces)),
+            ]))
+            let .Ok(info) = try metainfo.parse_info(info_dict) else { assert false; return }
+            let want_hash = metainfo.hex(info.info_hash)
+            let attached = std.sync.Shared.with_mutex(s, { mut sess =>
+                let .Some(idx) = sess.find(ih) else { return false }
+                sess.torrents[idx].meta = .Some(move info)
+                sess.torrents[idx].torrent_file.clear()
+                sess.torrents[idx].trackers = [
+                    engine.TrackerRec { url: "http://t1.example/announce", tier: 0 },
+                    engine.TrackerRec { url: "http://t2.example/announce", tier: 0 },
+                    engine.TrackerRec { url: "http://t3.example/announce", tier: 1 },
+                ]
+                true
+            })
+            assert attached
+            let r_exp200 = srv.call(http.TestReq.get("/api/v2/torrents/export?hash=$ih").host("127.0.0.1:8080"))
+            assert r_exp200.status == 200
+            let .Ok(parsed) = try metainfo.parse_torrent(r_exp200.body) else { assert false; return }
+            assert metainfo.hex(parsed.info.info_hash) == want_hash
+            assert parsed.trackers.len() == 2
+            assert parsed.trackers[0].len() == 2
+            assert parsed.trackers[0][0] == "http://t1.example/announce"
+            assert parsed.trackers[0][1] == "http://t2.example/announce"
+            assert parsed.trackers[1].len() == 1
+            assert parsed.trackers[1][0] == "http://t3.example/announce"
+        }
+    }
+}

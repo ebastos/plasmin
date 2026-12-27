@@ -42,8 +42,7 @@ priv fn find_bytes(h: [u8], n: [u8], from: u64) -> Option<u64> {
     if n.is_empty() || h.len() < n.len() { return .None }
     let i = from
     while i + n.len() <= h.len() {
-        let ok = true
-        for k in 0..n.len() { if h[i + k] != n[k] { ok = false; break } }
+        let ok = for k in 0..n.len() { if h[i + k] != n[k] { break false } } else { true }
         if ok { return .Some(i) }
         i += 1
     }
@@ -52,6 +51,7 @@ priv fn find_bytes(h: [u8], n: [u8], from: u64) -> Option<u64> {
 
 /// Minimal multipart/form-data parser: text fields and file parts.
 pub fn parse_multipart(mut f: Form, body: [u8], boundary: str) {
+    if boundary.is_empty() { return }
     let delim = std.bytes.of_str("--$boundary")
     let crlf2 = std.bytes.of_str("\r\n\r\n")
     let pos = find_bytes(body, delim, 0) ?? body.len()
@@ -83,16 +83,35 @@ priv fn header_param(head: str, key: str) -> str {
     rest[0..(rest.find("\"") ?? rest.len())].clone()
 }
 
+priv fn extract_boundary(ct: str) -> str {
+    let lower = std.text.ascii_lower_str(ct)
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let .Ok(i) = try lower.find_from("boundary=", pos) else { return "" }
+        let ok_prev = i == 0 || lower.byte(i - 1) == ';' || lower.byte(i - 1) == ' ' || lower.byte(i - 1) == '\t'
+        if !ok_prev { pos = i + 9; continue }
+        let rest = ct[i + 9..ct.len()].trim()
+        if rest.starts_with("\"") {
+            let after = rest[1..rest.len()]
+            let end = after.find("\"") ?? after.len()
+            return after[0..end].clone()
+        }
+        let end = rest.find(";") ?? rest.len()
+        return rest[0..end].trim()
+    }
+    ""
+}
+
 pub fn read_form(req: http.Request) -> Form {
     let f = Form {}
     parse_urlencoded(mut f, req.query())
     let ct = req.header("content-type") ?? ""
+    let ct_lower = std.text.ascii_lower_str(ct)
     let body = req.body_bytes()
-    if ct.starts_with("multipart/form-data") {
-        let b = if (try ct.find("boundary=")) is .Ok(i) { ct[i + 9..ct.len()].trim() } else { "" }
-        let bnd = if b.starts_with("\"") && b.len() > 2 { b[1..b.len() - 1].clone() } else { move b }
-        parse_multipart(mut f, body, bnd)
-    } else if ct.starts_with("application/x-bittorrent") {
+    if ct_lower.starts_with("multipart/form-data") {
+        let bnd = extract_boundary(ct)
+        if !bnd.is_empty() { parse_multipart(mut f, body, bnd) }
+    } else if ct_lower.starts_with("application/x-bittorrent") {
         f.files.push(body.to_vec())
     } else if !body.is_empty() {
         parse_urlencoded(mut f, body)
