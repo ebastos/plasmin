@@ -134,6 +134,7 @@ pub fn torrent_view(t: TorrentRec) -> TorrentView {
     let pieces_num: u64 = 0
     if t.body is .Ready(rt) {
         for i in 0..rt.layout.paths.len() {
+            if rt.layout.pads[i] { continue }
             let pr = if i < rt.picker.file_prio.len() { rt.picker.file_prio[i] } else { 1 }
             if pr > 0 { wanted += rt.layout.lengths[i] }
         }

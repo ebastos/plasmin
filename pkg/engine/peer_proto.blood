@@ -171,11 +171,24 @@ priv fn set_peer_pieces(mut pk: PiecePicker, mut p: PeerRec, has_all: bool, move
         pk.add_availability(p.has_all, p.have, -1)
         p.avail_added = false
     }
+    p.raw_bitfield.clear()
+    p.raw_haves.clear()
     p.has_all = has_all
     p.have = move have
     p.have_ver += 1
     pk.add_availability(p.has_all, p.have, 1)
     p.avail_added = true
+}
+
+/// Converts pre-metadata `raw_bitfield`/`raw_haves` into a sized `Bitfield` and registers availability.
+priv fn materialize_peer_bitfield(mut pk: PiecePicker, mut p: PeerRec) {
+    let n = pk.piece_count
+    let bf = wire.Bitfield.from_bytes(p.raw_bitfield, n)
+    for idx in p.raw_haves {
+        if idx.to_u64() < n { bf.set(idx.to_u64()) }
+    }
+    let has_all = p.has_all
+    set_peer_pieces(mut pk, mut p, has_all, move bf)
 }
 
 pub fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, config: TickConfig, mut ul_global: Bucket, move out: TickOut) -> TickOut {
@@ -240,15 +253,7 @@ priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u
     }
     // late bitfield materialization, once metadata exists
     if t.peers[pi].have.len != rt.picker.piece_count {
-        let n = rt.picker.piece_count
-        let bf = wire.Bitfield.from_bytes(t.peers[pi].raw_bitfield, n)
-        for idx in t.peers[pi].raw_haves {
-            if idx.to_u64() < n { bf.set(idx.to_u64()) }
-        }
-        t.peers[pi].raw_bitfield.clear()
-        t.peers[pi].raw_haves.clear()
-        let has_all = t.peers[pi].has_all
-        set_peer_pieces(mut rt.picker, mut t.peers[pi], has_all, move bf)
+        materialize_peer_bitfield(mut rt.picker, mut t.peers[pi])
     }
     let p_out = std.mem.take(mut t.peers[pi].outbox)
     for m in move p_out { out.msgs.push(move m) }
@@ -519,20 +524,17 @@ priv fn handle_have(mut t: TorrentRec, pi: u64, index: u32) {
     let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
     match move body {
         .Ready(rt) => {
+            if t.peers[pi].have.len != rt.picker.piece_count {
+                materialize_peer_bitfield(mut rt.picker, mut t.peers[pi])
+            }
             if i < rt.picker.piece_count && !t.peers[pi].has_all && !t.peers[pi].have.has(i) {
-                if t.peers[pi].have.len != rt.picker.piece_count {
-                    let bf = wire.Bitfield.new(rt.picker.piece_count)
-                    bf.set(i)
-                    set_peer_pieces(mut rt.picker, mut t.peers[pi], false, move bf)
+                t.peers[pi].have.set(i)
+                t.peers[pi].have_ver += 1
+                if t.peers[pi].avail_added {
+                    rt.picker.add_have(i)
                 } else {
-                    t.peers[pi].have.set(i)
-                    t.peers[pi].have_ver += 1
-                    if t.peers[pi].avail_added {
-                        rt.picker.add_have(i)
-                    } else {
-                        rt.picker.add_availability(false, t.peers[pi].have, 1)
-                        t.peers[pi].avail_added = true
-                    }
+                    rt.picker.add_availability(false, t.peers[pi].have, 1)
+                    t.peers[pi].avail_added = true
                 }
             }
             t.body = .Ready(move rt)

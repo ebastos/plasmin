@@ -818,3 +818,75 @@ test "queue positions compact when torrents are removed" {
     assert st.torrents[st.find(h2) ?? 0].queue_pos == 1
 }
 
+test "BEP 47 padding files keep priority 0 and all-padding pieces are not pickable" {
+    let plen: u64 = 32768
+    let total = 2 * plen
+    let data: Vec<u8> = Vec.filled(total, 3)
+    let pieces = std.bytes.Bytes.new()
+    pieces.push_bytes(std.crypto.sha1(data.view_of()[0..plen]))
+    pieces.push_bytes(std.crypto.sha1(data.view_of()[plen..total]))
+    let tor = bencode.encode(.Dict([
+        bencode.entry("announce", bencode.str_value("udp://t:1/announce")),
+        bencode.entry("info", .Dict([
+            bencode.entry("files", .List([
+                .Dict([
+                    bencode.entry("length", .Int(plen.to_i64())),
+                    bencode.entry("path", .List([bencode.str_value("real.bin")])),
+                ]),
+                .Dict([
+                    bencode.entry("attr", bencode.str_value("p")),
+                    bencode.entry("length", .Int(plen.to_i64())),
+                    bencode.entry("path", .List([bencode.str_value(".pad"), bencode.str_value("32768")])),
+                ]),
+            ])),
+            bencode.entry("name", bencode.str_value("padded")),
+            bencode.entry("piece length", .Int(plen.to_i64())),
+            bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+        ])),
+    ]))
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { torrent: move tor }, 0)?
+    let i = st.find(h) ?? 0
+    if st.torrents[i].body is .Ready(rt) {
+        assert rt.picker.file_prio == [1u8, 0]
+        assert rt.picker.piece_prio == [1u8, 0]
+        assert rt.picker.wanted_left_bytes == plen
+    } else { assert false }
+    assert torrent_view(st.torrents[i]).size == plen
+    // set_file_prio must NOT enable a padding file
+    set_file_prio(mut st, h, "1", 7)
+    if st.torrents[i].body is .Ready(rt) {
+        assert rt.picker.file_prio == [1u8, 0]
+        assert rt.picker.piece_prio == [1u8, 0]
+        assert rt.picker.wanted_left_bytes == plen
+    } else { assert false }
+}
+
+test "pre-metadata Bitfield and Have survive Have arriving before tick_peer_t" {
+    let data: Vec<u8> = Vec.filled(4 * 32768, 9)
+    let raw_tor = tiny_torrent(data, 32768)
+    let parsed = metainfo.parse_torrent(raw_tor)?
+    let hex = metainfo.hex(parsed.info.info_hash)
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let _ = add_torrent(mut st, AddParams { magnet: "magnet:?xt=urn:btih:$hex" }, 0)?
+    let i = st.find(hex) ?? 0
+    st.torrents[i].peers.push(PeerRec { id: 5, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 5 }, port: 1 }, incoming: false, connected: true })
+    // receive Bitfield (piece 0) and Have (piece 1) BEFORE metadata
+    let _ = handle_msg_t(mut st.torrents[i], 5, .Bitfield { bits: [0x80u8] })
+    let _ = handle_msg_t(mut st.torrents[i], 5, .Have { index: 1 })
+    // metadata arrives
+    attach_meta(mut st.torrents[i], parsed.info.clone())
+    // Have (piece 2) arrives BEFORE tick_peer_t runs!
+    let _ = handle_msg_t(mut st.torrents[i], 5, .Have { index: 2 })
+    assert st.torrents[i].peers[0].raw_bitfield.is_empty()
+    assert st.torrents[i].peers[0].raw_haves.is_empty()
+    assert st.torrents[i].peers[0].have.has(0)
+    assert st.torrents[i].peers[0].have.has(1)
+    assert st.torrents[i].peers[0].have.has(2)
+    assert !st.torrents[i].peers[0].have.has(3)
+    if st.torrents[i].body is .Ready(rt) {
+        assert rt.picker.availability == [1u32, 1, 1, 0]
+    } else { assert false }
+}
+
+

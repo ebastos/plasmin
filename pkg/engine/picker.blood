@@ -61,6 +61,7 @@ pub fn PiecePicker.new(info: metainfo.Info, layout: storage.Layout, move file_pr
     let n = info.piece_count()
     let fp = move file_prio
     if fp.len() != layout.paths.len() { fp = Vec.filled(layout.paths.len(), 1) }
+    for f in 0..layout.pads.len() { if layout.pads[f] { fp[f] = 0 } }
     let pk = PiecePicker {
         have: wire.Bitfield.new(n),
         file_prio: move fp,
@@ -103,6 +104,7 @@ pub fn PiecePicker.refresh_prio(mut pk: PiecePicker, layout: storage.Layout) {
     let pp: Vec<u8> = Vec.filled(n, 0)
     if n > 0 {
         for f in 0..layout.paths.len() {
+            if layout.pads[f] { continue }
             let pr = if f < pk.file_prio.len() { pk.file_prio[f] } else { 1 }
             if pr == 0 || layout.lengths[f] == 0 { continue }
             let first = layout.offsets[f] / layout.piece_length
@@ -120,7 +122,7 @@ pub fn PiecePicker.refresh_prio(mut pk: PiecePicker, layout: storage.Layout) {
 pub fn PiecePicker.set_file_prios(mut pk: PiecePicker, layout: storage.Layout, ids: [u64], prio: u8, first_last: bool) {
     let changed = false
     for f in ids {
-        if f < pk.file_prio.len() && pk.file_prio[f] != prio {
+        if f < pk.file_prio.len() && f < layout.pads.len() && !layout.pads[f] && pk.file_prio[f] != prio {
             pk.file_prio[f] = prio
             changed = true
         }
@@ -232,6 +234,7 @@ pub fn PiecePicker.rebuild_index(mut pk: PiecePicker, layout: storage.Layout, fi
     if first_last && n > 0 {
         edge = Vec.filled(n, false)
         for f in 0..layout.paths.len() {
+            if layout.pads[f] { continue }
             let pr = if f < pk.file_prio.len() { pk.file_prio[f] } else { 1 }
             if pr == 0 || layout.lengths[f] == 0 { continue }
             let first = layout.offsets[f] / layout.piece_length
