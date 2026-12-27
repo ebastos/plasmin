@@ -3,7 +3,8 @@ namespace engine
 @derive(Show, Eq)
 pub enum PeerError { Closed, Io { detail: str }, Protocol { detail: str }, Rejected }
 
-pub struct Finished { pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub parts: Vec<storage.Part>, pub senders: Vec<u64> }
+/// A complete piece on its way to a disk worker, which checks its hash and writes it.
+pub struct Finished { pub tid: u64, pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub parts: Vec<storage.Part>, pub senders: Vec<u64> }
 
 /// Where one piece lives on disk, for reading it to serve uploads.
 pub struct ReadPlan { pub index: u64, pub len: u64, pub parts: Vec<storage.Part> }
@@ -147,7 +148,7 @@ priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
 priv fn ext_msg(id: u8, move payload: Vec<u8>) -> Vec<u8> { wire.encode(.Extended { id, payload }) }
 
 /// Runs one peer connection to completion.
-pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
+pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
     let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
     let buf = std.bytes.Bytes.new()
@@ -243,18 +244,46 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Sha
                 }
             })
         }
-        if err is .Some(e) { fail .Protocol { detail: move e } }
         // keeps the capacity; moves only an unfinished frame at the tail
         if consumed > 0 { buf.consume(consumed) }
+        // hashing and writing happen on the disk workers, so this connection keeps reading.
+        // A full queue blocks here, which holds the peer back instead of piling pieces up in memory.
         for f in move finished {
-            let ok = sha1_eq(f.data, f.hash)
-            if ok { storage.write_parts(files, f.parts, f.data) catch { e => {
-                std.sync.Shared.with_mutex(s, { mut st => set_error(mut st, hello.tid, "write failed: ${e.kind.message()} ${e.path}") })
-            } } }
-            let done_ns = now_ns()
-            std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, f.index, ok, f.data.len(), f.senders, done_ns) })
+            let sent = disk.send(move f)
+            // closed: the engine is shutting down and the piece is simply not kept
+            if sent.is_err() { return }
+        }
+        // only now: pieces completed before the bad frame are already with the disk workers
+        if err is .Some(e) { fail .Protocol { detail: move e } }
+    }
+}
+
+/// Checks and writes finished pieces until the queue is closed and empty.
+pub fn disk_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, jobs: std.sync.Channel<Finished>) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let next = try jobs.recv()
+        let .Ok(f) = move next else { break }
+        store_piece(s, files, f)
+    }
+    std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
+}
+
+priv fn store_piece(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, f: Finished) needs { std.sys.Fs, std.sys.Clock } {
+    let ok = sha1_eq(f.data, f.hash)
+    if ok {
+        let w = try storage.write_parts(files, f.parts, f.data)
+        if w is .Err(e) {
+            // the data was good but is not on disk: the piece stays wanted and nobody is blamed
+            std.sync.Shared.with_mutex(s, { mut st =>
+                set_error(mut st, f.tid, "write failed: ${e.kind.message()} ${e.path}")
+                if st.find_id(f.tid) is .Some(ti) { st.torrents[ti].piece_done(f.index, false) }
+            })
+            return
         }
     }
+    let done_ns = now_ns()
+    std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, f.tid, f.index, ok, f.data.len(), f.senders, done_ns) })
 }
 
 pub fn sha1_eq(data: [u8], want: [u8]) -> bool {
@@ -558,7 +587,7 @@ priv fn take_block(mut t: TorrentRec, pi: u64, pid: u64, index: u32, begin: u32,
         let hash = if t.meta is .Some(meta) { meta.piece_hash(done.0) } else { [] }
         if t.layout is .Some(l) {
             let parts = l.parts(l.piece_offset(done.0), done.1.len())
-            let fin = Finished { index: done.0, data: move done.1, hash: move hash, parts: move parts, senders: move done.2 }
+            let fin = Finished { tid: t.id, index: done.0, data: move done.1, hash: move hash, parts: move parts, senders: move done.2 }
             return (.Some(move fin), n)
         }
     }

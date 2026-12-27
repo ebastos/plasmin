@@ -259,3 +259,34 @@ test "a new location is moved by the manager, with disk work stopped first" {
     assert !st.torrents[i].moving
     if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/b" } else { assert false }
 }
+
+test "a torrent being removed drops a move that has not started" {
+    let st = Session { settings: Settings { save_path: "/tmp/a" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(1000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    set_location(mut st, h, "/tmp/b")
+    assert claim_move(mut st).is_none()
+    assert st.torrents[i].moving
+    remove(mut st, h, false)
+    assert claim_move(mut st).is_none()
+    assert !st.torrents[i].moving
+}
+
+test "a recheck waits for pieces that are on their way to disk" {
+    let st = Session { settings: Settings { save_path: "/tmp/a" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(1000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    let _ = claim_check(mut st)
+    st.torrents[i].check_requested = true
+    st.torrents[i].state = .Downloading
+    st.torrents[i].writing.push(0)
+    assert claim_check(mut st).is_none()
+    // peers stop at once, the check itself starts later
+    assert st.torrents[i].state == .Checking
+    assert st.torrents[i].check_requested
+    st.torrents[i].writing.clear()
+    assert claim_check(mut st).is_some()
+    assert !st.torrents[i].check_requested
+}

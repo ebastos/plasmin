@@ -180,10 +180,15 @@ pub fn claim_check(mut st: Session) -> Option<(u64, metainfo.Info, storage.Layou
         if !t.check_requested || t.remove > 0 { continue }
         let .Some(m) = t.meta else { continue }
         let .Some(l) = t.layout else { continue }
+        if !t.writing.is_empty() {
+            // pieces are still on their way to disk: stop the peers now, check once they have landed
+            if !t.paused { t.state = .Checking }
+            t.jobs.clear()
+            continue
+        }
         t.check_requested = false
         t.state = .Checking
         t.jobs.clear()
-        t.writing.clear()
         t.inflight = Vec.filled(t.piece_count(), false)
         return .Some((t.id, m.clone(), l.clone()))
     }
@@ -208,7 +213,9 @@ pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
 /// still being written.
 pub fn claim_move(mut st: Session) -> Option<(u64, storage.Layout, str)> {
     for t in mut st.torrents {
-        if !t.move_pending || t.remove > 0 { continue }
+        if !t.move_pending { continue }
+        // being removed before the move was handed out: forget the move
+        if t.remove > 0 { t.move_pending = false; t.moving = false; continue }
         let .Some(l) = t.layout else { t.move_pending = false; continue }
         if l.root == t.save_path { t.move_pending = false; t.in_temp = false; continue }
         if !t.moving { t.moving = true; continue }

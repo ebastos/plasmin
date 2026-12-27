@@ -1,9 +1,14 @@
 namespace engine
 
+/// Finished pieces that may wait for a disk worker before peers are held back.
+pub const DISK_QUEUE: u64 = 8
+
 pub struct RunOptions {
     pub peer_workers: u64 = 100,
     pub incoming_workers: u64 = 16,
     pub tracker_workers: u64 = 6,
+    /// Threads that hash and write finished pieces. 0 picks one per two CPU cores, from 2 to 4.
+    pub disk_workers: u64 = 0,
     /// Stop once every torrent has finished downloading (CLI one-shot mode).
     pub exit_when_done: bool = false,
     pub quiet: bool = true,
@@ -33,7 +38,7 @@ pub fn banned_in(list: str, a: std.sys.SocketAddr) -> bool {
     false
 }
 
-pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !is_shutdown(s) {
         let now = now_ns()
         let job = std.sync.Shared.with_mutex(s, { mut st => claim_outgoing(mut st, now) })
@@ -41,7 +46,7 @@ pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
         let fd_r = try std.sys.Net.connect(j.1, .Some(std.os.Timespec { sec: 6, nsec: 0 }))
         match move fd_r {
             .Ok(fd) => {
-                let _ = try run_peer(s, files, fd, j.0, false, [])
+                let _ = try run_peer(s, files, disk, fd, j.0, false, [])
                 std.sys.Net.close_quiet(move fd)
             }
             .Err(_) => {}
@@ -50,6 +55,7 @@ pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
     }
     std.sync.Shared.release_mutex(move s)
     std.sync.Shared.release_mutex(move files)
+    std.sync.Sink.release(move disk)
 }
 
 priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.SocketAddr) -> Option<Hello> {
@@ -66,7 +72,7 @@ priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.Socket
     .None
 }
 
-pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !is_shutdown(s) {
         let r = try std.sys.Net.accept(listener)
         let fd = match move r { .Ok(f) => move f, .Err(_) => { sleep_ms(100); continue } }
@@ -80,7 +86,7 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
                 if hello is .Some(h) {
                     let tid = h.tid
                     let pid = h.pid
-                    let _ = try run_peer(s, files, fd, h.clone(), true, buf.view_of())
+                    let _ = try run_peer(s, files, disk, fd, h.clone(), true, buf.view_of())
                     std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, tid, pid) })
                 }
             }
@@ -89,6 +95,7 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
     }
     std.sync.Shared.release_mutex(move s)
     std.sync.Shared.release_mutex(move files)
+    std.sync.Sink.release(move disk)
 }
 
 pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, n: u64) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
@@ -158,8 +165,8 @@ priv fn take_removed(mut st: Session) -> Vec<(str, Option<storage.Layout>, bool)
     let out: Vec<(str, Option<storage.Layout>, bool)> = []
     for t in st.torrents {
         if t.remove == 0 { continue }
-        // wait for peers and stopped announces to finish
-        if !t.peers.is_empty() { continue }
+        // wait for peers, pieces on their way to disk, and stopped announces to finish
+        if !t.peers.is_empty() || !t.writing.is_empty() || t.moving { continue }
         let busy = t.trackers.find_index { tr => tr.busy }
         if busy.is_some() { continue }
         out.push((t.hash_hex.clone(), t.layout.clone(), t.remove == 2))
@@ -239,17 +246,28 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs 
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let files = std.sync.Shared.new_mutex(storage.Files {})
+    // finished pieces wait here for a disk worker; the small bound keeps memory in check
+    let jobs = std.sync.Channel.new<Finished>(DISK_QUEUE)
+    let disk = jobs.sink()
+    let writers_n = if opts.disk_workers > 0 { opts.disk_workers } else { std.num.clamp(std.tasks.Tasks.width() / 2, 2, 4) }
     scope {
+        let writers = Vec.new_linear()
+        for _ in 0..writers_n { writers.push_linear(fork { disk_worker(move s.share(), move files.share(), jobs) }) }
         let tasks = Vec.new_linear()
         tasks.push_linear(fork { manager_worker(move s.share(), move files.share(), opts.exit_when_done) })
         tasks.push_linear(fork { checker_worker(move s.share(), move files.share()) })
         tasks.push_linear(fork { url_worker(move s.share()) })
         tasks.push_linear(fork { dht_worker(move s.share()) })
         for i in 0..opts.tracker_workers { tasks.push_linear(fork { tracker_worker(move s.share(), i) }) }
-        for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share(), move files.share()) }) }
-        for _ in 0..opts.incoming_workers { tasks.push_linear(fork { incoming_worker(move s.share(), move files.share(), listener) }) }
+        for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share(), move files.share(), move disk.share()) }) }
+        for _ in 0..opts.incoming_workers { tasks.push_linear(fork { incoming_worker(move s.share(), move files.share(), move disk.share(), listener) }) }
         std.Vec.drain_with(move tasks, { move t => t.join_ok() })
+        // no peer is left to add work: the disk workers finish what is queued and stop
+        std.sync.Channel.close(jobs)
+        std.Vec.drain_with(move writers, { move t => t.join_ok() })
     }
+    std.sync.Sink.release(move disk)
+    std.sync.Channel.release(move jobs)
     // every worker has stopped, so nothing is using a handle
     storage.close_all(files)
     std.sync.Shared.release_mutex(move files)
