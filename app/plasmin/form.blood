@@ -1,0 +1,101 @@
+namespace plasmin
+
+/// Parsed form/query fields plus uploaded files (multipart).
+pub struct Form { pub fields: Vec<(str, str)> = [], pub files: Vec<Vec<u8>> = [] }
+
+pub fn Form.get(f: Form, k: str) -> Option<str> {
+    for x in f.fields { if x.0 == k { return .Some(x.1.clone()) } }
+    .None
+}
+
+pub fn Form.get_or(f: Form, k: str, d: str) -> str { f.get(k) ?? d.clone() }
+
+pub fn Form.flag(f: Form, k: str) -> bool {
+    let v = f.get(k) ?? ""
+    v == "true" || v == "1"
+}
+
+pub fn Form.u64_of(f: Form, k: str) -> Option<u64> {
+    let .Some(v) = f.get(k) else { return .None }
+    let r: Option<u64> = try std.num.parse_u64(v.trim())
+    r
+}
+
+pub fn Form.i64_of(f: Form, k: str) -> Option<i64> {
+    let .Some(v) = f.get(k) else { return .None }
+    let r: Option<i64> = try std.num.parse_i64(v.trim())
+    r
+}
+
+pub fn parse_urlencoded(mut f: Form, b: [u8]) {
+    let s = std.text.from_utf8_slice(b) ?? ""
+    for pair in s.split("&") {
+        if pair.is_empty() { continue }
+        let eq = pair.find("=") ?? pair.len()
+        let k = metainfo.url_decode(pair[0..eq]) ?? []
+        let v = if eq < pair.len() { metainfo.url_decode(pair[eq + 1..pair.len()]) ?? [] } else { [] }
+        f.fields.push((std.text.from_utf8(k) ?? "", std.text.from_utf8(v) ?? ""))
+    }
+}
+
+priv fn find_bytes(h: [u8], n: [u8], from: u64) -> Option<u64> {
+    if n.is_empty() || h.len() < n.len() { return .None }
+    let i = from
+    while i + n.len() <= h.len() {
+        let ok = true
+        for k in 0..n.len() { if h[i + k] != n[k] { ok = false; break } }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Minimal multipart/form-data parser: text fields and file parts.
+pub fn parse_multipart(mut f: Form, body: [u8], boundary: str) {
+    let delim = std.bytes.of_str("--$boundary")
+    let crlf2 = std.bytes.of_str("\r\n\r\n")
+    let pos = find_bytes(body, delim, 0) ?? body.len()
+    while pos < body.len() {
+        let start = pos + delim.len()
+        if start + 2 > body.len() || (body[start] == '-' && body[start + 1] == '-') { break }
+        let .Some(hend) = find_bytes(body, crlf2, start) else { break }
+        let head = std.text.from_utf8_slice(body[start..hend]) ?? ""
+        let data_start = hend + 4
+        let next = find_bytes(body, delim, data_start) ?? body.len()
+        let data_end = if next >= 2 { next - 2 } else { next }
+        let data = body[data_start..std.num.max(data_end, data_start)].to_vec()
+        let name = header_param(head, "name")
+        if head.contains("filename=") { f.files.push(move data) }
+        else { f.fields.push((move name, std.text.from_utf8(data) ?? "")) }
+        pos = next
+    }
+}
+
+priv fn header_param(head: str, key: str) -> str {
+    let pat = " $key=\""
+    let .Ok(i) = try head.find(pat) else {
+        let pat2 = ";$key=\""
+        let .Ok(j) = try head.find(pat2) else { return "" }
+        let rest = head[j + pat2.len()..head.len()].clone()
+        return rest[0..(rest.find("\"") ?? rest.len())].clone()
+    }
+    let rest = head[i + pat.len()..head.len()].clone()
+    rest[0..(rest.find("\"") ?? rest.len())].clone()
+}
+
+pub fn read_form(req: http.Request) -> Form {
+    let f = Form {}
+    parse_urlencoded(mut f, req.query())
+    let ct = req.header("content-type") ?? ""
+    let body = req.body_bytes()
+    if ct.starts_with("multipart/form-data") {
+        let b = if (try ct.find("boundary=")) is .Ok(i) { ct[i + 9..ct.len()].trim() } else { "" }
+        let bnd = if b.starts_with("\"") && b.len() > 2 { b[1..b.len() - 1].clone() } else { move b }
+        parse_multipart(mut f, body, bnd)
+    } else if ct.starts_with("application/x-bittorrent") {
+        f.files.push(body.to_vec())
+    } else if !body.is_empty() {
+        parse_urlencoded(mut f, body)
+    }
+    move f
+}

@@ -1,0 +1,152 @@
+namespace storage
+
+/// One contiguous run of bytes inside one file.
+@derive(Copy, Show, Eq)
+pub struct Span { pub file: u64, pub file_offset: u64, pub len: u64, pub buf_offset: u64 }
+
+/// Lays out a torrent's files under a save directory.
+pub struct Layout {
+    pub root: str,
+    pub paths: Vec<str>,
+    pub lengths: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub pads: Vec<bool>,
+    /// Per-file priority: 0 = skip, 1 = normal, 6 = high, 7 = maximum (qBittorrent scale).
+    pub priority: Vec<u8>,
+    pub total: u64,
+    pub piece_length: u64,
+}
+
+pub fn Layout.new(info: metainfo.Info, save_dir: str) -> Layout {
+    let single = info.files.len() == 1 && info.files[0].path.len() == 1 && info.files[0].path[0] == info.name
+    let l = Layout { root: save_dir.clone(), paths: [], lengths: [], offsets: [], pads: [], priority: [], total: info.total_length, piece_length: info.piece_length }
+    for f in info.files {
+        let p = if single { std.path.join(save_dir, info.name) } else {
+            let acc = std.path.join(save_dir, info.name)
+            for part in f.path { acc = std.path.join(acc, part) }
+            move acc
+        }
+        l.paths.push(move p)
+        l.lengths.push(f.length)
+        l.offsets.push(f.offset)
+        l.pads.push(f.pad)
+        l.priority.push(if f.pad { 0 } else { 1 })
+    }
+    move l
+}
+
+/// The file spans covering torrent bytes [offset, offset+len).
+pub fn Layout.spans(l: Layout, offset: u64, len: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let end = offset + len
+    for i in 0..l.paths.len() {
+        let fs = l.offsets[i]
+        let fe = fs + l.lengths[i]
+        if fe <= offset || fs >= end || l.lengths[i] == 0 { continue }
+        let s = std.num.max(fs, offset)
+        let e = std.num.min(fe, end)
+        out.push(Span { file: i, file_offset: s - fs, len: e - s, buf_offset: s - offset })
+    }
+    move out
+}
+
+pub fn Layout.piece_offset(l: Layout, index: u64) -> u64 { index * l.piece_length }
+
+pub fn Layout.piece_len(l: Layout, index: u64) -> u64 {
+    std.num.min(l.piece_length, l.total - index * l.piece_length)
+}
+
+/// Whether any byte of the piece belongs to a wanted file.
+pub fn Layout.piece_wanted(l: Layout, index: u64) -> bool {
+    for s in l.spans(l.piece_offset(index), l.piece_len(index)) {
+        if l.priority[s.file] > 0 { return true }
+    }
+    false
+}
+
+/// Highest priority among the files a piece touches.
+pub fn Layout.piece_priority(l: Layout, index: u64) -> u8 {
+    let p: u8 = 0
+    for s in l.spans(l.piece_offset(index), l.piece_len(index)) {
+        if l.priority[s.file] > p { p = l.priority[s.file] }
+    }
+    p
+}
+
+/// Writes `data` at torrent offset `offset`. Padding files are never written.
+pub fn Layout.write(l: Layout, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in l.spans(offset, data.len()) {
+        if l.pads[s.file] { continue }
+        let path = l.paths[s.file]
+        let dir = std.path.parent(path) ?? l.root.clone()
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let at: u64 = 0
+        while at < s.len {
+            let n = std.sys.Fs.write_at(fd, s.file_offset + at, data[s.buf_offset + at..s.buf_offset + s.len])?
+            if n == 0 { break }
+            at += n
+        }
+    }
+}
+
+/// Reads torrent bytes [offset, offset+len). Missing files or padding read as zeros.
+pub fn Layout.read(l: Layout, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    for s in l.spans(offset, len) {
+        if l.pads[s.file] { continue }
+        let path = l.paths[s.file]
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(s.len)
+        loop (got: u64 = 0) {
+            if got >= s.len { break }
+            let n = std.sys.Fs.read_at(fd, s.file_offset + got, s.len - got, mut buf)?
+            if n == 0 { break }
+            continue(got + n)
+        }
+        let v = buf.view_of()
+        for i in 0..v.len() { out[s.buf_offset + i] = v[i] }
+    }
+    move out
+}
+
+pub fn Layout.verify_piece(l: Layout, info: metainfo.Info, index: u64) -> bool needs { std.sys.Fs } {
+    let data = l.read(l.piece_offset(index), l.piece_len(index)) catch { _ => return false }
+    piece_matches(info, index, data)
+}
+
+pub fn piece_matches(info: metainfo.Info, index: u64, data: [u8]) -> bool {
+    let h = std.crypto.sha1(data)
+    let want = info.piece_hash(index)
+    for i in 0..20 { if h[i] != want[i] { return false } }
+    true
+}
+
+/// Full recheck: which pieces on disk already match their hashes.
+pub fn Layout.check_all(l: Layout, info: metainfo.Info) -> Vec<bool> needs { std.sys.Fs } {
+    let out: Vec<bool> = []
+    for i in 0..info.piece_count() { out.push(l.verify_piece(info, i)) }
+    move out
+}
+
+/// Deletes the torrent's files (and empty dirs are left to the caller).
+pub fn Layout.delete_files(l: Layout) needs { std.sys.Fs } {
+    for p in l.paths { std.sys.Fs.remove(p) ?? () }
+}
+
+/// Moves the files to a new save directory.
+pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..l.paths.len() {
+        let rel = std.path.relative(l.root, l.paths[i])
+        let dst = std.path.join(new_root, rel)
+        if std.sys.Fs.exists(l.paths[i])? {
+            std.sys.Fs.make_dir_all(std.path.parent(dst) ?? new_root.clone())?
+            std.sys.Fs.rename(l.paths[i], dst)?
+        }
+        l.paths[i] = move dst
+    }
+    l.root = new_root.clone()
+}

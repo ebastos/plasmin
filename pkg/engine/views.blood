@@ -1,0 +1,286 @@
+namespace engine
+
+@derive(std.Json)
+pub struct TorrentView {
+    pub hash: str,
+    pub name: str,
+    pub size: u64,
+    pub total_size: u64,
+    pub progress: f64,
+    pub dlspeed: u64,
+    pub upspeed: u64,
+    pub priority: u64,
+    pub num_seeds: u64,
+    pub num_complete: u64,
+    pub num_leechs: u64,
+    pub num_incomplete: u64,
+    pub ratio: f64,
+    pub eta: u64,
+    pub state: str,
+    pub seq_dl: bool,
+    pub f_l_piece_prio: bool,
+    pub force_start: bool,
+    pub category: str,
+    pub tags: str,
+    pub save_path: str,
+    pub content_path: str,
+    pub added_on: i64,
+    pub completion_on: i64,
+    pub amount_left: u64,
+    pub completed: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub downloaded_session: u64,
+    pub uploaded_session: u64,
+    pub dl_limit: u64,
+    pub up_limit: u64,
+    pub ratio_limit: f64,
+    pub seeding_time_limit: i64,
+    pub magnet_uri: str,
+    pub tracker: str,
+    pub time_active: u64,
+    pub seeding_time: u64,
+    pub availability: f64,
+    pub num_peers: u64,
+    pub error: str,
+    pub private: bool,
+    pub pieces_have: u64,
+    pub pieces_num: u64,
+    pub piece_size: u64,
+    pub wasted: u64,
+    pub comment: str,
+}
+
+@derive(std.Json)
+pub struct FileView { pub index: u64, pub name: str, pub size: u64, pub progress: f64, pub priority: u64, pub piece_range: Vec<u64>, pub is_seed: bool }
+
+@derive(std.Json)
+pub struct TrackerView { pub url: str, pub status: u64, pub tier: u64, pub num_peers: u64, pub num_seeds: u64, pub num_leeches: u64, pub msg: str }
+
+@derive(std.Json)
+pub struct PeerView { pub ip: str, pub port: u64, pub client: str, pub progress: f64, pub dl_speed: u64, pub up_speed: u64, pub downloaded: u64, pub uploaded: u64, pub flags: str, pub connection: str }
+
+@derive(std.Json)
+pub struct TransferView {
+    pub dl_info_speed: u64,
+    pub dl_info_data: u64,
+    pub up_info_speed: u64,
+    pub up_info_data: u64,
+    pub dl_rate_limit: u64,
+    pub up_rate_limit: u64,
+    pub dht_nodes: u64,
+    pub connection_status: str,
+    pub use_alt_speed_limits: bool,
+    pub total_peers: u64,
+}
+
+@derive(std.Json)
+pub struct LogView { pub id: u64, pub message: str }
+
+@derive(std.Json)
+pub struct CategoryView { pub name: str, pub save_path: str }
+
+pub fn qbit_state(t: TorrentRec) -> str {
+    let seeding = t.is_finished()
+    let busy = t.dl_rate > 0 || t.ul_rate > 0
+    match t.state {
+        .Error => "error",
+        .Paused => if seeding { "pausedUP" } else { "pausedDL" },
+        .Checking => if seeding { "checkingUP" } else { "checkingDL" },
+        .Metadata => if t.force_start { "forcedMetaDL" } else { "metaDL" },
+        .Queued => if seeding { "queuedUP" } else { "queuedDL" },
+        .Seeding => if t.force_start { "forcedUP" } else if t.ul_rate > 0 { "uploading" } else { "stalledUP" },
+        .Downloading => if t.force_start { "forcedDL" } else if busy || t.dl_rate > 0 { "downloading" } else { "stalledDL" },
+    }
+}
+
+priv fn ip_str(a: std.sys.SocketAddr) -> (str, u64) {
+    match a {
+        .V4 { ip, port } => {
+            let x = ip.addr
+            ("${(x >> 24) & 255}.${(x >> 16) & 255}.${(x >> 8) & 255}.${x & 255}", port.to_u64())
+        }
+        .V6 { port, .. } => ("ipv6", port.to_u64()),
+    }
+}
+
+pub fn addr_str(a: std.sys.SocketAddr) -> str {
+    let p = ip_str(a)
+    "${p.0}:${p.1}"
+}
+
+pub fn torrent_view(t: TorrentRec) -> TorrentView {
+    let total = t.total_size()
+    let done = t.completed_bytes()
+    let left = t.left_bytes()
+    let wanted = if t.layout is .Some(l) {
+        let w: u64 = 0
+        for i in 0..l.paths.len() { if l.priority[i] > 0 { w += l.lengths[i] } }
+        w
+    } else { 0 }
+    let progress = if total == 0 { 0.0 } else if left == 0 && t.meta.is_some() { 1.0 } else { (wanted - std.num.min(left, wanted)).to_f64() / std.num.max(wanted, 1).to_f64() }
+    let seeds: u64 = 0
+    let leechs: u64 = 0
+    for p in t.peers {
+        if !p.connected { continue }
+        if p.has_all || (p.have.len > 0 && p.have.is_complete()) { seeds += 1 } else { leechs += 1 }
+    }
+    let sc: u64 = 0
+    let lc: u64 = 0
+    let first_tracker = ""
+    for tr in t.trackers {
+        sc = std.num.max(sc, tr.seeds)
+        lc = std.num.max(lc, tr.leechers)
+        if tr.status == 2 && first_tracker.is_empty() { first_tracker = tr.url.clone() }
+    }
+    let avail = if t.availability.is_empty() { 0.0 } else {
+        let m: u64 = std.u64.MAX
+        let have_n: u64 = 0
+        for k in 0..t.availability.len() {
+            let a = t.availability[k].to_u64()
+            if a < m { m = a }
+            if a > m { have_n += 1 }
+        }
+        m.to_f64() + have_n.to_f64() / t.availability.len().to_f64()
+    }
+    let eta: u64 = if left == 0 { 0 } else if t.dl_rate == 0 { 8640000 } else { left / t.dl_rate }
+    let content = if t.layout is .Some(l) { if l.paths.len() == 1 { l.paths[0].clone() } else { std.path.join(t.save_path, t.name) } } else { t.save_path.clone() }
+    let priv_flag = if t.meta is .Some(m) { m.private } else { false }
+    let plen = if t.meta is .Some(m) { m.piece_length } else { 0 }
+    TorrentView {
+        hash: t.hash_hex.clone(),
+        name: t.name.clone(),
+        size: wanted,
+        total_size: total,
+        progress,
+        dlspeed: t.dl_rate,
+        upspeed: t.ul_rate,
+        priority: t.queue_pos + 1,
+        num_seeds: seeds,
+        num_complete: sc,
+        num_leechs: leechs,
+        num_incomplete: lc,
+        ratio: if t.downloaded == 0 { if t.uploaded > 0 { 9999.0 } else { 0.0 } } else { t.uploaded.to_f64() / t.downloaded.to_f64() },
+        eta,
+        state: qbit_state(t),
+        seq_dl: t.sequential,
+        f_l_piece_prio: t.first_last_first,
+        force_start: t.force_start,
+        category: t.category.clone(),
+        tags: std.text.join(t.tags, ", "),
+        save_path: t.save_path.clone(),
+        content_path: move content,
+        added_on: t.added_on,
+        completion_on: t.completion_on,
+        amount_left: left,
+        completed: done,
+        downloaded: t.downloaded,
+        uploaded: t.uploaded,
+        downloaded_session: t.downloaded_session,
+        uploaded_session: t.uploaded_session,
+        dl_limit: t.dl_limit,
+        up_limit: t.up_limit,
+        ratio_limit: t.ratio_limit,
+        seeding_time_limit: t.seeding_time_limit,
+        magnet_uri: magnet_of(t),
+        tracker: move first_tracker,
+        time_active: t.active_secs,
+        seeding_time: t.seeding_secs,
+        availability: avail,
+        num_peers: t.peers.len(),
+        error: t.error_msg.clone(),
+        private: priv_flag,
+        pieces_have: t.have.count(),
+        pieces_num: t.piece_count(),
+        piece_size: plen,
+        wasted: t.wasted,
+        comment: "",
+    }
+}
+
+pub fn file_views(t: TorrentRec) -> Vec<FileView> {
+    let out: Vec<FileView> = []
+    let .Some(l) = t.layout else { return move out }
+    let .Some(m) = t.meta else { return move out }
+    for i in 0..l.paths.len() {
+        let len = l.lengths[i]
+        let first = l.offsets[i] / l.piece_length
+        let last = if len == 0 { first } else { (l.offsets[i] + len - 1) / l.piece_length }
+        let done: u64 = 0
+        if len > 0 {
+            for p in first..=last {
+                if !t.have.has(p) { continue }
+                let ps = p * l.piece_length
+                let pe = ps + m.piece_size(p)
+                let s = std.num.max(ps, l.offsets[i])
+                let e = std.num.min(pe, l.offsets[i] + len)
+                if e > s { done += e - s }
+            }
+        }
+        let rel = std.path.relative(t.save_path, l.paths[i])
+        out.push(FileView { index: i, name: move rel, size: len, progress: if len == 0 { 1.0 } else { done.to_f64() / len.to_f64() }, priority: l.priority[i].to_u64(), piece_range: [first, last], is_seed: done == len })
+    }
+    move out
+}
+
+pub fn tracker_views(t: TorrentRec) -> Vec<TrackerView> {
+    let out: Vec<TrackerView> = []
+    for tr in t.trackers {
+        out.push(TrackerView { url: tr.url.clone(), status: tr.status, tier: tr.tier, num_peers: tr.peers, num_seeds: tr.seeds, num_leeches: tr.leechers, msg: tr.msg.clone() })
+    }
+    move out
+}
+
+pub fn peer_views(t: TorrentRec) -> Vec<PeerView> {
+    let out: Vec<PeerView> = []
+    let n = t.piece_count()
+    for p in t.peers {
+        if !p.connected { continue }
+        let a = ip_str(p.addr)
+        let have = if p.has_all { n } else { p.have.count() }
+        let flags = ""
+        if !p.peer_choking && p.am_interested { flags.push("D ") } else if p.am_interested { flags.push("d ") }
+        if !p.am_choking && p.peer_interested { flags.push("U ") } else if p.peer_interested { flags.push("u ") }
+        if p.incoming { flags.push("I ") }
+        if p.optimistic { flags.push("O ") }
+        if p.ext_pex > 0 { flags.push("X ") }
+        out.push(PeerView {
+            ip: a.0, port: a.1, client: p.client.clone(),
+            progress: if n == 0 { 0.0 } else { have.to_f64() / n.to_f64() },
+            dl_speed: p.dl_rate, up_speed: p.ul_rate, downloaded: p.downloaded, uploaded: p.uploaded,
+            flags: flags.trim(), connection: "BT",
+        })
+    }
+    move out
+}
+
+pub fn transfer_view(st: Session) -> TransferView {
+    let peers: u64 = 0
+    for t in st.torrents { peers += t.peers.len() }
+    TransferView {
+        dl_info_speed: st.dl_rate, dl_info_data: st.dl_total, up_info_speed: st.ul_rate, up_info_data: st.ul_total,
+        dl_rate_limit: st.dl_bucket.rate, up_rate_limit: st.ul_bucket.rate, dht_nodes: st.dht_nodes,
+        connection_status: if peers > 0 { "connected" } else { "firewalled" },
+        use_alt_speed_limits: st.settings.use_alt_speed_limits,
+        total_peers: peers,
+    }
+}
+
+/// Filters like qBittorrent's `filter` query: all, downloading, seeding, completed, paused, active, inactive, stalled, errored.
+pub fn matches_filter(t: TorrentRec, filter: str, category: Option<str>, tag: Option<str>) -> bool {
+    if category is .Some(c) { if t.category != c { return false } }
+    if tag is .Some(g) { if !t.tags.contains(g) { return false } }
+    let s = qbit_state(t)
+    if filter == "" || filter == "all" { return true }
+    if filter == "downloading" { return s.ends_with("DL") || s == "downloading" }
+    if filter == "seeding" { return s.ends_with("UP") || s == "uploading" }
+    if filter == "completed" { return t.is_finished() }
+    if filter == "paused" || filter == "stopped" { return t.paused }
+    if filter == "resumed" || filter == "running" { return !t.paused }
+    if filter == "active" { return t.dl_rate > 0 || t.ul_rate > 0 }
+    if filter == "inactive" { return t.dl_rate == 0 && t.ul_rate == 0 }
+    if filter == "stalled" { return s.starts_with("stalled") }
+    if filter == "errored" { return s == "error" }
+    if filter == "checking" { return s.starts_with("checking") }
+    true
+}

@@ -1,0 +1,40 @@
+namespace tracker
+
+test "http url" {
+    let a = Announce { info_hash: [0x12, 0xab, 'a'], peer_id: std.bytes.of_str("-PL0001-"), port: 6881, left: 10, event: .Started }
+    let u = http_url("http://t/announce", a)
+    assert u.starts_with("http://t/announce?info_hash=%12%ABa&peer_id=-PL0001-&port=6881")
+    assert u.contains("&event=started")
+}
+
+test "http reply compact" {
+    let body = bencode.encode(.Dict([
+        bencode.entry("interval", .Int(900)),
+        bencode.entry("peers", .Bytes([10, 0, 0, 1, 0x1a, 0xe1])),
+    ]))
+    let r = parse_http_reply(body)?
+    assert r.interval == 900
+    assert r.peers.len() == 1
+}
+
+test "http failure" {
+    let body = bencode.encode(.Dict([bencode.entry("failure reason", bencode.str_value("nope"))]))
+    let r = try parse_http_reply(body)
+    assert r.is_err()
+}
+
+test "udp packets" {
+    assert udp_connect_packet(7).len() == 16
+    let a = Announce { info_hash: Vec.filled(20, 1), peer_id: Vec.filled(20, 2), port: 1 }
+    assert udp_announce_packet(5, 9, a).len() == 98
+    let reply: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 7, 8, 0, 0, 0, 2, 0, 0, 0, 3, 1, 2, 3, 4, 0, 80]
+    let r = parse_udp_announce(reply, 9)?
+    assert r.interval == 1800 && r.leechers == 2 && r.seeders == 3 && r.peers.len() == 1
+}
+
+test "host port" {
+    let hp = host_port("udp://tracker.opentrackr.org:1337/announce", 80)?
+    assert hp.0 == "tracker.opentrackr.org" && hp.1 == 1337
+    assert parse_ipv4("1.2.3.4") is .Some(_)
+    assert parse_ipv4("1.2.3") is .None
+}

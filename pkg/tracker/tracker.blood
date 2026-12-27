@@ -1,0 +1,234 @@
+namespace tracker
+
+@derive(Copy, Show, Eq)
+pub enum Event { None, Started, Stopped, Completed }
+
+pub struct Announce {
+    pub info_hash: Vec<u8>,
+    pub peer_id: Vec<u8>,
+    pub port: u16,
+    pub uploaded: u64 = 0,
+    pub downloaded: u64 = 0,
+    pub left: u64 = 0,
+    pub event: Event = .None,
+    pub num_want: u32 = 200,
+    pub key: u32 = 0,
+}
+
+pub struct Reply {
+    pub interval: u64 = 1800,
+    pub seeders: u64 = 0,
+    pub leechers: u64 = 0,
+    pub peers: Vec<std.sys.SocketAddr> = [],
+}
+
+@derive(Show, Eq)
+pub enum Error { Failure { reason: str }, Malformed, Network { detail: str }, Timeout, Unsupported { url: str } }
+
+priv const HEX: str = "0123456789ABCDEF"
+
+pub fn url_bytes(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if ok { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(HEX.byte((c >> 4).to_u64()))
+            out.push_byte(HEX.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn http_url(base: str, a: Announce) -> str {
+    let s = base.clone()
+    s.push(if base.contains("?") { "&" } else { "?" })
+    s.push("info_hash=${url_bytes(a.info_hash)}&peer_id=${url_bytes(a.peer_id)}")
+    s.push("&port=${a.port}&uploaded=${a.uploaded}&downloaded=${a.downloaded}&left=${a.left}")
+    s.push("&compact=1&numwant=${a.num_want}&key=${a.key}")
+    match a.event {
+        .Started => s.push("&event=started"),
+        .Stopped => s.push("&event=stopped"),
+        .Completed => s.push("&event=completed"),
+        .None => {}
+    }
+    move s
+}
+
+priv fn int_of(v: bencode.Value, k: str) -> u64 {
+    let .Some(x) = v.lookup(k) else { return 0 }
+    std.num.max(x.as_int() ?? 0, 0).to_u64()
+}
+
+pub fn parse_http_reply(body: [u8]) -> Reply fails { Error } {
+    let v = bencode.decode(body) catch { _ => fail .Malformed }
+    if v.lookup("failure reason") is .Some(f) { fail .Failure { reason: f.as_str() ?? "unknown" } }
+    let r = Reply { interval: std.num.max(int_of(v, "interval"), 60), seeders: int_of(v, "complete"), leechers: int_of(v, "incomplete") }
+    if v.lookup("peers") is .Some(p) {
+        if p.as_bytes() is .Some(b) { r.peers = wire.parse_compact_v4(b.view_of()) }
+        else if p is .List(items) {
+            for it in items {
+                let ip = if it.lookup("ip") is .Some(i) { i.as_str() ?? "" } else { "" }
+                let port = int_of(it, "port")
+                if parse_ipv4(ip) is .Some(a) { r.peers.push(.V4 { ip: a, port: port.to_u16() }) }
+            }
+        }
+    }
+    move r
+}
+
+pub fn parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let addr: u32 = 0
+    for p in parts {
+        let n: Option<u64> = try std.num.parse_u64(p)
+        let .Some(x) = n else { return .None }
+        if x > 255 { return .None }
+        addr = (addr << 8) | x.to_u32()
+    }
+    .Some(std.sys.Ipv4Addr { addr })
+}
+
+/// HTTPS through the system curl, for trackers that only offer TLS 1.2 (pkg/tls speaks TLS 1.3).
+pub fn curl_get(url: str) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-sSfL", "--max-time", "20", "-A", "Plasmin/0.1", url.clone()]
+    let out = std.sys.run_bytes(cmd, 4 * 1024 * 1024) catch { e => fail .Network { detail: "curl: ${e.kind}" } }
+    if !(out.status is .Code { code: 0 }) { fail .Network { detail: "curl failed" } }
+    move out.stdout
+}
+
+pub fn http_announce(url: str, a: Announce) -> Reply needs { http.Client, std.sys.Process } fails { Error } {
+    let full = http_url(url, a)
+    let r = try http_announce_native(full)
+    match r {
+        .Ok(rep) => move rep,
+        .Err(e) => {
+            let tls = if e is .Network { detail } { detail.contains("tls") || detail.contains("HTTP 30") } else { false }
+            if !tls { fail e }
+            parse_http_reply(curl_get(full)?)?
+        }
+    }
+}
+
+priv fn http_announce_native(full: str) -> Reply needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.get(full.clone())
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(2 * 1024 * 1024)
+    let resp = http.Client.execute(req) catch { e => fail .Network { detail: "$e" } }
+    if resp.status != 200 { fail .Network { detail: "HTTP ${resp.status}" } }
+    parse_http_reply(resp.body)?
+}
+
+// ---- UDP tracker protocol (BEP 15) ----
+
+pub const UDP_MAGIC: u64 = 0x41727101980
+
+pub fn udp_connect_packet(tx: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(UDP_MAGIC)
+    b.push_u32_be(0)
+    b.push_u32_be(tx)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn udp_announce_packet(conn: u64, tx: u32, a: Announce) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(conn)
+    b.push_u32_be(1)
+    b.push_u32_be(tx)
+    b.push_bytes(a.info_hash)
+    b.push_bytes(a.peer_id)
+    b.push_u64_be(a.downloaded)
+    b.push_u64_be(a.left)
+    b.push_u64_be(a.uploaded)
+    let ev: u32 = match a.event { .None => 0, .Completed => 1, .Started => 2, .Stopped => 3 }
+    b.push_u32_be(ev)
+    b.push_u32_be(0)
+    b.push_u32_be(a.key)
+    b.push_u32_be(a.num_want)
+    b.push_u16_be(a.port)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn u64be(d: [u8], at: u64) -> u64 {
+    (wire.read_u32_be(d, at).to_u64() << 32) | wire.read_u32_be(d, at + 4).to_u64()
+}
+
+pub fn parse_udp_connect(d: [u8], tx: u32) -> u64 fails { Error } {
+    if d.len() < 16 || wire.read_u32_be(d, 0) != 0 || wire.read_u32_be(d, 4) != tx { fail .Malformed }
+    u64be(d, 8)
+}
+
+pub fn parse_udp_announce(d: [u8], tx: u32) -> Reply fails { Error } {
+    if d.len() >= 8 && wire.read_u32_be(d, 0) == 3 && wire.read_u32_be(d, 4) == tx {
+        let msg = std.text.from_utf8_slice(d[8..d.len()]) ?? "error"
+        fail .Failure { reason: msg }
+    }
+    if d.len() < 20 || wire.read_u32_be(d, 0) != 1 || wire.read_u32_be(d, 4) != tx { fail .Malformed }
+    Reply {
+        interval: std.num.max(wire.read_u32_be(d, 8).to_u64(), 60),
+        leechers: wire.read_u32_be(d, 12).to_u64(),
+        seeders: wire.read_u32_be(d, 16).to_u64(),
+        peers: wire.parse_compact_v4(d[20..d.len()]),
+    }
+}
+
+/// Splits "udp://host:port/path" into host and port.
+pub fn host_port(url: str, default_port: u16) -> (str, u16) fails { Error } {
+    let rest: str = if (try url.find("://")) is .Ok(i) { url[i + 3..url.len()].clone() } else { url.clone() }
+    let hostport: str = if (try rest.find("/")) is .Ok(i) { rest[0..i].clone() } else { rest.clone() }
+    if (try hostport.find(":")) is .Ok(i) {
+        let p: Option<u64> = try std.num.parse_u64(hostport[i + 1..hostport.len()])
+        let .Some(port) = p else { fail .Unsupported { url: url.clone() } }
+        return (hostport[0..i].clone(), port.to_u16())
+    }
+    (move hostport, default_port)
+}
+
+pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    if parse_ipv4(host) is .Some(ip) { return .V4 { ip, port } }
+    let addrs = std.sys.Dns.resolve(host) catch { e => fail .Network { detail: "dns: $e" } }
+    for a in addrs {
+        if parse_ipv4(a) is .Some(ip) { return .V4 { ip, port } }
+    }
+    fail .Network { detail: "no IPv4 address for $host" }
+}
+
+priv fn udp_exchange(fd: std.os.Fd, to: std.sys.SocketAddr, pkt: [u8], timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let tries: u64 = 0
+    while tries < 2 {
+        std.sys.Net.send_to(fd, to, pkt) catch { e => fail .Network { detail: "$e" } }
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < timeout_ms * 1_000_000 {
+            let buf = std.bytes.Bytes.with_capacity(2048)
+            let got = try std.sys.Net.recv_from(fd, mut buf, 2048)
+            if got is .Ok(_) {
+                if buf.len() > 0 { return std.bytes.Bytes.into_vec(move buf) }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        }
+        tries += 1
+    }
+    fail .Timeout
+}
+
+pub fn udp_announce(url: str, a: Announce, tx: u32) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let hp = host_port(url, 80)?
+    let to = resolve(hp.0, hp.1)?
+    let fd = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 }) catch { e => fail .Network { detail: "$e" } }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Network { detail: "$e" } }
+    let c = udp_exchange(fd, to, udp_connect_packet(tx), 4000)?
+    let conn = parse_udp_connect(c, tx)?
+    let r = udp_exchange(fd, to, udp_announce_packet(conn, tx + 1, a), 4000)?
+    parse_udp_announce(r, tx + 1)?
+}
+
+/// Announces to one tracker URL, choosing HTTP(S) or UDP by scheme.
+pub fn announce(url: str, a: Announce, tx: u32) -> Reply needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } fails { Error } {
+    if url.starts_with("udp://") { return udp_announce(url, a, tx)? }
+    if url.starts_with("http://") || url.starts_with("https://") { return http_announce(url, a)? }
+    fail .Unsupported { url: url.clone() }
+}

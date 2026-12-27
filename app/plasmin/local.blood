@@ -1,0 +1,126 @@
+namespace plasmin
+
+priv fn load_torrent(path: str) -> metainfo.Torrent needs { std.sys.Fs } fails { CliError } {
+    let data = std.sys.Fs.read(path) catch { e => fail .Usage { msg: "read $path: ${e.kind}" } }
+    metainfo.parse_torrent(data) catch { e => fail .Usage { msg: "$path: $e" } }
+}
+
+pub fn cmd_info(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if a.pos.is_empty() { fail .Usage { msg: "info needs a .torrent file" } }
+    let t = load_torrent(a.pos[0])?
+    let o = ""
+    o.push("name:        ${t.info.name}\n")
+    o.push("info hash:   ${metainfo.hex(t.info.info_hash)}\n")
+    o.push("size:        ${human_bytes(t.info.total_length)} (${t.info.total_length} bytes)\n")
+    o.push("pieces:      ${t.info.piece_count()} x ${human_bytes(t.info.piece_length)}\n")
+    o.push("private:     ${t.info.private}\n")
+    if !t.comment.is_empty() { o.push("comment:     ${t.comment}\n") }
+    if !t.created_by.is_empty() { o.push("created by:  ${t.created_by}\n") }
+    for k in 0..t.trackers.len() { for u in t.trackers[k] { o.push("tracker:     [tier $k] $u\n") } }
+    for w in t.web_seeds { o.push("web seed:    $w\n") }
+    o.push("files:\n")
+    for i in 0..t.info.files.len() {
+        let f = t.info.files[i]
+        o.push("  $i  ${human_bytes(f.length)}  ${std.text.join(f.path, "/")}${if f.pad { " (padding)" } else { "" }}\n")
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(o)) ?? ()
+}
+
+pub fn cmd_magnet(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if a.pos.is_empty() { fail .Usage { msg: "magnet needs a .torrent file" } }
+    let t = load_torrent(a.pos[0])?
+    std.sys.Stdio.write_out(std.bytes.of_str("${t.magnet().to_uri()}\n")) ?? ()
+}
+
+priv fn walk(path: str, rel: Vec<str>, mut out: Vec<(Vec<str>, str, u64)>) needs { std.sys.Fs } fails { CliError } {
+    let st = std.sys.Fs.stat(path) catch { e => fail .Usage { msg: "$path: ${e.kind}" } }
+    if st.kind == .Dir {
+        let entries = std.sys.Fs.list(path) catch { e => fail .Usage { msg: "$path: ${e.kind}" } }
+        let names: Vec<str> = []
+        for e in entries { if !e.name.starts_with(".") { names.push(e.name.clone()) } }
+        names.sort()
+        for n in names {
+            let r = rel.clone()
+            r.push(n.clone())
+            walk(std.path.join(path, n), r, mut out)?
+        }
+    } else {
+        out.push((rel.clone(), path.clone(), st.len))
+    }
+}
+
+/// qBittorrent's automatic piece size: aim for about 1500 pieces, 16 KiB to 16 MiB.
+priv fn auto_piece(total: u64) -> u64 {
+    let p: u64 = 16384
+    while p < 16 * 1024 * 1024 && total / p > 1500 { p *= 2 }
+    p
+}
+
+pub fn cmd_create(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    if a.pos.is_empty() { fail .Usage { msg: "create needs a file or folder" } }
+    let root = std.path.normalize(a.pos[0])
+    let out_path = a.opt("o") ?? a.opt("output") ?? "${(std.path.file_name_in(std.path.host_flavor(), root) ?? "torrent")}.torrent"
+    let files: Vec<(Vec<str>, str, u64)> = []
+    walk(root, [], mut files)?
+    if files.is_empty() { fail .Usage { msg: "nothing to add" } }
+    let total: u64 = 0
+    for f in files { total += f.2 }
+    let plen = if a.opt("piece-size") is .Some(ps) { std.num.parse_u64(ps) ?? auto_piece(total) } else { auto_piece(total) }
+    // hash pieces across file boundaries
+    let pieces = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    for f in files {
+        let data = std.sys.Fs.read(f.1) catch { e => fail .Usage { msg: "${f.1}: ${e.kind}" } }
+        let off: u64 = 0
+        while off < data.len() {
+            let take = std.num.min(plen - buf.len(), data.len() - off)
+            buf.push_bytes(data.view_of()[off..off + take])
+            off += take
+            if buf.len() == plen { pieces.push_bytes(std.crypto.sha1(buf.view_of())); buf.clear() }
+        }
+    }
+    if buf.len() > 0 { pieces.push_bytes(std.crypto.sha1(buf.view_of())) }
+    let name = (std.path.file_name_in(std.path.host_flavor(), root) ?? "torrent")
+    let info_entries: Vec<bencode.Entry> = [
+        bencode.entry("name", bencode.str_value(name)),
+        bencode.entry("piece length", .Int(plen.to_i64())),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ]
+    let single = files.len() == 1 && files[0].0.is_empty()
+    if single { info_entries.push(bencode.entry("length", .Int(total.to_i64()))) } else {
+        let fl: Vec<bencode.Value> = []
+        for f in files {
+            let parts: Vec<bencode.Value> = []
+            for p in f.0 { parts.push(bencode.str_value(p)) }
+            fl.push(.Dict([bencode.entry("length", .Int(f.2.to_i64())), bencode.entry("path", .List(move parts))]))
+        }
+        info_entries.push(bencode.entry("files", .List(move fl)))
+    }
+    if a.flag("private") { info_entries.push(bencode.entry("private", .Int(1))) }
+    if a.opt("source") is .Some(src) { info_entries.push(bencode.entry("source", bencode.str_value(src))) }
+    let top: Vec<bencode.Entry> = [
+        bencode.entry("info", .Dict(move info_entries)),
+        bencode.entry("created by", bencode.str_value(engine.CLIENT_NAME)),
+        bencode.entry("creation date", .Int(std.sys.Clock.wall().ns / 1_000_000_000)),
+    ]
+    let trs = a.opts_all("t")
+    for x in a.opts_all("tracker") { trs.push(x.clone()) }
+    if !trs.is_empty() {
+        top.push(bencode.entry("announce", bencode.str_value(trs[0])))
+        let tiers: Vec<bencode.Value> = []
+        for u in trs { tiers.push(.List([bencode.str_value(u)])) }
+        top.push(bencode.entry("announce-list", .List(move tiers)))
+    }
+    let ws = a.opts_all("w")
+    for x in a.opts_all("web-seed") { ws.push(x.clone()) }
+    if !ws.is_empty() {
+        let l: Vec<bencode.Value> = []
+        for u in ws { l.push(bencode.str_value(u)) }
+        top.push(bencode.entry("url-list", .List(move l)))
+    }
+    if a.opt("comment") is .Some(c) { top.push(bencode.entry("comment", bencode.str_value(c))) }
+    let bytes = bencode.encode(.Dict(move top))
+    std.sys.Fs.write(out_path, bytes) catch { e => fail .Usage { msg: "$out_path: ${e.kind}" } }
+    let t = metainfo.parse_torrent(bytes) catch { e => fail .Usage { msg: "$e" } }
+    std.sys.Stdio.write_out(std.bytes.of_str("wrote $out_path\ninfo hash ${metainfo.hex(t.info.info_hash)}\n${t.magnet().to_uri()}\n")) ?? ()
+}

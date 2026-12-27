@@ -1,0 +1,196 @@
+namespace engine
+
+/// Once per second: rates, choking, state transitions, queueing and share limits.
+pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
+    // global limits
+    let alt = st.settings.use_alt_speed_limits
+    st.dl_bucket.rate = if alt { st.settings.alt_dl_limit } else { st.settings.dl_limit }
+    st.ul_bucket.rate = if alt { st.settings.alt_up_limit } else { st.settings.up_limit }
+    let dl: u64 = 0
+    let ul: u64 = 0
+    let slots = st.settings.max_uploads_per_torrent
+    let ratio_on = st.settings.max_ratio_enabled
+    let ratio_max = st.settings.max_ratio
+    let seed_on = st.settings.max_seeding_time_enabled
+    let seed_max = st.settings.max_seeding_time
+    let act = st.settings.max_ratio_act
+    let logs: Vec<str> = []
+    for t in mut st.torrents {
+        t.dl_rate = t.dl_window
+        t.ul_rate = t.ul_window
+        t.dl_window = 0
+        t.ul_window = 0
+        dl += t.dl_rate
+        ul += t.ul_rate
+        t.dl_bucket.rate = t.dl_limit
+        t.ul_bucket.rate = t.up_limit
+        for p in mut t.peers {
+            p.dl_rate = (p.dl_rate + p.dl_window) / 2
+            p.ul_rate = (p.ul_rate + p.ul_window) / 2
+            p.dl_window = 0
+            p.ul_window = 0
+        }
+        if t.paused { if t.state != .Error { t.state = .Paused } ; continue }
+        if t.state == .Checking { continue }
+        if t.meta.is_none() { t.state = .Metadata }
+        else if t.is_finished() {
+            if t.state != .Seeding {
+                if t.state == .Downloading { logs.push("finished: ${t.name}") }
+                t.state = .Seeding
+                if t.completion_on == 0 { t.completion_on = unix }
+                t.dirty = true
+            }
+        } else if t.state == .Seeding || t.state == .Metadata || t.state == .Paused { t.state = .Downloading }
+        if t.state != .Queued { t.active_secs += 1 }
+        if t.state == .Seeding { t.seeding_secs += 1 }
+        choke(mut t, slots, tick)
+        // share limits
+        if t.state == .Seeding {
+            let rl = if t.ratio_limit >= 0.0 { t.ratio_limit } else if t.ratio_limit == -2.0 && ratio_on { ratio_max } else { -1.0 }
+            let ratio = if t.downloaded == 0 { 0.0 } else { t.uploaded.to_f64() / t.downloaded.to_f64() }
+            let sl: i64 = if t.seeding_time_limit >= 0 { t.seeding_time_limit } else if t.seeding_time_limit == -2 && seed_on { seed_max.to_i64() } else { -1 }
+            let hit = (rl >= 0.0 && ratio >= rl && t.downloaded > 0) || (sl >= 0 && t.seeding_secs >= sl.to_u64() * 60)
+            if hit {
+                logs.push("share limit reached: ${t.name}")
+                if act == 0 { t.paused = true } else { t.remove = if act == 2 { 2 } else { 1 } }
+                t.dirty = true
+            }
+        }
+    }
+    st.dl_rate = dl
+    st.ul_rate = ul
+    for l in logs { st.push_log(l.clone()) }
+    queue(mut st)
+}
+
+/// Tit-for-tat with one rotating optimistic slot.
+priv fn choke(mut t: TorrentRec, slots: u64, tick: u64) {
+    let seeding = t.state == .Seeding
+    let order: Vec<u64> = []
+    for i in 0..t.peers.len() { if t.peers[i].connected && t.peers[i].peer_interested { order.push(i) } }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let ra = if seeding { t.peers[a].ul_rate } else { t.peers[a].dl_rate }
+        let rb = if seeding { t.peers[b].ul_rate } else { t.peers[b].dl_rate }
+        rb.cmp(ra)
+    }
+    let regular = if slots > 1 { slots - 1 } else { slots }
+    let unchoke: Set<u64> = Set.new()
+    for k in 0..std.num.min(regular, order.len()) { unchoke.insert(order[k]) }
+    // optimistic unchoke rotates every 30 seconds
+    if order.len() > regular {
+        let rest = order.len() - regular
+        let pick = order[regular + (tick / 30) % rest]
+        unchoke.insert(pick)
+    }
+    for i in 0..t.peers.len() { t.peers[i].want_choke = !unchoke.contains(i) }
+}
+
+/// qBittorrent-style queueing: at most N active downloads/uploads/total.
+priv fn queue(mut st: Session) {
+    if !st.settings.queueing_enabled {
+        for t in mut st.torrents { if t.state == .Queued { t.state = if t.is_finished() { .Seeding } else { .Downloading } } }
+        return
+    }
+    let max_dl = st.settings.max_active_downloads
+    let max_up = st.settings.max_active_uploads
+    let max_all = st.settings.max_active_torrents
+    let order: Vec<u64> = []
+    for i in 0..st.torrents.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => st.torrents[a].queue_pos.cmp(st.torrents[b].queue_pos) }
+    let dls: u64 = 0
+    let ups: u64 = 0
+    let all: u64 = 0
+    for i in order {
+        let t = st.torrents[i]
+        if t.paused || t.state == .Checking || t.state == .Error { continue }
+        let seeding = t.is_finished()
+        let allowed = t.force_start || (all < max_all && (if seeding { ups < max_up } else { dls < max_dl }))
+        let next: State = if !allowed { .Queued } else if t.meta.is_none() { .Metadata } else if seeding { .Seeding } else { .Downloading }
+        if allowed && !t.force_start { all += 1; if seeding { ups += 1 } else { dls += 1 } }
+        st.torrents[i].state = next
+    }
+}
+
+/// Picks a tracker announce that is due. Returns (torrent id, url, announce, tier index).
+pub fn claim_announce(mut st: Session, now: u64) -> Option<(u64, u64, str, tracker.Announce)> {
+    let port = st.settings.listen_port
+    let pid = st.peer_id.clone()
+    for t in mut st.torrents {
+        let stopping = t.paused || t.remove > 0
+        if !t.is_active() && !(stopping && t.trackers.len() > 0) { continue }
+        if t.state == .Queued { continue }
+        let left = t.left_bytes()
+        let up = t.uploaded_session
+        let down = t.downloaded_session
+        let finished = t.is_finished()
+        for k in 0..t.trackers.len() {
+            if t.trackers[k].busy || t.trackers[k].next_ns > now { continue }
+            let sent = t.trackers[k].started_sent
+            if stopping && !sent { continue }
+            let event: tracker.Event = if stopping { .Stopped } else if !sent { .Started } else { .None }
+            let _ = finished
+            let url = t.trackers[k].url.clone()
+            t.trackers[k].busy = true
+            t.trackers[k].status = 3
+            let a = tracker.Announce { info_hash: t.info_hash.clone(), peer_id: pid.clone(), port, uploaded: up, downloaded: down, left: if t.meta.is_some() { left } else { 16384 }, event, key: (t.id * 7919).to_u32() }
+            return .Some((t.id, k, move url, move a))
+        }
+    }
+    .None
+}
+
+pub fn finish_announce(mut st: Session, tid: u64, k: u64, now: u64, event: tracker.Event, move result: Result<tracker.Reply, tracker.Error>) {
+    let .Some(ti) = st.find_id(tid) else { return }
+    finish_announce_t(mut st.torrents[ti], k, now, event, move result)
+}
+
+priv fn finish_announce_t(mut t: TorrentRec, k: u64, now: u64, event: tracker.Event, move result: Result<tracker.Reply, tracker.Error>) {
+    if k >= t.trackers.len() { return }
+    t.trackers[k].busy = false
+    match result {
+        .Ok(r) => {
+            t.trackers[k].status = 2
+            t.trackers[k].msg = ""
+            t.trackers[k].seeds = r.seeders
+            t.trackers[k].leechers = r.leechers
+            t.trackers[k].peers = r.peers.len()
+            t.trackers[k].next_ns = now + r.interval * 1_000_000_000
+            if event == .Started { t.trackers[k].started_sent = true }
+            if event == .Stopped { t.trackers[k].started_sent = false; t.trackers[k].next_ns = std.u64.MAX }
+            for a in r.peers { if !t.known.contains(a) { t.known.insert(a); t.candidates.push(a) } }
+        }
+        .Err(e) => {
+            t.trackers[k].status = 4
+            t.trackers[k].msg = "$e"
+            t.trackers[k].next_ns = now + 300_000_000_000
+            if event == .Stopped { t.trackers[k].next_ns = std.u64.MAX }
+        }
+    }
+}
+
+/// Torrent ids whose files need hashing.
+pub fn claim_check(mut st: Session) -> Option<(u64, metainfo.Info, storage.Layout)> {
+    for t in mut st.torrents {
+        if !t.check_requested || t.remove > 0 { continue }
+        let .Some(m) = t.meta else { continue }
+        let .Some(l) = t.layout else { continue }
+        t.check_requested = false
+        t.state = .Checking
+        t.jobs.clear()
+        return .Some((t.id, m.clone(), l.clone()))
+    }
+    .None
+}
+
+pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
+    let .Some(ti) = st.find_id(tid) else { return }
+    let n = have.len()
+    let bf = wire.Bitfield.new(n)
+    for i in 0..n { if have[i] { bf.set(i) } }
+    let t = st.torrents.items.slice_mut(ti, ti + 1)
+    t[0].have = move bf
+    t[0].state = .Downloading
+    t[0].dirty = true
+    let name = t[0].name.clone()
+    st.push_log("checked: $name")
+}

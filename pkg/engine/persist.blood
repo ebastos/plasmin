@@ -1,0 +1,146 @@
+namespace engine
+
+@derive(std.Json)
+pub struct SessionFile {
+    pub settings: Settings,
+    pub categories: Vec<CategoryView> = [],
+    pub tags: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ResumeFile {
+    pub hash: str,
+    pub name: str,
+    pub magnet: str,
+    pub save_path: str,
+    pub category: str = "",
+    pub tags: Vec<str> = [],
+    pub paused: bool = false,
+    pub sequential: bool = false,
+    pub first_last: bool = false,
+    pub file_prio: Vec<u64> = [],
+    pub have: str = "",
+    pub downloaded: u64 = 0,
+    pub uploaded: u64 = 0,
+    pub added_on: i64 = 0,
+    pub completion_on: i64 = 0,
+    pub seeding_secs: u64 = 0,
+    pub active_secs: u64 = 0,
+    pub queue_pos: u64 = 0,
+    pub dl_limit: u64 = 0,
+    pub up_limit: u64 = 0,
+    pub ratio_limit: f64 = -2.0,
+    pub seeding_time_limit: i64 = -2,
+    pub trackers: Vec<str> = [],
+    pub tiers: Vec<u64> = [],
+    pub web_seeds: Vec<str> = [],
+}
+
+priv fn tdir(st: Session) -> str { std.path.join(st.state_dir, "torrents") }
+
+pub fn resume_of(t: TorrentRec) -> ResumeFile {
+    let prio: Vec<u64> = []
+    for p in t.file_prio { prio.push(p.to_u64()) }
+    let urls: Vec<str> = []
+    let tiers: Vec<u64> = []
+    for tr in t.trackers { urls.push(tr.url.clone()); tiers.push(tr.tier) }
+    ResumeFile {
+        hash: t.hash_hex.clone(), name: t.name.clone(), magnet: magnet_of(t), save_path: t.save_path.clone(),
+        category: t.category.clone(), tags: t.tags.clone(), paused: t.paused, sequential: t.sequential, first_last: t.first_last_first,
+        file_prio: move prio, have: metainfo.hex(t.have.bits), downloaded: t.downloaded, uploaded: t.uploaded,
+        added_on: t.added_on, completion_on: t.completion_on, seeding_secs: t.seeding_secs, active_secs: t.active_secs,
+        queue_pos: t.queue_pos, dl_limit: t.dl_limit, up_limit: t.up_limit, ratio_limit: t.ratio_limit,
+        seeding_time_limit: t.seeding_time_limit, trackers: move urls, tiers: move tiers, web_seeds: t.web_seeds.clone(),
+    }
+}
+
+/// Collects (path, bytes) pairs to write for dirty torrents; clears their dirty flags.
+pub fn collect_saves(mut st: Session, all: bool) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let dir = tdir(st)
+    let cats: Vec<CategoryView> = []
+    st.categories.for_each { k, v => cats.push(CategoryView { name: k.clone(), save_path: v.clone() }) }
+    let sf = SessionFile { settings: st.settings.clone(), categories: move cats, tags: st.tags.clone() }
+    out.push((std.path.join(st.state_dir, "session.json"), std.bytes.of_str(std.json.encode(sf))))
+    for t in mut st.torrents {
+        if !t.dirty && !all { continue }
+        t.dirty = false
+        out.push((std.path.join(dir, "${t.hash_hex}.json"), std.bytes.of_str(std.json.encode(resume_of(t)))))
+        if t.meta is .Some(m) {
+            let p = std.path.join(dir, "${t.hash_hex}.info")
+            out.push((move p, m.raw.clone()))
+        }
+    }
+    move out
+}
+
+pub fn write_saves(dir: str, move items: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "torrents")) ?? ()
+    for it in move items {
+        let tmp = "${it.0}.tmp"
+        let ok = try std.sys.Fs.write(tmp, it.1)
+        if ok.is_ok() { std.sys.Fs.rename(tmp, it.0) ?? () }
+    }
+}
+
+pub fn forget_files(dir: str, hash: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(std.path.join(std.path.join(dir, "torrents"), "$hash.json")) ?? ()
+    std.sys.Fs.remove(std.path.join(std.path.join(dir, "torrents"), "$hash.info")) ?? ()
+}
+
+/// Loads settings and every saved torrent.
+pub fn load_session(mut st: Session) needs { std.sys.Fs } {
+    let sp = std.path.join(st.state_dir, "session.json")
+    if (std.sys.Fs.exists(sp) ?? false) {
+        let txt_o: Option<str> = try std.sys.Fs.read_text(sp)
+        if txt_o is .Some(txt) {
+            if (try std.json.decode<SessionFile>(txt)) is .Ok(sf) {
+                st.settings = sf.settings.clone()
+                for c in sf.categories { st.categories.insert(c.name.clone(), c.save_path.clone()) }
+                st.tags = sf.tags.clone()
+            }
+        }
+    }
+    let dir = tdir(st)
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let txt = std.sys.Fs.read_text(std.path.join(dir, e.name)) catch { _ => continue }
+        let r = std.json.decode<ResumeFile>(txt) catch { _ => continue }
+        restore(mut st, r)
+    }
+}
+
+priv fn restore(mut st: Session, r: ResumeFile) needs { std.sys.Fs } {
+    let p = AddParams { magnet: r.magnet.clone(), save_path: r.save_path.clone(), category: r.category.clone(), tags: r.tags.clone(), paused: .Some(r.paused), sequential: r.sequential, first_last: r.first_last, dl_limit: r.dl_limit, up_limit: r.up_limit, ratio_limit: r.ratio_limit, seeding_time_limit: r.seeding_time_limit }
+    let hash = add_torrent(mut st, move p, r.added_on) catch { _ => return }
+    let .Some(i) = st.find(hash) else { return }
+    restore_t(mut st.torrents[i], r, st.state_dir)
+}
+
+priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) needs { std.sys.Fs } {
+    t.name = r.name.clone()
+    t.downloaded = r.downloaded
+    t.uploaded = r.uploaded
+    t.completion_on = r.completion_on
+    t.seeding_secs = r.seeding_secs
+    t.active_secs = r.active_secs
+    t.queue_pos = r.queue_pos
+    t.web_seeds = r.web_seeds.clone()
+    t.trackers = []
+    for k in 0..r.trackers.len() { t.trackers.push(TrackerRec { url: r.trackers[k].clone(), tier: r.tiers.get_cloned(k) ?? k }) }
+    let prio: Vec<u8> = []
+    for x in r.file_prio { prio.push(std.num.min(x, 7).to_u8()) }
+    t.file_prio = move prio
+    let info_path = std.path.join(std.path.join(state_dir, "torrents"), "${r.hash}.info")
+    let raw = std.sys.Fs.read(info_path) catch { _ => return }
+    let info = metainfo.parse_info(raw) catch { _ => return }
+    attach_meta(mut t, move info)
+    // fast resume: trust the saved bitfield
+    let bits = metainfo.unhex(r.have) ?? []
+    if !bits.is_empty() {
+        t.have = wire.Bitfield.from_bytes(bits, t.piece_count())
+        t.check_requested = false
+    }
+    t.dirty = false
+}

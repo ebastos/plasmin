@@ -1,0 +1,142 @@
+namespace metainfo
+
+@derive(Show, Eq)
+pub enum Error { Bencode { inner: bencode.Error }, Missing { field: str }, Invalid { field: str } }
+
+pub struct FileEntry {
+    pub path: Vec<str>,
+    pub length: u64,
+    /// Byte offset of this file within the torrent's concatenated data.
+    pub offset: u64,
+    /// BEP 47 padding file.
+    pub pad: bool = false,
+}
+
+pub struct Info {
+    pub name: str,
+    pub piece_length: u64,
+    /// Concatenated 20-byte SHA-1 piece hashes.
+    pub pieces: Vec<u8>,
+    pub files: Vec<FileEntry>,
+    pub total_length: u64,
+    pub private: bool,
+    pub info_hash: Vec<u8>,
+    /// The bencoded info dictionary exactly as received (served via BEP 9).
+    pub raw: Vec<u8>,
+}
+
+pub struct Torrent {
+    pub info: Info,
+    /// BEP 12 tiers; a lone `announce` becomes one tier.
+    pub trackers: Vec<Vec<str>>,
+    pub web_seeds: Vec<str>,
+    pub comment: str = "",
+    pub created_by: str = "",
+    pub creation_date: i64 = 0,
+}
+
+pub fn Info.piece_count(i: Info) -> u64 { i.pieces.len() / 20 }
+
+pub fn Info.piece_hash(i: Info, index: u64) -> Vec<u8> { i.pieces.view_of()[index * 20..index * 20 + 20].to_vec() }
+
+pub fn Info.piece_size(i: Info, index: u64) -> u64 {
+    let start = index * i.piece_length
+    std.num.min(i.piece_length, i.total_length - start)
+}
+
+priv fn need<T>(move o: Option<T>, field: str) -> T fails { Error } {
+    let .Some(v) = move o else { fail .Missing { field: field.clone() } }
+    move v
+}
+
+priv fn bdecode(data: [u8]) -> bencode.Value fails { Error } {
+    bencode.decode(data) catch { e => fail .Bencode { inner: e } }
+}
+
+/// Parses a bencoded info dictionary (from a .torrent or a BEP 9 metadata exchange).
+pub fn parse_info(raw: [u8]) -> Info fails { Error } {
+    let v = bdecode(raw)?
+    let name = if opt_str(v.lookup("name.utf-8")) is .Some(n) { n } else { need(opt_str(v.lookup("name")), "name")? }
+    let plen = need(need(v.lookup("piece length"), "piece length")?.as_int(), "piece length")?
+    if plen <= 0 { fail .Invalid { field: "piece length" } }
+    let pieces: Vec<u8> = need(need(v.lookup("pieces"), "pieces")?.as_bytes(), "pieces")?.to_owned()
+    if pieces.len() % 20 != 0 { fail .Invalid { field: "pieces" } }
+    let private = (v.lookup("private") is .Some(p)) && (p.as_int() ?? 0) == 1
+    let files: Vec<FileEntry> = []
+    let total: u64 = 0
+    if v.lookup("files") is .Some(fl) {
+        let .List(items) = fl else { fail .Invalid { field: "files" } }
+        for f in items {
+            let len = need(need(f.lookup("length"), "length")?.as_int(), "length")?
+            if len < 0 { fail .Invalid { field: "length" } }
+            let pv = f.lookup("path.utf-8") ?? need(f.lookup("path"), "path")?
+            let .List(parts) = pv else { fail .Invalid { field: "path" } }
+            let path: Vec<str> = []
+            for part in parts {
+                let s = need(part.as_str(), "path")?
+                if s == ".." || s.contains("/") || s.contains("\\") { fail .Invalid { field: "path" } }
+                path.push(move s)
+            }
+            if path.is_empty() { fail .Invalid { field: "path" } }
+            let attr = (f.lookup("attr") is .Some(a)) && ((a.as_str() ?? "").contains("p"))
+            files.push(FileEntry { path: move path, length: len.to_u64(), offset: total, pad: attr })
+            total += len.to_u64()
+        }
+    } else {
+        let len = need(need(v.lookup("length"), "length")?.as_int(), "length")?
+        if len < 0 { fail .Invalid { field: "length" } }
+        files.push(FileEntry { path: [name.clone()], length: len.to_u64(), offset: 0 })
+        total = len.to_u64()
+    }
+    if name == ".." || name.contains("/") { fail .Invalid { field: "name" } }
+    let count = pieces.len() / 20
+    let pl = plen.to_u64()
+    if count != (total + pl - 1) / pl { fail .Invalid { field: "pieces" } }
+    let h = std.crypto.sha1(raw)
+    let ih: Vec<u8> = []
+    for b in h { ih.push(b) }
+    Info { name, piece_length: pl, pieces: move pieces, files: move files, total_length: total, private, info_hash: move ih, raw: raw.to_vec() }
+}
+
+priv fn opt_str(o: Option<view bencode.Value>) -> Option<str> {
+    let .Some(v) = o else { return .None }
+    v.as_str()
+}
+
+pub fn parse_torrent(data: [u8]) -> Torrent fails { Error } {
+    let span = bencode.dict_value_span(data, "info") catch {
+        NotFound { .. } => fail .Missing { field: "info" },
+        e => fail .Bencode { inner: e },
+    }
+    let info = parse_info(data[span.start..span.end])?
+    let v = bdecode(data)?
+    let tiers: Vec<Vec<str>> = []
+    if v.lookup("announce-list") is .Some(al) {
+        if al is .List(ts) {
+            for t in ts {
+                if t is .List(urls) {
+                    let tier: Vec<str> = []
+                    for u in urls { if u.as_str() is .Some(s) { tier.push(move s) } }
+                    if !tier.is_empty() { tiers.push(move tier) }
+                }
+            }
+        }
+    }
+    if tiers.is_empty() {
+        if opt_str(v.lookup("announce")) is .Some(a) { tiers.push([a]) }
+    }
+    let seeds: Vec<str> = []
+    if v.lookup("url-list") is .Some(ul) {
+        if ul is .List(us) {
+            for u in us { if u.as_str() is .Some(s) { seeds.push(move s) } }
+        } else if ul.as_str() is .Some(s) { seeds.push(move s) }
+    }
+    Torrent {
+        info: move info,
+        trackers: move tiers,
+        web_seeds: move seeds,
+        comment: opt_str(v.lookup("comment")) ?? "",
+        created_by: opt_str(v.lookup("created by")) ?? "",
+        creation_date: (if v.lookup("creation date") is .Some(d) { d.as_int() ?? 0 } else { 0 }),
+    }
+}

@@ -1,0 +1,67 @@
+namespace engine
+
+priv fn due_lookup(mut st: Session, now: u64) -> Option<(u64, Vec<u8>)> {
+    if !st.settings.dht { return .None }
+    for t in mut st.torrents {
+        if !t.is_active() || t.dht_next_ns > now { continue }
+        let private = if t.meta is .Some(m) { m.private } else { false }
+        if private { continue }
+        t.dht_next_ns = now + 60_000_000_000
+        return .Some((t.id, t.info_hash.clone()))
+    }
+    .None
+}
+
+priv fn deliver(mut st: Session, tid: u64, peers: Vec<std.sys.SocketAddr>, now: u64, nodes: u64) {
+    st.dht_nodes = nodes
+    let .Some(ti) = st.find_id(tid) else { return }
+    let fresh: u64 = 0
+    for a in peers {
+        if !st.torrents[ti].known.contains(a) {
+            st.torrents[ti].known.insert(a)
+            st.torrents[ti].candidates.push(a)
+            fresh += 1
+        }
+    }
+    let wait: u64 = if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
+    st.torrents[ti].dht_next_ns = now + wait * 1_000_000_000
+    let _ = fresh
+}
+
+pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let cfg = std.sync.Shared.with_mutex(s, { st => (st.settings.listen_port, st.settings.dht) })
+    let id = std.sys.Random.bytes(20) ?? Vec.filled(20, 3)
+    let secret = std.sys.Random.bytes(16) ?? Vec.filled(16, 5)
+    let d = dht.Dht { id: move id, secret: move secret }
+    let fd_r = try std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: cfg.0 })
+    let fd = match move fd_r {
+        .Ok(f) => move f,
+        .Err(_) => {
+            std.sync.Shared.with_mutex(s, { mut st => st.push_log("dht: cannot bind UDP port ${cfg.0}") })
+            std.sync.Shared.release_mutex(move s)
+            return
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let last_boot: u64 = 0
+    while !std.sync.Shared.with_mutex(s, { st => st.shutdown }) {
+        let now = std.sys.Clock.now()
+        if d.nodes.len() < 30 && now - last_boot > 20_000_000_000 {
+            dht.bootstrap(mut d, fd)
+            last_boot = now
+        }
+        let job = std.sync.Shared.with_mutex(s, { mut st => due_lookup(mut st, now) })
+        if job is .Some(j) {
+            let r = dht.lookup(mut d, fd, j.1, 12000, cfg.0)
+            let n = d.nodes.len()
+            let done = std.sys.Clock.now()
+            std.sync.Shared.with_mutex(s, { mut st => deliver(mut st, j.0, r.peers.clone(), done, n) })
+        } else {
+            dht.serve(mut d, fd, 1000)
+            let n = d.nodes.len()
+            std.sync.Shared.with_mutex(s, { mut st => st.dht_nodes = n })
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move s)
+}

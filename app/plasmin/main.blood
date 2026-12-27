@@ -1,0 +1,106 @@
+namespace plasmin
+
+@derive(Show, Eq)
+pub enum CliError { Usage { msg: str }, Remote { msg: str } }
+
+pub struct Args { pub cmd: str, pub pos: Vec<str>, pub opts: Vec<(str, str)>, pub flags: Vec<str> }
+
+pub fn Args.opt(a: Args, k: str) -> Option<str> {
+    for o in a.opts { if o.0 == k { return .Some(o.1.clone()) } }
+    .None
+}
+
+pub fn Args.opts_all(a: Args, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in a.opts { if o.0 == k { out.push(o.1.clone()) } }
+    move out
+}
+
+pub fn Args.flag(a: Args, k: str) -> bool { a.flags.contains(k) }
+
+/// Options that take a value; everything else starting with `-` is a flag.
+priv fn takes_value(k: str) -> bool {
+    let vs: Vec<str> = ["o", "output", "port", "state", "url", "web-port", "web-address", "max-peers", "select", "t", "tracker", "piece-size", "category", "tags", "save-path", "dl", "up", "filter", "prio", "files", "user", "pass", "comment", "name", "w", "web-seed", "ratio", "minutes", "how", "set", "peers", "username", "password", "source"]
+    vs.contains(k)
+}
+
+pub fn parse_args(raw: Vec<str>) -> Args {
+    let a = Args { cmd: "", pos: [], opts: [], flags: [] }
+    let i: u64 = 0
+    while i < raw.len() {
+        let x = raw[i]
+        if x.starts_with("-") && x.len() > 1 {
+            let k: str = if x.starts_with("--") { x[2..x.len()].clone() } else { x[1..x.len()].clone() }
+            if (try k.find("=")) is .Ok(eq) {
+                a.opts.push((k[0..eq].clone(), k[eq + 1..k.len()].clone()))
+            } else if takes_value(k) && i + 1 < raw.len() {
+                a.opts.push((move k, raw[i + 1].clone()))
+                i += 1
+            } else { a.flags.push(move k) }
+        } else if a.cmd.is_empty() { a.cmd = x.clone() } else { a.pos.push(x.clone()) }
+        i += 1
+    }
+    move a
+}
+
+const USAGE: str = """
+plasmin - a BitTorrent client written in Blood
+
+usage: plasmin <command> [options]
+
+Local commands:
+  download <magnet|hash|url|file>...  download now, exit when done (--seed keeps seeding)
+        -o DIR  --port N  --sequential  --first-last  --max-peers N  --quiet
+  daemon                         run the engine with the web UI and Web API
+        --state DIR  --port N  --web-port N  --web-address ADDR  -o DIR
+  info <file.torrent>            show torrent contents
+  magnet <file.torrent>          print a magnet link
+  create <path> -o out.torrent   make a torrent  [-t URL]... [-w URL]... [--private]
+        [--piece-size BYTES] [--comment TEXT] [--source TEXT]
+
+Remote commands (talk to a running daemon, --url http://127.0.0.1:8080):
+  add <magnet|hash|url|file>...  [--save-path DIR] [--category C] [--tags a,b]
+                                 [--paused] [--sequential] [--first-last] [--skip-check]
+  list [--filter F] [--category C]   status   log
+  pause|resume|recheck|reannounce|remove <hash|all>... [--delete-files]
+  files <hash>                   prio <hash> --files 0,1 --prio 0|1|6|7
+  trackers <hash>  add-tracker <hash> <url>...  remove-tracker <hash> <url>...
+  peers <hash>     add-peer <hash> <ip:port>...
+  limit <hash|all> [--dl BYTES] [--up BYTES]     global-limit [--dl B] [--up B]
+  share-limit <hash|all> --ratio R --minutes M
+  sequential|first-last|force-start <hash>...
+  queue <top|bottom|up|down> <hash>...
+  category <hash> <name>   tag <hash> <a,b>   untag <hash> <a,b>
+  move <hash> <dir>        rename <hash> <name>
+  categories  tags  create-category <name> [--save-path DIR]
+  prefs  set-pref key=value...   alt-speed   shutdown
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let a = parse_args(std.os.args())
+        let r = try dispatch(a)
+        match r {
+            .Ok(code) => code,
+            .Err(e) => {
+                match e {
+                    .Usage { msg } => std.sys.Stdio.eprintln("plasmin: $msg"),
+                    .Remote { msg } => std.sys.Stdio.eprintln("plasmin: $msg"),
+                }
+                2
+            }
+        }
+    }
+}
+
+priv fn dispatch(a: Args) -> u8 needs { std.sys.Poll, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+    let c = a.cmd
+    if c == "" || c == "help" || a.flag("h") || a.flag("help") { std.sys.Stdio.write_out(std.bytes.of_str(USAGE)) ?? (); return 0 }
+    if c == "download" || c == "dl" { cmd_download(a)?; return 0 }
+    if c == "info" { cmd_info(a)?; return 0 }
+    if c == "magnet" { cmd_magnet(a)?; return 0 }
+    if c == "create" { cmd_create(a)?; return 0 }
+    if c == "daemon" { cmd_daemon(a)?; return 0 }
+    cmd_remote(a)?
+    0
+}

@@ -1,0 +1,304 @@
+namespace plasmin
+
+pub struct ServerCtl { pub shared: std.sync.Shared<std.sync.Mutex<engine.Session>> }
+
+priv fn json(move s: str) -> http.Response { http.Response.text(200, move s).with_content_type("application/json") }
+priv fn ok() -> http.Response { http.Response.text(200, "Ok.") }
+priv fn bad(code: u16, msg: str) -> http.Response { http.Response.text(code, msg.clone()) }
+
+priv fn sid_of(st: engine.Session) -> str {
+    let b = std.bytes.of_str(st.settings.web_ui_password)
+    for x in st.peer_id { b.push(x) }
+    metainfo.hex(std.crypto.sha1(b))
+}
+
+priv fn authorized(st: engine.Session, req: http.Request) -> bool {
+    if st.settings.web_ui_password.is_empty() { return true }
+    let cookie = req.header("cookie") ?? ""
+    let want = "SID=${sid_of(st)}"
+    for part in cookie.split(";") { if part.trim() == want { return true } }
+    false
+}
+
+/// Merges a JSON object of preference keys into the current settings.
+priv fn apply_prefs(mut st: engine.Session, text: str) -> bool {
+    let cur = std.json.encode(st.settings)
+    let a = std.json.decode_value_bytes(std.bytes.of_str(cur), 8) catch { _ => return false }
+    let b = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { _ => return false }
+    let .Object { keys, values } = a else { return false }
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = (try b.get(k)).ok() ?? values[i].clone()
+        o.push(k, v)
+    }
+    let merged = std.json.encode(o.finish())
+    let s = std.json.decode<engine.Settings>(merged) catch { _ => return false }
+    st.settings = move s
+    for t in mut st.torrents { t.dirty = true }
+    true
+}
+
+priv fn hashes_of(f: Form) -> str { f.get("hashes") ?? f.get("hash") ?? "" }
+
+priv fn info_list(st: engine.Session, f: Form) -> str {
+    let filter = f.get_or("filter", "all")
+    let cat = f.get("category")
+    let tag = f.get("tag")
+    let only = f.get("hashes")
+    let views: Vec<engine.TorrentView> = []
+    for t in st.torrents {
+        if t.remove > 0 { continue }
+        if only is .Some(h) { if !h.split("|").contains(t.hash_hex) { continue } }
+        if engine.matches_filter(t, filter, cat.clone(), tag.clone()) { views.push(engine.torrent_view(t)) }
+    }
+    let sort = f.get_or("sort", "")
+    let rev = f.flag("reverse")
+    if sort == "name" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => a.name.cmp(b.name) } }
+    else if sort == "size" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => a.size.cmp(b.size) } }
+    else if sort == "progress" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => (a.progress * 1000000.0).to_u64().cmp((b.progress * 1000000.0).to_u64()) } }
+    else if sort == "dlspeed" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => a.dlspeed.cmp(b.dlspeed) } }
+    else if sort == "upspeed" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => a.upspeed.cmp(b.upspeed) } }
+    else if sort == "added_on" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => a.added_on.cmp(b.added_on) } }
+    else if sort == "priority" { views.sort_by { (a: engine.TorrentView, b: engine.TorrentView) -> Ordering => a.priority.cmp(b.priority) } }
+    if rev { views.reverse() }
+    let off = f.u64_of("offset") ?? 0
+    let lim = f.u64_of("limit") ?? 0
+    if off > 0 || lim > 0 {
+        let s = std.num.min(off, views.len())
+        let e = if lim == 0 { views.len() } else { std.num.min(s + lim, views.len()) }
+        views = views.slice(s, e)
+    }
+    std.json.encode(views)
+}
+
+@derive(std.Json)
+priv struct MainData { rid: u64, full_update: bool, torrents: Map<str, engine.TorrentView>, categories: Map<str, engine.CategoryView>, tags: Vec<str>, server_state: engine.TransferView }
+
+priv fn maindata(st: engine.Session) -> str {
+    let ts: Map<str, engine.TorrentView> = Map.new()
+    for t in st.torrents { if t.remove == 0 { ts.insert(t.hash_hex.clone(), engine.torrent_view(t)) } }
+    let cats: Map<str, engine.CategoryView> = Map.new()
+    st.categories.for_each { k, v => cats.insert(k.clone(), engine.CategoryView { name: k.clone(), save_path: v.clone() }) }
+    std.json.encode(MainData { rid: st.rid, full_update: true, torrents: move ts, categories: move cats, tags: st.tags.clone(), server_state: engine.transfer_view(st) })
+}
+
+@derive(std.Json)
+priv struct Props {
+    save_path: str, creation_date: i64, piece_size: u64, comment: str, total_wasted: u64, total_uploaded: u64, total_uploaded_session: u64,
+    total_downloaded: u64, total_downloaded_session: u64, up_limit: u64, dl_limit: u64, time_elapsed: u64, seeding_time: u64,
+    nb_connections: u64, nb_connections_limit: u64, share_ratio: f64, addition_date: i64, completion_date: i64, created_by: str,
+    dl_speed_avg: u64, dl_speed: u64, eta: u64, last_seen: i64, peers: u64, peers_total: u64, pieces_have: u64, pieces_num: u64,
+    reannounce: u64, seeds: u64, seeds_total: u64, total_size: u64, up_speed_avg: u64, up_speed: u64, isPrivate: bool, hash: str, name: str, magnet_uri: str,
+}
+
+priv fn props(st: engine.Session, t: engine.TorrentRec) -> str {
+    let v = engine.torrent_view(t)
+    std.json.encode(Props {
+        save_path: v.save_path.clone(), creation_date: 0, piece_size: v.piece_size, comment: "", total_wasted: v.wasted,
+        total_uploaded: v.uploaded, total_uploaded_session: v.uploaded_session, total_downloaded: v.downloaded, total_downloaded_session: v.downloaded_session,
+        up_limit: v.up_limit, dl_limit: v.dl_limit, time_elapsed: v.time_active, seeding_time: v.seeding_time,
+        nb_connections: v.num_peers, nb_connections_limit: st.settings.max_connec_per_torrent, share_ratio: v.ratio, addition_date: v.added_on,
+        completion_date: v.completion_on, created_by: "", dl_speed_avg: if v.time_active > 0 { v.downloaded_session / v.time_active } else { 0 },
+        dl_speed: v.dlspeed, eta: v.eta, last_seen: 0, peers: v.num_leechs, peers_total: v.num_incomplete, pieces_have: v.pieces_have,
+        pieces_num: v.pieces_num, reannounce: 0, seeds: v.num_seeds, seeds_total: v.num_complete, total_size: v.total_size,
+        up_speed_avg: if v.time_active > 0 { v.uploaded_session / v.time_active } else { 0 }, up_speed: v.upspeed, isPrivate: v.private,
+        hash: v.hash.clone(), name: v.name.clone(), magnet_uri: v.magnet_uri.clone(),
+    })
+}
+
+priv fn piece_states(t: engine.TorrentRec) -> str {
+    let out: Vec<u64> = []
+    for i in 0..t.piece_count() {
+        if t.have.has(i) { out.push(2) } else if t.in_flight(i) { out.push(1) } else { out.push(0) }
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+priv struct LogEntry { id: u64, message: str, timestamp: i64, @std.Json(rename: "type") kind: u64 }
+
+priv fn logs(st: engine.Session, last: i64) -> str {
+    let out: Vec<LogEntry> = []
+    for k in 0..st.log.len() {
+        let id = st.log_base + k
+        if id.to_i64() > last { out.push(LogEntry { id, message: st.log[k].clone(), timestamp: 0, kind: 1 }) }
+    }
+    std.json.encode(out)
+}
+
+priv fn categories_json(st: engine.Session) -> str {
+    let cats: Map<str, engine.CategoryView> = Map.new()
+    st.categories.for_each { k, v => cats.insert(k.clone(), engine.CategoryView { name: k.clone(), save_path: v.clone() }) }
+    std.json.encode(cats)
+}
+
+priv fn export(t: engine.TorrentRec) -> Vec<u8> {
+    if !t.torrent_file.is_empty() { return t.torrent_file.clone() }
+    let .Some(m) = t.meta else { return [] }
+    // rebuild a .torrent around the raw info dictionary
+    let b = std.bytes.Bytes.new()
+    b.push_str("d")
+    if t.trackers.len() > 0 {
+        let u = t.trackers[0].url
+        b.push_str("8:announce${u.len()}:$u")
+    }
+    b.push_str("4:info")
+    b.push_bytes(m.raw)
+    b.push_str("e")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Handles one API call under the session lock. Returns the response and whether to shut down.
+priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let key = "$group/$method"
+    if key == "auth/login" {
+        let user = f.get_or("username", "")
+        let pass = f.get_or("password", "")
+        if st.settings.web_ui_password.is_empty() || (user == st.settings.web_ui_username && pass == st.settings.web_ui_password) {
+            return http.Response.text(200, "Ok.").with_header("set-cookie", "SID=${sid_of(st)}; HttpOnly; SameSite=Strict; path=/")
+        }
+        return http.Response.text(200, "Fails.")
+    }
+    if !authorized(st, req) { return bad(403, "Forbidden") }
+    if key == "auth/logout" { return ok() }
+    if key == "app/version" { return http.Response.text(200, "v5.0.0") }
+    if key == "app/webapiVersion" { return http.Response.text(200, "2.11.2") }
+    if key == "app/buildInfo" { return json("{\"qt\":\"none\",\"libtorrent\":\"plasmin-0.1.0\",\"boost\":\"none\",\"openssl\":\"blood-tls\",\"bitness\":64,\"app\":\"${engine.CLIENT_NAME}\"}") }
+    if key == "app/preferences" { return json(std.json.encode(st.settings)) }
+    if key == "app/setPreferences" { if apply_prefs(mut st, f.get_or("json", "{}")) { return ok() } ; return bad(400, "bad preferences") }
+    if key == "app/defaultSavePath" { return http.Response.text(200, st.settings.save_path.clone()) }
+    if key == "app/shutdown" { st.shutdown = true; return ok() }
+    if key == "log/main" { return json(logs(st, f.i64_of("last_known_id") ?? -1)) }
+    if key == "transfer/info" { return json(std.json.encode(engine.transfer_view(st))) }
+    if key == "transfer/speedLimitsMode" { return http.Response.text(200, if st.settings.use_alt_speed_limits { "1" } else { "0" }) }
+    if key == "transfer/toggleSpeedLimitsMode" { st.settings.use_alt_speed_limits = !st.settings.use_alt_speed_limits; return ok() }
+    if key == "transfer/setSpeedLimitsMode" { st.settings.use_alt_speed_limits = f.get_or("mode", "0") == "1"; return ok() }
+    if key == "transfer/downloadLimit" { return http.Response.text(200, "${st.settings.dl_limit}") }
+    if key == "transfer/uploadLimit" { return http.Response.text(200, "${st.settings.up_limit}") }
+    if key == "transfer/setDownloadLimit" { st.settings.dl_limit = f.u64_of("limit") ?? 0; return ok() }
+    if key == "transfer/setUploadLimit" { st.settings.up_limit = f.u64_of("limit") ?? 0; return ok() }
+    if key == "transfer/banPeers" { for p in f.get_or("peers", "").split("|") { engine.ban_peer(mut st, p.trim()) } ; return ok() }
+    if key == "sync/maindata" { return json(maindata(st)) }
+    if key == "torrents/info" { return json(info_list(st, f)) }
+    if key == "torrents/count" { return http.Response.text(200, "${st.torrents.len()}") }
+    if key == "torrents/categories" { return json(categories_json(st)) }
+    if key == "torrents/tags" { return json(std.json.encode(st.tags)) }
+    if key == "torrents/createCategory" {
+        let name = f.get_or("category", "")
+        if name.is_empty() { return bad(400, "category name is empty") }
+        st.categories.insert(name.clone(), f.get_or("savePath", ""))
+        return ok()
+    }
+    if key == "torrents/editCategory" { st.categories.insert(f.get_or("category", ""), f.get_or("savePath", "")); return ok() }
+    if key == "torrents/removeCategories" {
+        for c in f.get_or("categories", "").split("\n") {
+            let _ = st.categories.remove(c.trim())
+            for t in mut st.torrents { if t.category == c.trim() { t.category = "" } }
+        }
+        return ok()
+    }
+    if key == "torrents/createTags" { for tg in f.get_or("tags", "").split(",") { let x = tg.trim(); if !x.is_empty() && !st.tags.contains(x) { st.tags.push(x) } } ; return ok() }
+    if key == "torrents/deleteTags" {
+        let drop: Vec<str> = []
+        for tg in f.get_or("tags", "").split(",") { drop.push(tg.trim()) }
+        st.tags.retain { x => !drop.contains(x) }
+        for t in mut st.torrents { t.tags.retain { x => !drop.contains(x) } }
+        return ok()
+    }
+    if key == "torrents/add" {
+        let added: u64 = 0
+        let errors: Vec<str> = []
+        let tags: Vec<str> = []
+        for tg in f.get_or("tags", "").split(",") { if !tg.trim().is_empty() { tags.push(tg.trim()) } }
+        let srcs: Vec<engine.AddParams> = []
+        for u in f.get_or("urls", "").lines() {
+            let x = u.trim()
+            if x.starts_with("magnet:") { srcs.push(engine.AddParams { magnet: x.clone() }) }
+            else if x.len() == 40 { srcs.push(engine.AddParams { magnet: "magnet:?xt=urn:btih:$x" }) }
+            else if !x.is_empty() { errors.push("URL downloads go through the CLI: $x") }
+        }
+        for file in f.files { srcs.push(engine.AddParams { torrent: file.clone() }) }
+        let paused_opt: Option<bool> = if f.get("paused") is .Some(p) { .Some(p == "true") } else if f.get("stopped") is .Some(p) { .Some(p == "true") } else { .None }
+        for p in move srcs {
+            p.save_path = f.get_or("savepath", "")
+            p.category = f.get_or("category", "")
+            p.tags = tags.clone()
+            p.paused = paused_opt
+            p.sequential = f.flag("sequentialDownload")
+            p.first_last = f.flag("firstLastPiecePrio")
+            p.skip_check = f.flag("skip_checking")
+            p.rename = f.get_or("rename", "")
+            p.dl_limit = f.u64_of("dlLimit") ?? 0
+            p.up_limit = f.u64_of("upLimit") ?? 0
+            let r = try engine.add_torrent(mut st, move p, 0)
+            match r {
+                .Ok(_) => { added += 1 }
+                .Err(e) => errors.push("$e"),
+            }
+        }
+        if added == 0 && !errors.is_empty() { return bad(415, std.text.join(errors, "\n")) }
+        return ok()
+    }
+    let hs = hashes_of(f)
+    if key == "torrents/pause" || key == "torrents/stop" { engine.pause(mut st, hs); return ok() }
+    if key == "torrents/resume" || key == "torrents/start" { engine.resume(mut st, hs); return ok() }
+    if key == "torrents/delete" { engine.remove(mut st, hs, f.flag("deleteFiles")); return ok() }
+    if key == "torrents/recheck" { engine.recheck(mut st, hs); return ok() }
+    if key == "torrents/reannounce" { engine.reannounce(mut st, hs); return ok() }
+    if key == "torrents/setCategory" { engine.set_category(mut st, hs, f.get_or("category", "")); return ok() }
+    if key == "torrents/addTags" { engine.add_tags(mut st, hs, f.get_or("tags", "")); return ok() }
+    if key == "torrents/removeTags" { engine.remove_tags(mut st, hs, f.get_or("tags", "")); return ok() }
+    if key == "torrents/filePrio" { engine.set_file_prio(mut st, hs, f.get_or("id", ""), std.num.min(f.u64_of("priority") ?? 1, 7).to_u8()); return ok() }
+    if key == "torrents/setLocation" { engine.set_location(mut st, hs, f.get_or("location", "")); return ok() }
+    if key == "torrents/rename" { engine.rename(mut st, hs, f.get_or("name", "")); return ok() }
+    if key == "torrents/setDownloadLimit" { engine.set_limits(mut st, hs, f.u64_of("limit"), .None); return ok() }
+    if key == "torrents/setUploadLimit" { engine.set_limits(mut st, hs, .None, f.u64_of("limit")); return ok() }
+    if key == "torrents/setShareLimits" {
+        let ratio: f64 = std.num.parse_f64(f.get_or("ratioLimit", "-2")) ?? -2.0
+        engine.set_share_limits(mut st, hs, ratio, f.i64_of("seedingTimeLimit") ?? -2)
+        return ok()
+    }
+    if key == "torrents/toggleSequentialDownload" { engine.toggle_sequential(mut st, hs); return ok() }
+    if key == "torrents/toggleFirstLastPiecePrio" { engine.toggle_first_last(mut st, hs); return ok() }
+    if key == "torrents/setForceStart" { engine.force_start(mut st, hs, f.flag("value")); return ok() }
+    if key == "torrents/topPrio" { engine.move_queue(mut st, hs, "top"); return ok() }
+    if key == "torrents/bottomPrio" { engine.move_queue(mut st, hs, "bottom"); return ok() }
+    if key == "torrents/increasePrio" { engine.move_queue(mut st, hs, "increase"); return ok() }
+    if key == "torrents/decreasePrio" { engine.move_queue(mut st, hs, "decrease"); return ok() }
+    if key == "torrents/addTrackers" { engine.add_trackers(mut st, hs, f.get_or("urls", "")); return ok() }
+    if key == "torrents/removeTrackers" { engine.remove_trackers(mut st, hs, f.get_or("urls", "")); return ok() }
+    if key == "torrents/editTracker" { engine.edit_tracker(mut st, hs, f.get_or("origUrl", ""), f.get_or("newUrl", "")); return ok() }
+    if key == "torrents/addPeers" { engine.add_peers(mut st, hs, f.get_or("peers", "")); return ok() }
+    let .Some(i) = st.find(hs) else { return bad(404, "Torrent hash was not found") }
+    let t = st.torrents[i]
+    if key == "torrents/properties" { return json(props(st, t)) }
+    if key == "torrents/trackers" { return json(std.json.encode(engine.tracker_views(t))) }
+    if key == "torrents/files" { return json(std.json.encode(engine.file_views(t))) }
+    if key == "torrents/peers" || key == "sync/torrentPeers" { return json(std.json.encode(engine.peer_views(t))) }
+    if key == "torrents/pieceStates" { return json(piece_states(t)) }
+    if key == "torrents/webseeds" {
+        let ws: Vec<str> = []
+        for w in t.web_seeds { ws.push("{\"url\":${std.json.encode(w)}}") }
+        return json("[${std.text.join(ws, ",")}]")
+    }
+    if key == "torrents/export" { return http.Response.bytes(200, export(t)).with_content_type("application/x-bittorrent") }
+    bad(404, "unknown endpoint $key")
+}
+
+pub layer PlasminWeb(s: view std.sync.Shared<std.sync.Mutex<engine.Session>>): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/v2/{group}/{method}", 1)?
+        b.add(.Post, "/api/v2/{group}/{method}", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 0 { return http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8") }
+        let group = req.param(0) ?? ""
+        let method = req.param(1) ?? ""
+        let f = read_form(req)
+        std.sync.Shared.with_mutex(s, { mut st => api(mut st, group, method, f, req) })
+    }
+}

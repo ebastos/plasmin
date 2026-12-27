@@ -1,0 +1,29 @@
+namespace bencode
+
+test "round trip dict" {
+    let src = std.bytes.of_str("d3:cow3:moo1:ni-42e4:spaml1:a1:bee")
+    let v = decode(src)?
+    assert encode(v) == src
+    assert v.lookup("cow").is_some()
+}
+
+test "canonical key order" {
+    let v: Value = .Dict([entry("b", .Int(1)), entry("a", .Int(2))])
+    assert encode(v) == std.bytes.of_str("d1:ai2e1:bi1ee")
+}
+
+test "rejects bad ints" {
+    let r = try decode(std.bytes.of_str("i03e"))
+    assert r.is_err()
+    let r2 = try decode(std.bytes.of_str("i-0e"))
+    assert r2.is_err()
+    let r3 = try decode(std.bytes.of_str("5:ab"))
+    assert r3.is_err()
+}
+
+test "info span" {
+    let src = std.bytes.of_str("d8:announce3:url4:infod4:name1:xee")
+    let s = dict_value_span(src, "info")?
+    assert s.start == 22
+    assert s.end == src.len() - 1
+}

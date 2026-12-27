@@ -1,0 +1,38 @@
+namespace dht
+
+test "krpc round trip" {
+    let id: Vec<u8> = Vec.filled(20, 1)
+    let ih: Vec<u8> = Vec.filled(20, 2)
+    let m = decode(get_peers([0, 1], id, ih)) ?? Msg.Error { t: [], code: 0 }
+    let .Query { q, info_hash, .. } = m else { assert false; return }
+    assert q == "get_peers"
+    assert info_hash == ih
+}
+
+test "answers get_peers with nodes then values" {
+    let d = Dht { id: Vec.filled(20, 9), secret: [1, 2, 3] }
+    let from: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020304 }, port: 6881 }
+    let ih: Vec<u8> = Vec.filled(20, 5)
+    let other: Vec<u8> = Vec.filled(20, 3)
+    let q = decode(get_peers([7, 7], other, ih)) ?? Msg.Error { t: [], code: 0 }
+    let r = d.answer(from, move q, 1) ?? []
+    let .Some(resp) = decode(r) else { assert false; return }
+    let .Response { token, .. } = resp else { assert false; return }
+    assert token.len() == 8
+    // announce, then the stored peer comes back
+    let ann = decode(announce_peer([1, 1], other, ih, 5000, token)) ?? Msg.Error { t: [], code: 0 }
+    let _ = d.answer(from, move ann, 2)
+    let q2 = decode(get_peers([7, 8], other, ih)) ?? Msg.Error { t: [], code: 0 }
+    let r2 = d.answer(from, move q2, 3) ?? []
+    let .Some(resp2) = decode(r2) else { assert false; return }
+    let .Response { values, .. } = resp2 else { assert false; return }
+    assert values.len() == 1
+    assert d.nodes.len() == 1
+}
+
+test "distance" {
+    let t: Vec<u8> = Vec.filled(20, 0)
+    let a: Vec<u8> = Vec.filled(20, 1)
+    let b: Vec<u8> = Vec.filled(20, 2)
+    assert closer(t, a, b) == .Less
+}

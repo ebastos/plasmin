@@ -1,0 +1,64 @@
+namespace engine
+
+priv fn tiny_torrent(data: [u8], plen: u64) -> Vec<u8> {
+    let pieces = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        let e = std.num.min(i + plen, data.len())
+        pieces.push_bytes(std.crypto.sha1(data[i..e]))
+        i = e
+    }
+    bencode.encode(.Dict([
+        bencode.entry("announce", bencode.str_value("udp://t:1/announce")),
+        bencode.entry("info", .Dict([
+            bencode.entry("length", .Int(data.len().to_i64())),
+            bencode.entry("name", bencode.str_value("x.bin")),
+            bencode.entry("piece length", .Int(plen.to_i64())),
+            bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+        ])),
+    ]))
+}
+
+test "pieces complete and jobs are removed" {
+    let data: Vec<u8> = Vec.filled(40000, 7)
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(data, 32768), skip_check: false }, 0)?
+    let i = st.find(h) ?? 0
+    let t = st.torrents[i].clone()
+    t.check_requested = false
+    t.peers.push(PeerRec { id: 9, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 1 }, port: 1 }, incoming: false, has_all: true, connected: true })
+    let reqs = t.pick(0, 100)
+    // 32768 + 7232 bytes: 2 + 1 blocks
+    assert reqs.len() == 3
+    assert t.jobs.len() == 2
+    let done: u64 = 0
+    for r in reqs {
+        let blk = data.view_of()[r.index.to_u64() * 32768 + r.begin.to_u64()..r.index.to_u64() * 32768 + r.begin.to_u64() + r.length.to_u64()]
+        if t.store_block(r.index, r.begin, blk) is .Some(fin) {
+            if t.meta is .Some(m) { assert sha1_eq(fin.1, m.piece_hash(fin.0)) }
+            t.piece_done(fin.0, true)
+            done += 1
+        }
+    }
+    assert done == 2
+    assert t.jobs.is_empty()
+    assert t.is_finished()
+}
+
+test "magnet add and duplicate merge" {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let m = "magnet:?xt=urn:btih:e75a1a6b922815d64cfa9b8904208d3a85143495&dn=d&tr=udp%3a%2f%2fa%3a1"
+    let _ = add_torrent(mut st, AddParams { magnet: m }, 0)?
+    let again = try add_torrent(mut st, AddParams { magnet: "magnet:?xt=urn:btih:e75a1a6b922815d64cfa9b8904208d3a85143495&tr=udp%3a%2f%2fb%3a2" }, 0)
+    assert again.is_err()
+    assert st.torrents.len() == 1
+    assert st.torrents[0].trackers.len() == 2
+    assert st.torrents[0].state == .Metadata
+}
+
+test "bucket limits" {
+    let b = Bucket { rate: 1000 }
+    assert b.take(1_000_000_000, 600)
+    assert b.take(1_000_000_001, 600)
+    assert !b.take(1_000_000_002, 1)
+}

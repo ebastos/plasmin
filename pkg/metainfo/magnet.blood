@@ -1,0 +1,90 @@
+namespace metainfo
+
+@derive(Show, Eq)
+pub enum MagnetError { NotMagnet, NoInfoHash, BadInfoHash, Codec { inner: CodecError } }
+
+/// A parsed magnet URI (BEP 9, plus BEP 53 `so=` file selection).
+pub struct Magnet {
+    pub info_hash: Vec<u8>,
+    pub name: str = "",
+    pub trackers: Vec<str> = [],
+    pub web_seeds: Vec<str> = [],
+    /// `x.pe` peer addresses as "host:port".
+    pub peers: Vec<str> = [],
+    pub exact_length: u64 = 0,
+    /// BEP 53 selected file indices; empty means all.
+    pub select_only: Vec<u64> = [],
+}
+
+priv fn decode_text(s: str) -> str fails { MagnetError } {
+    let b = url_decode(s) catch { e => fail .Codec { inner: e } }
+    std.text.from_utf8(b) catch { std.Malformed { .. } => fail .Codec { inner: .BadPercent } }
+}
+
+priv fn parse_hash(v: str) -> Vec<u8> fails { MagnetError } {
+    let h = if v.len() == 40 {
+        unhex(v) catch { _ => fail .BadInfoHash }
+    } else if v.len() == 32 {
+        unbase32(v) catch { _ => fail .BadInfoHash }
+    } else { fail .BadInfoHash }
+    if h.len() != 20 { fail .BadInfoHash }
+    move h
+}
+
+priv fn parse_select(v: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in v.split(",") {
+        if part.contains("-") {
+            let ab = part.split("-")
+            if ab.len() == 2 {
+                let a = std.num.parse_u64(ab[0]) ?? 0
+                let b = std.num.parse_u64(ab[1]) ?? 0
+                if b >= a && b - a < 100000 { for i in a..=b { out.push(i) } }
+            }
+        } else {
+            let n: Option<u64> = try std.num.parse_u64(part)
+            if n is .Some(x) { out.push(x) }
+        }
+    }
+    move out
+}
+
+pub fn parse_magnet(uri: str) -> Magnet fails { MagnetError } {
+    let s = uri.trim()
+    if !s.starts_with("magnet:?") { fail .NotMagnet }
+    let q: str = s[8..s.len()].clone()
+    let m = Magnet { info_hash: [] }
+    for pair in q.split("&") {
+        let eq = pair.find("=") catch { NotFound { .. } => continue }
+        let key: str = pair[0..eq].clone()
+        let raw: str = pair[eq + 1..pair.len()].clone()
+        let val = decode_text(raw)?
+        if key == "xt" {
+            if val.starts_with("urn:btih:") { m.info_hash = parse_hash(val[9..val.len()])? }
+        } else if key == "dn" { m.name = move val }
+        else if key == "tr" || key.starts_with("tr.") { if !m.trackers.contains(val) { m.trackers.push(move val) } }
+        else if key == "ws" { m.web_seeds.push(move val) }
+        else if key == "x.pe" { m.peers.push(move val) }
+        else if key == "xl" { m.exact_length = std.num.parse_u64(val) ?? 0 }
+        else if key == "so" { m.select_only = parse_select(val) }
+    }
+    if m.info_hash.is_empty() { fail .NoInfoHash }
+    move m
+}
+
+pub fn Magnet.to_uri(m: Magnet) -> str {
+    let s = "magnet:?xt=urn:btih:"
+    s.push(hex(m.info_hash))
+    if !m.name.is_empty() { s.push("&dn="); s.push(url_encode(std.bytes.of_str(m.name))) }
+    for t in m.trackers { s.push("&tr="); s.push(url_encode(std.bytes.of_str(t))) }
+    for w in m.web_seeds { s.push("&ws="); s.push(url_encode(std.bytes.of_str(w))) }
+    for p in m.peers { s.push("&x.pe="); s.push(p) }
+    move s
+}
+
+/// Builds a magnet link for a loaded torrent.
+pub fn Torrent.magnet(t: Torrent) -> Magnet {
+    let trs: Vec<str> = []
+    for tier in t.trackers { for u in tier { trs.push(u.clone()) } }
+    Magnet { info_hash: t.info.info_hash.clone(), name: t.info.name.clone(), trackers: move trs, web_seeds: t.web_seeds.clone() }
+}

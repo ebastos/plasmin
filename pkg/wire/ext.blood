@@ -1,0 +1,123 @@
+namespace wire
+
+pub const EXT_HANDSHAKE: u8 = 0
+/// Our local ids for the extensions we speak.
+pub const UT_METADATA: u8 = 1
+pub const UT_PEX: u8 = 2
+pub const METADATA_PIECE: u64 = 16384
+
+/// BEP 10 extension handshake contents.
+pub struct ExtHandshake {
+    pub ut_metadata: u8 = 0,
+    pub ut_pex: u8 = 0,
+    pub metadata_size: u64 = 0,
+    pub client: str = "",
+    pub listen_port: u16 = 0,
+    pub reqq: u64 = 0,
+}
+
+pub fn encode_ext_handshake(metadata_size: u64, listen_port: u16, client: str) -> Vec<u8> {
+    let m: bencode.Value = .Dict([
+        bencode.entry("ut_metadata", .Int(UT_METADATA.to_i64())),
+        bencode.entry("ut_pex", .Int(UT_PEX.to_i64())),
+    ])
+    let items: Vec<bencode.Entry> = [bencode.entry("m", move m), bencode.entry("v", bencode.str_value(client)), bencode.entry("reqq", .Int(500))]
+    if metadata_size > 0 { items.push(bencode.entry("metadata_size", .Int(metadata_size.to_i64()))) }
+    if listen_port > 0 { items.push(bencode.entry("p", .Int(listen_port.to_i64()))) }
+    bencode.encode(.Dict(move items))
+}
+
+priv fn small(v: Option<view bencode.Value>) -> i64 {
+    let .Some(x) = v else { return 0 }
+    x.as_int() ?? 0
+}
+
+pub fn decode_ext_handshake(d: [u8]) -> ExtHandshake fails { bencode.Error } {
+    let v = bencode.decode(d)?
+    let h = ExtHandshake {}
+    if v.lookup("m") is .Some(m) {
+        h.ut_metadata = std.num.clamp(small(m.lookup("ut_metadata")), 0, 255).to_u8()
+        h.ut_pex = std.num.clamp(small(m.lookup("ut_pex")), 0, 255).to_u8()
+    }
+    h.metadata_size = std.num.max(small(v.lookup("metadata_size")), 0).to_u64()
+    h.listen_port = std.num.clamp(small(v.lookup("p")), 0, 65535).to_u16()
+    h.reqq = std.num.max(small(v.lookup("reqq")), 0).to_u64()
+    if v.lookup("v") is .Some(c) { h.client = c.as_str() ?? "" }
+    move h
+}
+
+// ---- BEP 9 ut_metadata ----
+
+@derive(Copy, Show, Eq)
+pub enum MetaKind { Request, Data, Reject }
+
+pub struct MetaMsg { pub kind: MetaKind, pub piece: u64, pub total_size: u64 = 0, pub data: Vec<u8> = [] }
+
+pub fn encode_meta_request(piece: u64) -> Vec<u8> {
+    bencode.encode(.Dict([bencode.entry("msg_type", .Int(0)), bencode.entry("piece", .Int(piece.to_i64()))]))
+}
+
+pub fn encode_meta_reject(piece: u64) -> Vec<u8> {
+    bencode.encode(.Dict([bencode.entry("msg_type", .Int(2)), bencode.entry("piece", .Int(piece.to_i64()))]))
+}
+
+pub fn encode_meta_data(piece: u64, total: u64, data: [u8]) -> Vec<u8> {
+    let out = bencode.encode(.Dict([
+        bencode.entry("msg_type", .Int(1)),
+        bencode.entry("piece", .Int(piece.to_i64())),
+        bencode.entry("total_size", .Int(total.to_i64())),
+    ]))
+    for x in data { out.push(x) }
+    move out
+}
+
+pub fn decode_meta(d: [u8]) -> MetaMsg fails { bencode.Error } {
+    let r = bencode.decode_prefix(d, 0)?
+    let v = r.0
+    let t = small(v.lookup("msg_type"))
+    let kind: MetaKind = if t == 0 { .Request } else if t == 1 { .Data } else { .Reject }
+    MetaMsg {
+        kind,
+        piece: std.num.max(small(v.lookup("piece")), 0).to_u64(),
+        total_size: std.num.max(small(v.lookup("total_size")), 0).to_u64(),
+        data: d[r.1..d.len()].to_vec(),
+    }
+}
+
+// ---- BEP 11 PEX / compact peers ----
+
+/// IPv4 compact peer list (6 bytes each) to (ip, port) pairs.
+pub fn parse_compact_v4(d: [u8]) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    let i: u64 = 0
+    while i + 6 <= d.len() {
+        let ip = read_u32_be(d, i)
+        let port = (d[i + 4].to_u16() << 8) | d[i + 5].to_u16()
+        if port != 0 { out.push(.V4 { ip: std.sys.Ipv4Addr { addr: ip }, port }) }
+        i += 6
+    }
+    move out
+}
+
+pub fn compact_v4(addrs: [std.sys.SocketAddr]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for a in addrs {
+        if a is .V4 { ip, port } { b.push_u32_be(ip.addr); b.push_u16_be(port) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_pex(d: [u8]) -> Vec<std.sys.SocketAddr> fails { bencode.Error } {
+    let v = bencode.decode(d)?
+    if v.lookup("added") is .Some(a) {
+        if a.as_bytes() is .Some(b) { return parse_compact_v4(b.view_of()) }
+    }
+    []
+}
+
+pub fn encode_pex(added: [std.sys.SocketAddr], dropped: [std.sys.SocketAddr]) -> Vec<u8> {
+    bencode.encode(.Dict([
+        bencode.entry("added", .Bytes(compact_v4(added))),
+        bencode.entry("dropped", .Bytes(compact_v4(dropped))),
+    ]))
+}

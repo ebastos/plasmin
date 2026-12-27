@@ -1,0 +1,124 @@
+namespace dht
+
+/// One DHT node we know about.
+@derive(Eq)
+pub struct Node { pub id: Vec<u8>, pub addr: std.sys.SocketAddr, pub seen_ns: u64 = 0, pub fails: u64 = 0 }
+
+pub enum Msg {
+    Query { t: Vec<u8>, q: str, id: Vec<u8>, target: Vec<u8>, info_hash: Vec<u8>, port: u16, token: Vec<u8>, implied_port: bool },
+    Response { t: Vec<u8>, id: Vec<u8>, nodes: Vec<Node>, values: Vec<std.sys.SocketAddr>, token: Vec<u8> },
+    Error { t: Vec<u8>, code: i64 },
+}
+
+/// XOR distance comparison: is `a` closer to `target` than `b`?
+pub fn closer(target: [u8], a: [u8], b: [u8]) -> Ordering {
+    for i in 0..20 {
+        let x = a[i] ^ target[i]
+        let y = b[i] ^ target[i]
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    .Equal
+}
+
+pub fn parse_nodes(d: [u8]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let i: u64 = 0
+    while i + 26 <= d.len() {
+        let id = d[i..i + 20].to_vec()
+        let addrs = wire.parse_compact_v4(d[i + 20..i + 26])
+        if addrs.len() == 1 { out.push(Node { id: move id, addr: addrs[0] }) }
+        i += 26
+    }
+    move out
+}
+
+pub fn compact_nodes(nodes: [Node]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for n in nodes {
+        if n.addr is .V4 { .. } {
+            for x in n.id { b.push(x) }
+            for x in wire.compact_v4([n.addr]) { b.push(x) }
+        }
+    }
+    move b
+}
+
+priv fn bytes_of(v: Option<view bencode.Value>) -> Vec<u8> {
+    let .Some(x) = v else { return [] }
+    if x.as_bytes() is .Some(b) { return b.to_owned() }
+    []
+}
+
+priv fn int_of(v: Option<view bencode.Value>) -> i64 {
+    let .Some(x) = v else { return 0 }
+    x.as_int() ?? 0
+}
+
+pub fn decode(d: [u8]) -> Option<Msg> {
+    let v = bencode.decode(d) catch { _ => return .None }
+    let t = bytes_of(v.lookup("t"))
+    let y = bytes_of(v.lookup("y"))
+    if y == std.bytes.of_str("q") {
+        let .Some(a) = v.lookup("a") else { return .None }
+        let q = std.text.from_utf8(bytes_of(v.lookup("q"))) ?? ""
+        return .Some(.Query {
+            t, q, id: bytes_of(a.lookup("id")), target: bytes_of(a.lookup("target")), info_hash: bytes_of(a.lookup("info_hash")),
+            port: std.num.clamp(int_of(a.lookup("port")), 0, 65535).to_u16(), token: bytes_of(a.lookup("token")),
+            implied_port: int_of(a.lookup("implied_port")) == 1,
+        })
+    }
+    if y == std.bytes.of_str("r") {
+        let .Some(r) = v.lookup("r") else { return .None }
+        let values: Vec<std.sys.SocketAddr> = []
+        if r.lookup("values") is .Some(vs) {
+            if vs is .List(items) {
+                for it in items { if it.as_bytes() is .Some(b) { for a in wire.parse_compact_v4(b.view_of()) { values.push(a) } } }
+            }
+        }
+        return .Some(.Response { t, id: bytes_of(r.lookup("id")), nodes: parse_nodes(bytes_of(r.lookup("nodes"))), values: move values, token: bytes_of(r.lookup("token")) })
+    }
+    if y == std.bytes.of_str("e") {
+        let code = if v.lookup("e") is .Some(e) { if e is .List(items) { if items.len() > 0 { items[0].as_int() ?? 0 } else { 0 } } else { 0 } } else { 0 }
+        return .Some(.Error { t, code })
+    }
+    .None
+}
+
+priv fn query(t: [u8], q: str, move args: Vec<bencode.Entry>) -> Vec<u8> {
+    bencode.encode(.Dict([
+        bencode.entry("t", .Bytes(t.to_vec())),
+        bencode.entry("y", bencode.str_value("q")),
+        bencode.entry("q", bencode.str_value(q)),
+        bencode.entry("a", .Dict(move args)),
+        bencode.entry("v", .Bytes(std.bytes.of_str("PM01"))),
+    ]))
+}
+
+pub fn ping(t: [u8], id: [u8]) -> Vec<u8> { query(t, "ping", [bencode.entry("id", .Bytes(id.to_vec()))]) }
+
+pub fn find_node(t: [u8], id: [u8], target: [u8]) -> Vec<u8> {
+    query(t, "find_node", [bencode.entry("id", .Bytes(id.to_vec())), bencode.entry("target", .Bytes(target.to_vec()))])
+}
+
+pub fn get_peers(t: [u8], id: [u8], ih: [u8]) -> Vec<u8> {
+    query(t, "get_peers", [bencode.entry("id", .Bytes(id.to_vec())), bencode.entry("info_hash", .Bytes(ih.to_vec()))])
+}
+
+pub fn announce_peer(t: [u8], id: [u8], ih: [u8], port: u16, token: [u8]) -> Vec<u8> {
+    query(t, "announce_peer", [
+        bencode.entry("id", .Bytes(id.to_vec())),
+        bencode.entry("info_hash", .Bytes(ih.to_vec())),
+        bencode.entry("port", .Int(port.to_i64())),
+        bencode.entry("implied_port", .Int(1)),
+        bencode.entry("token", .Bytes(token.to_vec())),
+    ])
+}
+
+pub fn response(t: [u8], move fields: Vec<bencode.Entry>) -> Vec<u8> {
+    bencode.encode(.Dict([
+        bencode.entry("t", .Bytes(t.to_vec())),
+        bencode.entry("y", bencode.str_value("r")),
+        bencode.entry("r", .Dict(move fields)),
+    ]))
+}

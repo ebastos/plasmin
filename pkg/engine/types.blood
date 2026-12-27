@@ -1,0 +1,291 @@
+namespace engine
+
+pub const CLIENT_NAME: str = "Plasmin 0.1.0"
+pub const PEER_ID_PREFIX: str = "-PM0100-"
+
+@derive(Copy, Show, Eq, std.Json)
+pub enum State {
+    /// Fetching the info dictionary from peers (magnet links).
+    Metadata,
+    Checking,
+    Queued,
+    Downloading,
+    Seeding,
+    Paused,
+    Error,
+}
+
+@derive(Copy, Show, Eq)
+pub struct Bucket { pub rate: u64 = 0, pub tokens: i64 = 0, pub last_ns: u64 = 0 }
+
+/// qBittorrent-style preferences.
+@derive(std.Json, Show, Eq)
+pub struct Settings {
+    pub save_path: str = "./downloads",
+    pub listen_port: u16 = 6881,
+    pub max_connec: u64 = 500,
+    pub max_connec_per_torrent: u64 = 100,
+    pub max_uploads: u64 = 20,
+    pub max_uploads_per_torrent: u64 = 4,
+    pub dl_limit: u64 = 0,
+    pub up_limit: u64 = 0,
+    pub alt_dl_limit: u64 = 10240,
+    pub alt_up_limit: u64 = 10240,
+    pub use_alt_speed_limits: bool = false,
+    pub dht: bool = true,
+    pub pex: bool = true,
+    pub lsd: bool = true,
+    pub queueing_enabled: bool = true,
+    pub max_active_downloads: u64 = 3,
+    pub max_active_uploads: u64 = 3,
+    pub max_active_torrents: u64 = 5,
+    pub max_ratio_enabled: bool = false,
+    pub max_ratio: f64 = 1.0,
+    pub max_seeding_time_enabled: bool = false,
+    /// Minutes.
+    pub max_seeding_time: u64 = 1440,
+    /// 0 = pause, 1 = remove torrent, 2 = remove torrent and files.
+    pub max_ratio_act: u64 = 0,
+    pub start_paused_enabled: bool = false,
+    pub add_trackers_enabled: bool = false,
+    pub add_trackers: str = "",
+    pub announce_to_all_trackers: bool = true,
+    pub announce_to_all_tiers: bool = true,
+    pub banned_ips: str = "",
+    pub web_ui_address: str = "127.0.0.1",
+    pub web_ui_port: u16 = 8080,
+    pub web_ui_username: str = "admin",
+    pub web_ui_password: str = "",
+    pub bypass_local_auth: bool = true,
+    pub anonymous_mode: bool = false,
+    pub enable_piece_extent_affinity: bool = false,
+}
+
+pub struct TrackerRec {
+    pub url: str,
+    pub tier: u64,
+    /// 0 disabled, 1 not contacted, 2 working, 3 updating, 4 not working (qBittorrent codes).
+    pub status: u64 = 1,
+    pub msg: str = "",
+    pub next_ns: u64 = 0,
+    pub busy: bool = false,
+    pub seeds: u64 = 0,
+    pub leechers: u64 = 0,
+    pub peers: u64 = 0,
+    pub started_sent: bool = false,
+}
+
+@derive(Copy, std.Default, Eq)
+pub struct BlockReq { pub index: u32, pub begin: u32, pub length: u32 }
+
+pub struct PeerRec {
+    pub id: u64,
+    pub addr: std.sys.SocketAddr,
+    pub incoming: bool,
+    pub client: str = "",
+    pub connected: bool = false,
+    pub have: wire.Bitfield = wire.Bitfield.new(0),
+    /// Bitfield bytes received before metadata was known.
+    pub raw_have: Vec<u8> = [],
+    pub has_all: bool = false,
+    pub am_choking: bool = true,
+    pub am_interested: bool = false,
+    pub peer_choking: bool = true,
+    pub peer_interested: bool = false,
+    pub want_choke: bool = true,
+    pub ext_metadata: u8 = 0,
+    pub ext_pex: u8 = 0,
+    pub metadata_size: u64 = 0,
+    pub fast: bool = false,
+    pub outstanding: Vec<BlockReq> = [],
+    pub max_outstanding: u64 = 32,
+    pub uploads: Vec<BlockReq> = [],
+    pub have_sent: u64 = 0,
+    pub downloaded: u64 = 0,
+    pub uploaded: u64 = 0,
+    pub dl_rate: u64 = 0,
+    pub ul_rate: u64 = 0,
+    pub dl_window: u64 = 0,
+    pub ul_window: u64 = 0,
+    pub hash_fails: u64 = 0,
+    pub last_pex_ns: u64 = 0,
+    pub optimistic: bool = false,
+    pub kill: bool = false,
+    pub outbox: Vec<Vec<u8>> = [],
+    pub last_recv_ns: u64 = 0,
+    pub last_piece_ns: u64 = 0,
+    pub choked_since_ns: u64 = 0,
+    pub connected_ns: u64 = 0,
+}
+
+@derive(std.Default)
+pub struct PieceJob {
+    pub index: u64,
+    pub blocks: Vec<u8>,
+    pub owner: Vec<u64>,
+    pub data: Vec<u8>,
+    pub received: u64 = 0,
+}
+
+pub struct TorrentRec {
+    pub id: u64,
+    pub info_hash: Vec<u8>,
+    pub hash_hex: str,
+    pub name: str,
+    pub save_path: str,
+    pub category: str = "",
+    pub tags: Vec<str> = [],
+    pub meta: Option<metainfo.Info> = .None,
+    /// Raw .torrent bytes (when added from a file), kept for export and resume.
+    pub torrent_file: Vec<u8> = [],
+    pub layout: Option<storage.Layout> = .None,
+    pub trackers: Vec<TrackerRec> = [],
+    pub web_seeds: Vec<str> = [],
+    pub state: State = .Metadata,
+    pub paused: bool = false,
+    pub force_start: bool = false,
+    pub error_msg: str = "",
+    pub have: wire.Bitfield = wire.Bitfield.new(0),
+    pub have_log: Vec<u32> = [],
+    pub jobs: Vec<PieceJob> = [],
+    pub writing: Vec<u64> = [],
+    pub availability: Vec<u32> = [],
+    pub file_prio: Vec<u8> = [],
+    pub select_only: Vec<u64> = [],
+    pub sequential: bool = false,
+    pub first_last_first: bool = false,
+    pub candidates: Vec<std.sys.SocketAddr> = [],
+    pub known: Set<std.sys.SocketAddr> = Set.new(),
+    pub failures: Map<std.sys.SocketAddr, u64> = Map.new(),
+    pub peers: Vec<PeerRec> = [],
+    pub meta_pieces: Vec<Vec<u8>> = [],
+    pub meta_requested: Vec<u64> = [],
+    pub meta_size: u64 = 0,
+    pub dl_limit: u64 = 0,
+    pub up_limit: u64 = 0,
+    pub dl_bucket: Bucket = Bucket {},
+    pub ul_bucket: Bucket = Bucket {},
+    pub ratio_limit: f64 = -2.0,
+    pub seeding_time_limit: i64 = -2,
+    pub downloaded: u64 = 0,
+    pub uploaded: u64 = 0,
+    pub downloaded_session: u64 = 0,
+    pub uploaded_session: u64 = 0,
+    pub wasted: u64 = 0,
+    pub dl_rate: u64 = 0,
+    pub ul_rate: u64 = 0,
+    pub dl_window: u64 = 0,
+    pub ul_window: u64 = 0,
+    pub added_on: i64 = 0,
+    pub completion_on: i64 = 0,
+    pub seeding_secs: u64 = 0,
+    pub active_secs: u64 = 0,
+    pub queue_pos: u64 = 0,
+    pub dht_next_ns: u64 = 0,
+    pub check_requested: bool = false,
+    pub remove: u8 = 0,
+    pub dirty: bool = true,
+}
+
+pub struct Session {
+    pub settings: Settings,
+    pub state_dir: str,
+    pub peer_id: Vec<u8>,
+    pub torrents: Vec<TorrentRec> = [],
+    pub next_id: u64 = 1,
+    pub next_peer: u64 = 1,
+    pub categories: std.OrderedMap<str, str> = std.OrderedMap.new(),
+    pub tags: Vec<str> = [],
+    pub dl_bucket: Bucket = Bucket {},
+    pub ul_bucket: Bucket = Bucket {},
+    pub dl_rate: u64 = 0,
+    pub ul_rate: u64 = 0,
+    pub dl_total: u64 = 0,
+    pub ul_total: u64 = 0,
+    pub incoming: Vec<u64> = [],
+    pub log: Vec<str> = [],
+    pub log_base: u64 = 0,
+    pub shutdown: bool = false,
+    pub dht_nodes: u64 = 0,
+    pub rid: u64 = 1,
+    pub started_ns: u64 = 0,
+}
+
+
+pub fn Session.find(s: Session, hash: str) -> Option<u64> {
+    for i in 0..s.torrents.len() {
+        if s.torrents[i].hash_hex == hash { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Session.find_id(s: Session, id: u64) -> Option<u64> {
+    for i in 0..s.torrents.len() {
+        if s.torrents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Session.push_log(mut s: Session, msg: str) {
+    s.log.push(msg.clone())
+    if s.log.len() > 1000 {
+        s.log = s.log.slice(500, s.log.len())
+        s.log_base += 500
+    }
+}
+
+pub fn TorrentRec.find_peer(t: TorrentRec, id: u64) -> Option<u64> {
+    for i in 0..t.peers.len() { if t.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn TorrentRec.piece_count(t: TorrentRec) -> u64 {
+    if t.meta is .Some(m) { return m.piece_count() }
+    0
+}
+
+pub fn TorrentRec.total_size(t: TorrentRec) -> u64 {
+    if t.meta is .Some(m) { return m.total_length }
+    0
+}
+
+/// Bytes completed, counting only verified pieces.
+pub fn TorrentRec.completed_bytes(t: TorrentRec) -> u64 {
+    let .Some(m) = t.meta else { return 0 }
+    let n: u64 = 0
+    for i in 0..m.piece_count() { if t.have.has(i) { n += m.piece_size(i) } }
+    n
+}
+
+/// Bytes of wanted files still missing.
+pub fn TorrentRec.left_bytes(t: TorrentRec) -> u64 {
+    let .Some(m) = t.meta else { return 0 }
+    let .Some(l) = t.layout else { return 0 }
+    let n: u64 = 0
+    for i in 0..m.piece_count() {
+        if !t.have.has(i) && l.piece_wanted(i) { n += m.piece_size(i) }
+    }
+    n
+}
+
+pub fn TorrentRec.is_finished(t: TorrentRec) -> bool { t.meta.is_some() && t.left_bytes() == 0 }
+
+pub fn TorrentRec.is_active(t: TorrentRec) -> bool {
+    !t.paused && (t.state == .Downloading || t.state == .Seeding || t.state == .Metadata)
+}
+
+pub fn Bucket.take(mut b: Bucket, now: u64, n: u64) -> bool {
+    if b.rate == 0 { return true }
+    let elapsed = now - b.last_ns
+    if b.last_ns == 0 || elapsed > 1_000_000_000 { b.tokens = b.rate.to_i64(); b.last_ns = now }
+    else if elapsed > 0 {
+        let add = (b.rate * elapsed / 1_000_000_000).to_i64()
+        if add > 0 {
+            b.tokens = std.num.min(b.tokens + add, b.rate.to_i64())
+            b.last_ns = now
+        }
+    }
+    if b.tokens <= 0 { return false }
+    b.tokens -= n.to_i64()
+    true
+}

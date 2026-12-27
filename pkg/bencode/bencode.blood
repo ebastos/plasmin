@@ -1,0 +1,196 @@
+namespace bencode
+// Bencode (BEP 3) values, decoding and canonical encoding.
+
+/// One dictionary entry; keys are raw byte strings.
+pub struct Entry { pub key: Vec<u8>, pub value: Value }
+
+pub enum Value {
+    Int(i64),
+    Bytes(Vec<u8>),
+    List(Vec<Value>),
+    Dict(Vec<Entry>),
+}
+
+@derive(Copy, Show, Eq)
+pub enum Error { Truncated, Unexpected { at: u64 }, BadInt { at: u64 }, Trailing { at: u64 }, TooDeep }
+
+/// A decoded value plus the byte span [start, end) it came from.
+pub struct Span { pub start: u64, pub end: u64 }
+
+const MAX_DEPTH: u64 = 64
+
+pub fn decode(data: [u8]) -> Value fails { Error } {
+    let r = decode_at(data, 0, 0)?
+    if r.1 != data.len() { fail .Trailing { at: r.1 } }
+    r.0
+}
+
+/// Decodes one value at `pos`, returning it and the position after it.
+pub fn decode_prefix(data: [u8], pos: u64) -> (Value, u64) fails { Error } {
+    decode_at(data, pos, 0)?
+}
+
+priv fn read_int(data: [u8], pos: u64, stop: u8) -> (i64, u64) fails { Error } {
+    let start = pos
+    let neg = pos < data.len() && data[pos] == '-'
+    let p: u64 = if neg { pos + 1 } else { pos }
+    let first = p
+    let n: i64 = 0
+    let i = p
+    while true {
+        if i >= data.len() { fail .Truncated }
+        let c = data[i]
+        if c == stop { break }
+        if c < '0' || c > '9' { fail .BadInt { at: i } }
+        if n > 922337203685477580 { fail .BadInt { at: i } }
+        n = n * 10 + (c - '0').to_i64()
+        i += 1
+    }
+    if i == first { fail .BadInt { at: start } }
+    // canonical: no leading zeros, no -0
+    if data[first] == '0' && (i - first > 1 || neg) { fail .BadInt { at: start } }
+    (if neg { 0 - n } else { n }, i + 1)
+}
+
+priv fn decode_at(data: [u8], pos: u64, depth: u64) -> (Value, u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    if pos >= data.len() { fail .Truncated }
+    let c = data[pos]
+    if c == 'i' {
+        let r = read_int(data, pos + 1, 'e')?
+        return (.Int(r.0), r.1)
+    }
+    if c >= '0' && c <= '9' {
+        let r = read_bytes(data, pos)?
+        return (.Bytes(r.0), r.1)
+    }
+    if c == 'l' {
+        let items: Vec<Value> = []
+        let p = pos + 1
+        while true {
+            if p >= data.len() { fail .Truncated }
+            if data[p] == 'e' { break }
+            let r = decode_at(data, p, depth + 1)?
+            items.push(move r.0)
+            p = r.1
+        }
+        return (.List(move items), p + 1)
+    }
+    if c == 'd' {
+        let entries: Vec<Entry> = []
+        let p = pos + 1
+        while true {
+            if p >= data.len() { fail .Truncated }
+            if data[p] == 'e' { break }
+            let k = read_bytes(data, p)?
+            let v = decode_at(data, k.1, depth + 1)?
+            entries.push(Entry { key: move k.0, value: move v.0 })
+            p = v.1
+        }
+        return (.Dict(move entries), p + 1)
+    }
+    fail .Unexpected { at: pos }
+}
+
+priv fn read_bytes(data: [u8], pos: u64) -> (Vec<u8>, u64) fails { Error } {
+    if pos >= data.len() || data[pos] < '0' || data[pos] > '9' { fail .Unexpected { at: pos } }
+    let r = read_int(data, pos, ':')?
+    let n = r.0.to_u64()
+    if r.1 > data.len() || n > data.len() - r.1 { fail .Truncated }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in r.1..r.1 + n { out.push(data[i]) }
+    (move out, r.1 + n)
+}
+
+/// Finds the raw span of the value under `key` in a top-level dictionary.
+pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
+    if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
+    let want = std.bytes.of_str(key)
+    let p: u64 = 1
+    while true {
+        if p >= data.len() { fail .Truncated }
+        if data[p] == 'e' { fail NotFound {} }
+        let k = read_bytes(data, p)?
+        let v = decode_at(data, k.1, 1)?
+        if k.0 == want { return Span { start: k.1, end: v.1 } }
+        p = v.1
+    }
+    fail NotFound {}
+}
+
+// ---------- encoding ----------
+
+pub fn encode(v: Value) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    encode_into(v, mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_into(v: Value, mut b: std.bytes.Bytes) {
+    match v {
+        .Int(n) => { b.push_byte('i'); b.push_i64(n); b.push_byte('e') }
+        .Bytes(s) => push_bytes(mut b, s)
+        .List(items) => {
+            b.push_byte('l')
+            for it in items { encode_into(it, mut b) }
+            b.push_byte('e')
+        }
+        .Dict(entries) => {
+            // canonical: keys sorted as raw bytes
+            let idx: Vec<u64> = []
+            for i in 0..entries.len() { idx.push(i) }
+            idx.sort_by { (a: u64, c: u64) -> Ordering => cmp_bytes(entries[a].key, entries[c].key) }
+            b.push_byte('d')
+            for i in idx {
+                push_bytes(mut b, entries[i].key)
+                encode_into(entries[i].value, mut b)
+            }
+            b.push_byte('e')
+        }
+    }
+}
+
+priv fn push_bytes(mut b: std.bytes.Bytes, s: [u8]) {
+    b.push_u64(s.len())
+    b.push_byte(':')
+    b.push_bytes(s)
+}
+
+pub fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+// ---------- helpers for building / reading ----------
+
+pub fn str_value(s: str) -> Value { .Bytes(std.bytes.of_str(s)) }
+pub fn entry(k: str, move v: Value) -> Entry { Entry { key: std.bytes.of_str(k), value: move v } }
+
+pub fn Value.lookup(v: Value, key: str) -> Option<view Value> {
+    let .Dict(entries) = v else { return .None }
+    let want = std.bytes.of_str(key)
+    for e in entries {
+        if e.key == want { return .Some(e.value) }
+    }
+    .None
+}
+
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    if v is .Int(n) { return .Some(n) }
+    .None
+}
+
+pub fn Value.as_bytes(v: Value) -> Option<view Vec<u8>> {
+    if v is .Bytes(s) { return .Some(s) }
+    .None
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    let .Bytes(s) = v else { return .None }
+    let t = std.text.from_utf8_slice(s) catch { std.Malformed { .. } => return .None }
+    .Some(t)
+}

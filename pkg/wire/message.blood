@@ -1,0 +1,149 @@
+namespace wire
+
+pub const PROTOCOL: str = "BitTorrent protocol"
+pub const HANDSHAKE_LEN: u64 = 68
+pub const BLOCK_SIZE: u64 = 16384
+pub const MAX_MESSAGE: u64 = 1 << 21
+
+@derive(Copy, Show, Eq)
+pub enum Error { Truncated, BadHandshake, BadLength { len: u64 }, BadMessage { id: u8 } }
+
+pub struct Handshake {
+    pub reserved: Vec<u8>,
+    pub info_hash: Vec<u8>,
+    pub peer_id: Vec<u8>,
+}
+
+pub fn Handshake.supports_extensions(h: Handshake) -> bool { (h.reserved[5] & 0x10) != 0 }
+pub fn Handshake.supports_fast(h: Handshake) -> bool { (h.reserved[7] & 0x04) != 0 }
+pub fn Handshake.supports_dht(h: Handshake) -> bool { (h.reserved[7] & 0x01) != 0 }
+
+/// Our reserved bits: BEP 10 extension protocol, BEP 6 fast, BEP 5 DHT.
+pub fn our_reserved() -> Vec<u8> { [0, 0, 0, 0, 0, 0x10, 0, 0x05] }
+
+pub fn encode_handshake(info_hash: [u8], peer_id: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(HANDSHAKE_LEN)
+    b.push_byte(19)
+    b.push_str(PROTOCOL)
+    b.push_bytes(our_reserved())
+    b.push_bytes(info_hash)
+    b.push_bytes(peer_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_handshake(d: [u8]) -> Handshake fails { Error } {
+    if d.len() < HANDSHAKE_LEN { fail .Truncated }
+    if d[0] != 19 || d[1..20] != std.bytes.of_str(PROTOCOL).view_of() { fail .BadHandshake }
+    Handshake { reserved: d[20..28].to_vec(), info_hash: d[28..48].to_vec(), peer_id: d[48..68].to_vec() }
+}
+
+pub enum Message {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have { index: u32 },
+    Bitfield { bits: Vec<u8> },
+    Request { index: u32, begin: u32, length: u32 },
+    Piece { index: u32, begin: u32, block: Vec<u8> },
+    Cancel { index: u32, begin: u32, length: u32 },
+    Port { port: u16 },
+    // BEP 6
+    Suggest { index: u32 },
+    HaveAll,
+    HaveNone,
+    Reject { index: u32, begin: u32, length: u32 },
+    AllowedFast { index: u32 },
+    // BEP 10
+    Extended { id: u8, payload: Vec<u8> },
+}
+
+priv fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+pub fn read_u32_be(d: [u8], at: u64) -> u32 { be32(d, at) }
+
+priv fn triple(d: [u8]) -> (u32, u32, u32) fails { Error } {
+    if d.len() != 13 { fail .BadLength { len: d.len() } }
+    (be32(d, 1), be32(d, 5), be32(d, 9))
+}
+
+priv fn single(d: [u8]) -> u32 fails { Error } {
+    if d.len() != 5 { fail .BadLength { len: d.len() } }
+    be32(d, 1)
+}
+
+/// Decodes a message body (without its 4-byte length prefix). Empty body is keep-alive.
+pub fn decode(d: [u8]) -> Message fails { Error } {
+    if d.is_empty() { return .KeepAlive }
+    let id = d[0]
+    match id {
+        0 => .Choke,
+        1 => .Unchoke,
+        2 => .Interested,
+        3 => .NotInterested,
+        4 => .Have { index: single(d)? },
+        5 => .Bitfield { bits: d[1..d.len()].to_vec() },
+        6 => { let t = triple(d)?; .Request { index: t.0, begin: t.1, length: t.2 } }
+        7 => {
+            if d.len() < 9 { fail .BadLength { len: d.len() } }
+            .Piece { index: be32(d, 1), begin: be32(d, 5), block: d[9..d.len()].to_vec() }
+        }
+        8 => { let t = triple(d)?; .Cancel { index: t.0, begin: t.1, length: t.2 } }
+        9 => {
+            if d.len() != 3 { fail .BadLength { len: d.len() } }
+            .Port { port: (d[1].to_u16() << 8) | d[2].to_u16() }
+        }
+        13 => .Suggest { index: single(d)? },
+        14 => .HaveAll,
+        15 => .HaveNone,
+        16 => { let t = triple(d)?; .Reject { index: t.0, begin: t.1, length: t.2 } }
+        17 => .AllowedFast { index: single(d)? },
+        20 => {
+            if d.len() < 2 { fail .BadLength { len: d.len() } }
+            .Extended { id: d[1], payload: d[2..d.len()].to_vec() }
+        }
+        _ => fail .BadMessage { id },
+    }
+}
+
+priv fn head(mut b: std.bytes.Bytes, len: u64, id: u8) {
+    b.push_u32_be(len.to_u32())
+    b.push_byte(id)
+}
+
+/// Encodes a message with its length prefix.
+pub fn encode(m: Message) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match m {
+        .KeepAlive => b.push_u32_be(0),
+        .Choke => head(mut b, 1, 0),
+        .Unchoke => head(mut b, 1, 1),
+        .Interested => head(mut b, 1, 2),
+        .NotInterested => head(mut b, 1, 3),
+        .Have { index } => { head(mut b, 5, 4); b.push_u32_be(index) }
+        .Bitfield { bits } => { head(mut b, 1 + bits.len(), 5); b.push_bytes(bits) }
+        .Request { index, begin, length } => { head(mut b, 13, 6); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length) }
+        .Piece { index, begin, block } => { head(mut b, 9 + block.len(), 7); b.push_u32_be(index); b.push_u32_be(begin); b.push_bytes(block) }
+        .Cancel { index, begin, length } => { head(mut b, 13, 8); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length) }
+        .Port { port } => { head(mut b, 3, 9); b.push_u16_be(port) }
+        .Suggest { index } => { head(mut b, 5, 13); b.push_u32_be(index) }
+        .HaveAll => head(mut b, 1, 14),
+        .HaveNone => head(mut b, 1, 15),
+        .Reject { index, begin, length } => { head(mut b, 13, 16); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length) }
+        .AllowedFast { index } => { head(mut b, 5, 17); b.push_u32_be(index) }
+        .Extended { id, payload } => { head(mut b, 2 + payload.len(), 20); b.push_byte(id); b.push_bytes(payload) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Splits complete length-prefixed frames off the front of `buf`; returns how many bytes were consumed.
+pub fn frame_len(buf: [u8]) -> Option<u64> fails { Error } {
+    if buf.len() < 4 { return .None }
+    let n = be32(buf, 0).to_u64()
+    if n > MAX_MESSAGE { fail .BadLength { len: n } }
+    if buf.len() < 4 + n { return .None }
+    .Some(4 + n)
+}

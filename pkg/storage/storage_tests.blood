@@ -1,0 +1,51 @@
+namespace storage
+
+priv fn two_file_info(data: [u8]) -> metainfo.Info fails { metainfo.Error } {
+    // files: a (3 bytes), b (5 bytes); piece length 4
+    let pieces = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        let e = std.num.min(i + 4, data.len())
+        pieces.push_bytes(std.crypto.sha1(data[i..e]))
+        i = e
+    }
+    let files: bencode.Value = .List([
+        .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("a")]))]),
+        .Dict([bencode.entry("length", .Int(5)), bencode.entry("path", .List([bencode.str_value("sub"), bencode.str_value("b")]))]),
+    ])
+    let info: bencode.Value = .Dict([
+        bencode.entry("files", move files),
+        bencode.entry("name", bencode.str_value("t")),
+        bencode.entry("piece length", .Int(4)),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ])
+    metainfo.parse_info(bencode.encode(info))?
+}
+
+test "spans cross files" {
+    let data = std.bytes.of_str("abcdefgh")
+    let info = two_file_info(data)?
+    let l = Layout.new(info, "/save")
+    let s = l.spans(2, 4)
+    assert s.len() == 2
+    assert s[0] == Span { file: 0, file_offset: 2, len: 1, buf_offset: 0 }
+    assert s[1] == Span { file: 1, file_offset: 0, len: 3, buf_offset: 1 }
+    assert l.paths[1] == "/save/t/sub/b"
+}
+
+test "write read verify" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let data = std.bytes.of_str("abcdefgh")
+        let info = two_file_info(data)?
+        let l = Layout.new(info, dir.path())
+        let before = l.check_all(info)
+        assert !before[0] && !before[1]
+        l.write(0, data.view_of()[0..4])?
+        l.write(4, data.view_of()[4..8])?
+        assert l.read(1, 5)? == std.bytes.of_str("bcdef")
+        let after = l.check_all(info)
+        assert after[0] && after[1]
+    }
+}

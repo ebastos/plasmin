@@ -1,0 +1,55 @@
+namespace wire
+
+test "bitfield" {
+    let b = Bitfield.new(10)
+    b.set(0)
+    b.set(9)
+    assert b.has(0) && b.has(9) && !b.has(5)
+    assert b.bits == [0x80, 0x40]
+    assert b.count() == 2
+    let c = Bitfield.from_bytes([0xff, 0xff], 10)
+    assert c.bits == [0xff, 0xc0]
+    assert c.is_complete()
+}
+
+test "handshake round trip" {
+    let ih: Vec<u8> = Vec.filled(20, 7)
+    let pid: Vec<u8> = Vec.filled(20, 9)
+    let h = decode_handshake(encode_handshake(ih, pid))?
+    assert h.info_hash == ih
+    assert h.supports_extensions() && h.supports_fast() && h.supports_dht()
+}
+
+test "message round trip" {
+    let m = encode(.Request { index: 1, begin: 16384, length: 16384 })
+    assert m.len() == 17
+    let n = frame_len(m)? ?? 0
+    assert n == 17
+    let d = decode(m.view_of()[4..m.len()])?
+    assert d is .Request { index: 1, begin: 16384, length: 16384 }
+    let p = encode(.Piece { index: 2, begin: 0, block: [1, 2, 3] })
+    let q = decode(p.view_of()[4..p.len()])?
+    let .Piece { block, .. } = q else { assert false; return }
+    assert block == [1, 2, 3]
+}
+
+test "ext handshake" {
+    let h = decode_ext_handshake(encode_ext_handshake(1234, 6881, "plasmin"))?
+    assert h.ut_metadata == UT_METADATA
+    assert h.metadata_size == 1234
+    assert h.listen_port == 6881
+    assert h.client == "plasmin"
+}
+
+test "metadata data message" {
+    let m = decode_meta(encode_meta_data(3, 50000, [9, 8]))?
+    assert m.kind == .Data
+    assert m.piece == 3 && m.total_size == 50000
+    assert m.data == [9, 8]
+}
+
+test "compact peers" {
+    let ps = parse_compact_v4([127, 0, 0, 1, 0x1a, 0xe1])
+    assert ps.len() == 1
+    assert compact_v4(ps) == [127, 0, 0, 1, 0x1a, 0xe1]
+}

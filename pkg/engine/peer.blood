@@ -1,0 +1,536 @@
+namespace engine
+
+@derive(Show, Eq)
+pub enum PeerError { Closed, Io { detail: str }, Protocol { detail: str }, Rejected }
+
+pub struct Finished { pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub layout: storage.Layout }
+
+pub struct TickOut {
+    pub stop: bool = false,
+    pub msgs: Vec<Vec<u8>> = [],
+    pub uploads: Vec<BlockReq> = [],
+    pub layout: Option<storage.Layout> = .None,
+    pub throttle_dl: bool = false,
+}
+
+priv fn io(e: std.sys.IoError) -> PeerError { .Io { detail: "${e.kind}" } }
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn send_all(fd: std.os.Fd, b: [u8]) needs { std.sys.Net } fails { PeerError } {
+    std.sys.Net.send(fd, b) catch { e => fail io(e) }
+}
+
+/// Reads more bytes into `buf`, waiting at most `ms`. Returns false on timeout.
+priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { PeerError } {
+    let got = try {
+        with_timeout(std.time.Duration { ns: ms * 1_000_000 }) {
+            let tmp = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(fd, mut tmp, 262144)?
+            move tmp
+        }
+    } catch {
+        std.tasks.Timeout { .. } => return false,
+        std.sys.IoError { kind, .. } => fail .Io { detail: "$kind" },
+    }
+    if got.len() == 0 { fail .Closed }
+    buf.push_bytes(got.view_of())
+    true
+}
+
+priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { PeerError } {
+    let start = now_ns()
+    while buf.len() < n {
+        if now_ns() - start > ms.to_u64() * 1_000_000 { fail .Protocol { detail: "handshake timeout" } }
+        let _ = recv_some(fd, mut buf, 1000)?
+    }
+}
+
+/// Bytes after the first `n` of `buf`.
+priv fn drop_front(mut buf: std.bytes.Bytes, n: u64) {
+    let rest = buf.view_of()[n..buf.len()].to_vec()
+    buf.clear()
+    buf.push_bytes(rest)
+}
+
+pub struct Hello { pub tid: u64, pub pid: u64, pub info_hash: Vec<u8> }
+
+/// Outgoing: reserves a candidate address for this worker.
+pub fn claim_outgoing(mut s: Session, now: u64) -> Option<(Hello, std.sys.SocketAddr)> {
+    if s.shutdown { return .None }
+    let total: u64 = 0
+    for t in s.torrents { total += t.peers.len() }
+    if total >= s.settings.max_connec { return .None }
+    let limit = s.settings.max_connec_per_torrent
+    let ban = s.settings.banned_ips.clone()
+    for t in mut s.torrents {
+        if !t.is_active() || t.candidates.is_empty() || t.peers.len() >= limit { continue }
+        if t.state == .Seeding && t.peers.len() >= limit / 2 { continue }
+        let addr = t.candidates.pop() catch { NotFound { .. } => continue }
+        if banned_in(ban, addr) { continue }
+        let pid = s.next_peer
+        s.next_peer += 1
+        t.peers.push(PeerRec { id: pid, addr, incoming: false, last_recv_ns: now })
+        return .Some((Hello { tid: t.id, pid, info_hash: t.info_hash.clone() }, addr))
+    }
+    .None
+}
+
+pub fn drop_peer(mut s: Session, tid: u64, pid: u64) {
+    let .Some(ti) = s.find_id(tid) else { return }
+    drop_peer_t(mut s.torrents[ti], pid)
+}
+
+priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
+    let .Some(pi) = t.find_peer(pid) else { return }
+    let addr = t.peers[pi].addr
+    if !t.peers[pi].incoming {
+        let fails = (t.failures.lookup(addr) ?? 0) + (if t.peers[pi].downloaded > 0 { 0 } else { 1 })
+        t.failures.insert(addr, fails)
+        if fails < 3 { t.candidates.insert(0, addr) ?? () }
+    }
+    if t.peers[pi].connected && t.meta.is_some() {
+        let p = PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, have: t.peers[pi].have.clone(), has_all: t.peers[pi].has_all }
+        t.add_availability(p, -1)
+    }
+    t.peers.retain { q => q.id != pid }
+    t.release_peer(pid)
+    t.meta_requested.retain { r => r != pid }
+}
+
+priv fn ext_msg(id: u8, move payload: Vec<u8>) -> Vec<u8> { wire.encode(.Extended { id, payload }) }
+
+/// Runs one peer connection to completion.
+pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
+    let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(pre)
+    if !incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id))? }
+    read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 10000)?
+    let hs = wire.decode_handshake(buf.view_of()) catch { _ => fail .Protocol { detail: "bad handshake" } }
+    if hs.info_hash != hello.info_hash { fail .Protocol { detail: "info hash mismatch" } }
+    if hs.peer_id == peer_id { fail .Rejected }
+    if incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id))? }
+    drop_front(mut buf, wire.HANDSHAKE_LEN)
+    // greet
+    let greet = std.sync.Shared.with_mutex(s, { mut st => greet_peer(mut st, hello.tid, hello.pid, hs.supports_extensions(), hs.supports_fast(), std.bytes.of_str(CLIENT_NAME)) })
+    for m in greet { send_all(fd, m)? }
+    let last_send = now_ns()
+    let last_data = now_ns()
+    while true {
+        let now = now_ns()
+        let out = std.sync.Shared.with_mutex(s, { mut st => tick_peer(mut st, hello.tid, hello.pid, now) })
+        if out.stop { break }
+        for m in out.msgs { send_all(fd, m)?; last_send = now }
+        if out.layout is .Some(l) {
+            for u in out.uploads {
+                let block = l.read(u.index.to_u64() * l.piece_length + u.begin.to_u64(), u.length.to_u64()) catch { _ => continue }
+                send_all(fd, wire.encode(.Piece { index: u.index, begin: u.begin, block: move block }))?
+                last_send = now
+                std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, u.length.to_u64()) })
+            }
+        }
+        if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive))?; last_send = now }
+        if out.throttle_dl {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+            continue
+        }
+        let got = recv_some(fd, mut buf, 250)?
+        if !got {
+            if now - last_data > 180_000_000_000 { fail .Protocol { detail: "idle" } }
+            continue
+        }
+        last_data = now_ns()
+        // parse all complete frames
+        let finished: Vec<Finished> = []
+        let consumed: u64 = 0
+        let err: Option<str> = .None
+        std.sync.Shared.with_mutex(s, { mut st =>
+            loop (pos: u64 = 0) {
+                let view = buf.view_of()[pos..buf.len()]
+                let fl = try wire.frame_len(view)
+                let n = match fl {
+                    .Ok(.Some(n)) => n,
+                    .Ok(.None) => break,
+                    .Err(_) => { err = .Some("frame too large"); break }
+                }
+                let msg = try wire.decode(view[4..n])
+                if msg is .Ok(m) {
+                    if handle_msg(mut st, hello.tid, hello.pid, move m) is .Some(f) { finished.push(move f) }
+                }
+                consumed = pos + n
+                continue(pos + n)
+            }
+        })
+        if err is .Some(e) { fail .Protocol { detail: move e } }
+        if consumed > 0 { drop_front(mut buf, consumed) }
+        for f in move finished {
+            let ok = sha1_eq(f.data, f.hash)
+            if ok { f.layout.write(f.index * f.layout.piece_length, f.data) catch { e => {
+                std.sync.Shared.with_mutex(s, { mut st => set_error(mut st, hello.tid, "write failed: ${e.kind}") })
+            } } }
+            std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, hello.pid, f.index, ok, f.data.len()) })
+        }
+    }
+}
+
+pub fn sha1_eq(data: [u8], want: [u8]) -> bool {
+    let h = std.crypto.sha1(data)
+    if want.len() != 20 { return false }
+    for i in 0..20 { if h[i] != want[i] { return false } }
+    true
+}
+
+pub fn set_error(mut st: Session, tid: u64, msg: str) {
+    let .Some(ti) = st.find_id(tid) else { return }
+    st.torrents[ti].state = .Error
+    st.torrents[ti].error_msg = msg.clone()
+    st.torrents[ti].paused = true
+    st.push_log("error: $msg")
+}
+
+priv fn count_upload(mut st: Session, tid: u64, pid: u64, n: u64) {
+    st.ul_total += n
+    let .Some(ti) = st.find_id(tid) else { return }
+    count_upload_t(mut st.torrents[ti], pid, n)
+}
+
+priv fn count_upload_t(mut t: TorrentRec, pid: u64, n: u64) {
+    t.uploaded += n
+    t.uploaded_session += n
+    t.ul_window += n
+    if t.find_peer(pid) is .Some(pi) { t.peers[pi].uploaded += n; t.peers[pi].ul_window += n }
+}
+
+priv fn finish_piece(mut st: Session, tid: u64, pid: u64, index: u64, ok: bool, len: u64) {
+    let .Some(ti) = st.find_id(tid) else { return }
+    finish_piece_t(mut st.torrents[ti], pid, index, ok, len)
+}
+
+priv fn finish_piece_t(mut t: TorrentRec, pid: u64, index: u64, ok: bool, len: u64) {
+    t.piece_done(index, ok)
+    if !ok {
+        t.wasted += len
+        if t.find_peer(pid) is .Some(pi) {
+            t.peers[pi].hash_fails += 1
+            if t.peers[pi].hash_fails >= 3 { t.peers[pi].kill = true }
+        }
+    }
+}
+
+priv fn greet_peer(mut st: Session, tid: u64, pid: u64, ext: bool, fast: bool, client: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let port = st.settings.listen_port
+    let pex_on = st.settings.pex
+    let .Some(ti) = st.find_id(tid) else { return move out }
+    greet_peer_t(mut st.torrents[ti], pid, ext, fast, client, port, pex_on, move out)
+}
+
+priv fn greet_peer_t(mut t: TorrentRec, pid: u64, ext: bool, fast: bool, client: [u8], port: u16, pex_on: bool, move out: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let .Some(pi) = t.find_peer(pid) else { return move out }
+    t.peers[pi].connected = true
+    t.peers[pi].fast = fast
+    let private = if t.meta is .Some(m) { m.private } else { false }
+    if ext {
+        let msize = if t.meta is .Some(m) { m.raw.len() } else { 0 }
+        let _ = client
+        let hs = wire.encode_ext_handshake(msize, port, CLIENT_NAME)
+        let _ = pex_on && !private
+        out.push(ext_msg(wire.EXT_HANDSHAKE, move hs))
+    }
+    if t.meta.is_some() {
+        let n = t.have.count()
+        if fast && n == 0 { out.push(wire.encode(.HaveNone)) }
+        else if fast && n == t.have.len { out.push(wire.encode(.HaveAll)) }
+        else if n > 0 { out.push(wire.encode(.Bitfield { bits: t.have.bits.clone() })) }
+        else if fast { out.push(wire.encode(.HaveNone)) }
+    }
+    t.peers[pi].have_sent = t.have_log.len()
+    move out
+}
+
+priv fn tick_peer(mut st: Session, tid: u64, pid: u64, now: u64) -> TickOut {
+    let out = TickOut {}
+    if st.shutdown { out.stop = true; return move out }
+    let pex_on = st.settings.pex
+    let dl_global_ok = st.dl_bucket.take(now, 0)
+    let ul_global_ok = st.ul_bucket.take(now, 0)
+    let .Some(ti) = st.find_id(tid) else { out.stop = true; return move out }
+    let r = tick_peer_t(mut st.torrents[ti], pid, now, pex_on, dl_global_ok, ul_global_ok, move out)
+    let up: u64 = 0
+    for u in r.uploads { up += u.length.to_u64() }
+    let _ = st.ul_bucket.take(now, up)
+    move r
+}
+
+priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_global_ok: bool, ul_global_ok: bool, move out: TickOut) -> TickOut {
+    let .Some(pi) = t.find_peer(pid) else { out.stop = true; return move out }
+    if t.paused || t.remove > 0 || t.peers[pi].kill || t.state == .Checking || t.state == .Error { out.stop = true; return move out }
+    // late bitfield, once metadata exists
+    if t.meta.is_some() && t.peers[pi].have.len == 0 {
+        let n = t.piece_count()
+        let bf = wire.Bitfield.from_bytes(t.peers[pi].raw_have, n)
+        t.peers[pi].have = move bf
+        let snapshot = t.peers[pi].have.clone()
+        let all = t.peers[pi].has_all
+        t.add_availability(PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, have: move snapshot, has_all: all }, 1)
+    }
+    let p_out = std.mem.take(mut t.peers[pi].outbox)
+    for m in move p_out { out.msgs.push(move m) }
+    // interest
+    let want = t.interesting(t.peers[pi])
+    if want != t.peers[pi].am_interested {
+        t.peers[pi].am_interested = want
+        out.msgs.push(wire.encode(if want { .Interested } else { .NotInterested }))
+    }
+    // choke state decided by the manager
+    if t.peers[pi].want_choke != t.peers[pi].am_choking {
+        let c = t.peers[pi].want_choke
+        t.peers[pi].am_choking = c
+        out.msgs.push(wire.encode(if c { .Choke } else { .Unchoke }))
+        if c {
+            if t.peers[pi].fast {
+                for u in t.peers[pi].uploads { out.msgs.push(wire.encode(.Reject { index: u.index, begin: u.begin, length: u.length })) }
+            }
+            t.peers[pi].uploads.clear()
+        }
+    }
+    // HAVE broadcast
+    let from = t.peers[pi].have_sent
+    for k in from..t.have_log.len() {
+        let idx = t.have_log[k]
+        if !t.peers[pi].has_all && !t.peers[pi].have.has(idx.to_u64()) { out.msgs.push(wire.encode(.Have { index: idx })) }
+    }
+    t.peers[pi].have_sent = t.have_log.len()
+    // snubbed: outstanding requests but no block for 20s
+    if t.peers[pi].connected_ns == 0 { t.peers[pi].connected_ns = now }
+    if !t.peers[pi].outstanding.is_empty() {
+        if t.peers[pi].last_piece_ns == 0 { t.peers[pi].last_piece_ns = now }
+        if now - t.peers[pi].last_piece_ns > 20_000_000_000 {
+            for r in t.peers[pi].outstanding { out.msgs.push(wire.encode(.Cancel { index: r.index, begin: r.begin, length: r.length })) }
+            t.peers[pi].outstanding.clear()
+            t.release_peer(pid)
+            t.peers[pi].max_outstanding = 4
+            t.peers[pi].last_piece_ns = now
+        }
+    } else { t.peers[pi].last_piece_ns = now }
+    // useless peers: choking us for 90s while we want data, and others are waiting
+    if t.peers[pi].peer_choking && t.state == .Downloading {
+        if t.peers[pi].choked_since_ns == 0 { t.peers[pi].choked_since_ns = now }
+        if now - t.peers[pi].choked_since_ns > 90_000_000_000 && !t.candidates.is_empty() { out.stop = true; return move out }
+    } else { t.peers[pi].choked_since_ns = 0 }
+    // download limit
+    let dl_ok = dl_global_ok && t.dl_bucket.take(now, 0)
+    out.throttle_dl = !dl_ok
+    // requests
+    if dl_ok && !t.peers[pi].peer_choking && t.peers[pi].am_interested {
+        let cap = t.peers[pi].max_outstanding
+        let have_n = t.peers[pi].outstanding.len()
+        if have_n < cap / 2 {
+            let reqs = t.pick(pi, cap - have_n)
+            for r in move reqs {
+                out.msgs.push(wire.encode(.Request { index: r.index, begin: r.begin, length: r.length }))
+                t.peers[pi].outstanding.push(move r)
+            }
+        }
+    }
+    // metadata
+    if t.meta.is_none() && t.peers[pi].ext_metadata > 0 && t.meta_size > 0 && !t.meta_requested.contains(pid) {
+        let n = (t.meta_size + wire.METADATA_PIECE - 1) / wire.METADATA_PIECE
+        if t.meta_pieces.len() != n { t.meta_pieces = Vec.filled(n, []) }
+        for k in 0..n {
+            if t.meta_pieces[k].is_empty() {
+                out.msgs.push(ext_msg(t.peers[pi].ext_metadata, wire.encode_meta_request(k)))
+                t.meta_requested.push(pid)
+                break
+            }
+        }
+    }
+    // PEX every minute
+    let private = if t.meta is .Some(m) { m.private } else { false }
+    if pex_on && !private && t.peers[pi].ext_pex > 0 && now - t.peers[pi].last_pex_ns > 60_000_000_000 {
+        t.peers[pi].last_pex_ns = now
+        let added: Vec<std.sys.SocketAddr> = []
+        for q in t.peers { if q.connected && q.id != pid && !q.incoming && added.len() < 50 { added.push(q.addr) } }
+        if !added.is_empty() { out.msgs.push(ext_msg(t.peers[pi].ext_pex, wire.encode_pex(added, []))) }
+    }
+    // uploads
+    if !t.peers[pi].am_choking && !t.peers[pi].uploads.is_empty() && ul_global_ok && t.ul_bucket.take(now, 0) {
+        let n = std.num.min(t.peers[pi].uploads.len(), 8)
+        for k in 0..n {
+            let u = t.peers[pi].uploads[k]
+            let _ = t.ul_bucket.take(now, u.length.to_u64())
+            out.uploads.push(u)
+        }
+        let rest = t.peers[pi].uploads.slice(n, t.peers[pi].uploads.len())
+        t.peers[pi].uploads = move rest
+        if t.layout is .Some(l) { out.layout = .Some(l.clone()) }
+    }
+    move out
+}
+
+priv fn remove_outstanding(mut p: PeerRec, index: u32, begin: u32) {
+    p.outstanding.retain { r => !(r.index == index && r.begin == begin) }
+}
+
+/// Applies one message. Returns a finished piece to verify and write.
+priv fn handle_msg(mut st: Session, tid: u64, pid: u64, move m: wire.Message) -> Option<Finished> {
+    let .Some(ti) = st.find_id(tid) else { return .None }
+    let r = handle_msg_t(mut st.torrents[ti], pid, move m)
+    st.dl_total += r.1
+    st.dl_bucket.tokens -= r.1.to_i64()
+    move r.0
+}
+
+priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Option<Finished>, u64) {
+    let .Some(pi) = t.find_peer(pid) else { return (.None, 0) }
+    let has_meta = t.meta.is_some()
+    match m {
+        .KeepAlive => {}
+        .Choke => {
+            t.peers[pi].peer_choking = true
+            if !t.peers[pi].fast {
+                t.release_peer(pid)
+                t.peers[pi].outstanding.clear()
+            }
+        }
+        .Unchoke => t.peers[pi].peer_choking = false,
+        .Interested => t.peers[pi].peer_interested = true,
+        .NotInterested => t.peers[pi].peer_interested = false,
+        .Have { index } => {
+            let i = index.to_u64()
+            if has_meta {
+                if !t.peers[pi].have.has(i) && i < t.piece_count() {
+                    t.peers[pi].have.set(i)
+                    if t.availability.len() == t.piece_count() { t.availability[i] += 1 }
+                }
+            } else {
+                let need = i / 8 + 1
+                while t.peers[pi].raw_have.len() < need { t.peers[pi].raw_have.push(0) }
+                t.peers[pi].raw_have[i / 8] = t.peers[pi].raw_have[i / 8] | (128u8 >> (i % 8).to_u8())
+            }
+        }
+        .Bitfield { bits } => {
+            if has_meta {
+                let bf = wire.Bitfield.from_bytes(bits, t.piece_count())
+                t.peers[pi].have = move bf
+                let snapshot = t.peers[pi].have.clone()
+                t.add_availability(PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, have: move snapshot }, 1)
+            } else { t.peers[pi].raw_have = move bits }
+        }
+        .HaveAll => {
+            t.peers[pi].has_all = true
+            if has_meta { t.add_availability(PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, has_all: true }, 1) }
+        }
+        .HaveNone => {}
+        .Request { index, begin, length } => {
+            let ok = has_meta && t.have.has(index.to_u64()) && length.to_u64() <= 131072 && !t.peers[pi].am_choking && t.peers[pi].uploads.len() < 500
+            if ok { t.peers[pi].uploads.push(BlockReq { index, begin, length }) }
+            else if t.peers[pi].fast { t.peers[pi].outbox.push(wire.encode(.Reject { index, begin, length })) }
+        }
+        .Cancel { index, begin, length } => t.peers[pi].uploads.retain { u => !(u.index == index && u.begin == begin && u.length == length) },
+        .Reject { index, begin, .. } => {
+            remove_outstanding(mut t.peers[pi], index, begin)
+            t.release_block(pid, index, begin)
+        }
+        .Piece { index, begin, block } => {
+            let n = block.len()
+            remove_outstanding(mut t.peers[pi], index, begin)
+            t.peers[pi].last_piece_ns = 0
+            t.peers[pi].downloaded += n
+            t.peers[pi].dl_window += n
+            t.downloaded += n
+            t.downloaded_session += n
+            t.dl_window += n
+            let now_dummy: u64 = 0
+            let _ = now_dummy
+            t.dl_bucket.tokens -= n.to_i64()
+            // grow the pipeline for fast peers
+            if t.peers[pi].max_outstanding < 256 && t.peers[pi].outstanding.len() < 2 { t.peers[pi].max_outstanding += 4 }
+            if t.store_block(index, begin, block) is .Some(done) {
+                let hash = if t.meta is .Some(meta) { meta.piece_hash(done.0) } else { [] }
+                if t.layout is .Some(l) {
+                    let fin = Finished { index: done.0, data: move done.1, hash: move hash, layout: l.clone() }
+                    return (.Some(move fin), n)
+                }
+            }
+            return (.None, n)
+        }
+        .Port { .. } => {}
+        .Suggest { .. } => {}
+        .AllowedFast { .. } => {}
+        .Extended { id, payload } => {
+            if id == wire.EXT_HANDSHAKE {
+                if (try wire.decode_ext_handshake(payload)) is .Ok(h) {
+                    t.peers[pi].ext_metadata = h.ut_metadata
+                    t.peers[pi].ext_pex = h.ut_pex
+                    t.peers[pi].client = h.client.clone()
+                    if h.reqq > 0 { t.peers[pi].max_outstanding = std.num.clamp(h.reqq, 4, 256) }
+                    if h.metadata_size > 0 && h.metadata_size < 64 * 1024 * 1024 && t.meta_size == 0 { t.meta_size = h.metadata_size }
+                }
+            } else if id == wire.UT_METADATA {
+                if (try wire.decode_meta(payload)) is .Ok(mm) { handle_meta(mut t, pi, pid, mm) }
+            } else if id == wire.UT_PEX {
+                if (try wire.decode_pex(payload)) is .Ok(addrs) {
+                    for a in addrs { if !t.known.contains(a) { t.known.insert(a); t.candidates.push(a) } }
+                }
+            }
+        }
+    }
+    (.None, 0)
+}
+
+priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg) {
+    match mm.kind {
+        .Request => {
+            let ext = t.peers[pi].ext_metadata
+            if ext == 0 { return }
+            if t.meta is .Some(m) {
+                let start = mm.piece * wire.METADATA_PIECE
+                if start < m.raw.len() {
+                    let end = std.num.min(start + wire.METADATA_PIECE, m.raw.len())
+                    let data = m.raw.view_of()[start..end].to_vec()
+                    t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_data(mm.piece, m.raw.len(), data)))
+                    return
+                }
+            }
+            t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_reject(mm.piece)))
+        }
+        .Reject => t.meta_requested.retain { r => r != pid },
+        .Data => {
+            t.meta_requested.retain { r => r != pid }
+            if t.meta.is_some() || mm.piece >= t.meta_pieces.len() || mm.data.is_empty() { return }
+            t.meta_pieces[mm.piece] = move mm.data
+            for p in t.meta_pieces { if p.is_empty() { return } }
+            let raw: Vec<u8> = []
+            for p in t.meta_pieces { for b in p { raw.push(b) } }
+            if !sha1_eq(raw, t.info_hash) {
+                t.meta_pieces = Vec.filled(t.meta_pieces.len(), [])
+                return
+            }
+            if (try metainfo.parse_info(raw)) is .Ok(info) { attach_meta(mut t, move info) }
+        }
+    }
+}
+
+/// Installs metadata and prepares piece state; the manager then rechecks existing data.
+pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
+    let layout = storage.Layout.new(info, t.save_path)
+    if t.file_prio.len() == layout.priority.len() {
+        for i in 0..t.file_prio.len() { layout.priority[i] = t.file_prio[i] }
+    } else if !t.select_only.is_empty() {
+        for i in 0..layout.priority.len() { layout.priority[i] = if t.select_only.contains(i) { 1 } else { 0 } }
+    }
+    t.file_prio = layout.priority.clone()
+    if t.name.is_empty() || t.name == t.hash_hex { t.name = info.name.clone() }
+    let n = info.piece_count()
+    if t.have.len != n { t.have = wire.Bitfield.new(n) }
+    t.availability = Vec.filled(n, 0)
+    t.layout = .Some(move layout)
+    t.meta = .Some(move info)
+    t.meta_pieces = []
+    t.check_requested = true
+    t.dirty = true
+}

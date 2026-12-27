@@ -1,0 +1,57 @@
+namespace metainfo
+
+priv fn sample() -> Vec<u8> {
+    // info: name "a.txt", 5 bytes, piece length 4 -> 2 pieces
+    let pieces = std.bytes.Bytes.new()
+    for _ in 0..40 { pieces.push_byte('x') }
+    let info: bencode.Value = .Dict([
+        bencode.entry("length", .Int(5)),
+        bencode.entry("name", bencode.str_value("a.txt")),
+        bencode.entry("piece length", .Int(4)),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ])
+    let t: bencode.Value = .Dict([
+        bencode.entry("announce", bencode.str_value("http://t/announce")),
+        bencode.entry("info", move info),
+    ])
+    bencode.encode(t)
+}
+
+test "parse single file" {
+    let t = parse_torrent(sample())?
+    assert t.info.name == "a.txt"
+    assert t.info.piece_count() == 2
+    assert t.info.piece_size(1) == 1
+    assert t.trackers.len() == 1
+    assert t.info.info_hash.len() == 20
+}
+
+test "hex and base32" {
+    assert hex([0xab, 0x01]) == "ab01"
+    assert unhex("AB01")? == [0xab, 0x01]
+    // "MZXW6===" is "foo"
+    assert unbase32("MZXW6")? == std.bytes.of_str("foo")
+    assert url_encode(std.bytes.of_str("a b/")) == "a%20b%2f"
+    assert url_decode("a%20b+c")? == std.bytes.of_str("a b c")
+}
+
+test "magnet hex" {
+    let m = parse_magnet("magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=Hello%20World&tr=udp%3A%2F%2Ftracker.example%3A80&tr=http%3A%2F%2Fb%2Fannounce&so=0,2-3")?
+    assert hex(m.info_hash) == "c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
+    assert m.name == "Hello World"
+    assert m.trackers.len() == 2
+    assert m.trackers[0] == "udp://tracker.example:80"
+    assert m.select_only == [0, 2, 3]
+    let again = parse_magnet(m.to_uri())?
+    assert again.trackers == m.trackers
+}
+
+test "magnet base32" {
+    let m = parse_magnet("magnet:?xt=urn:btih:YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK")?
+    assert hex(m.info_hash) == "c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
+}
+
+test "magnet rejects junk" {
+    assert (try parse_magnet("http://x")).is_err()
+    assert (try parse_magnet("magnet:?dn=x")).is_err()
+}

@@ -1,0 +1,216 @@
+namespace dht
+
+pub const K: u64 = 8
+pub const MAX_NODES: u64 = 2000
+
+pub const BOOTSTRAP: [str; 4] = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"]
+
+/// A small DHT node: a flat routing table plus a peer store for announces we receive.
+pub struct Dht {
+    pub id: Vec<u8>,
+    pub nodes: Vec<Node> = [],
+    pub store: Map<Vec<u8>, Vec<std.sys.SocketAddr>> = Map.new(),
+    pub secret: Vec<u8>,
+    pub tx: u64 = 0,
+}
+
+pub fn Dht.add_node(mut d: Dht, move n: Node) {
+    if n.id.len() != 20 || n.id == d.id { return }
+    if n.addr is .V4 { port, .. } { if port == 0 { return } }
+    for m in mut d.nodes {
+        if m.id == n.id || m.addr == n.addr { m.seen_ns = std.num.max(m.seen_ns, n.seen_ns); m.fails = 0; return }
+    }
+    if d.nodes.len() >= MAX_NODES {
+        // drop the worst node (most failures, oldest)
+        let worst: u64 = 0
+        for i in 1..d.nodes.len() {
+            let a = d.nodes[i]
+            let w = d.nodes[worst]
+            if a.fails > w.fails || (a.fails == w.fails && a.seen_ns < w.seen_ns) { worst = i }
+        }
+        let _: Option<Node> = try std.Vec.replace(mut d.nodes, worst, move n)
+        return
+    }
+    d.nodes.push(move n)
+}
+
+pub fn Dht.closest(d: Dht, target: [u8], n: u64) -> Vec<Node> {
+    let idx: Vec<u64> = []
+    for i in 0..d.nodes.len() { if d.nodes[i].fails < 3 { idx.push(i) } }
+    idx.sort_by { (a: u64, b: u64) -> Ordering => closer(target, d.nodes[a].id, d.nodes[b].id) }
+    let out: Vec<Node> = []
+    for k in 0..std.num.min(n, idx.len()) { out.push(d.nodes[idx[k]].clone()) }
+    move out
+}
+
+pub fn Dht.next_tx(mut d: Dht) -> Vec<u8> {
+    d.tx += 1
+    [((d.tx >> 8) & 255).to_u8(), (d.tx & 255).to_u8()]
+}
+
+priv fn Dht.token_for(d: Dht, a: std.sys.SocketAddr) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d.secret)
+    b.push_bytes(wire.compact_v4([a]))
+    let h = std.crypto.sha1(b.view_of())
+    h[0..8].to_vec()
+}
+
+/// Answers a query from another node; returns the reply datagram, if any.
+pub fn Dht.answer(mut d: Dht, from: std.sys.SocketAddr, move m: Msg, now: u64) -> Option<Vec<u8>> {
+    let .Query { t, q, id, target, info_hash, port, token, implied_port } = move m else { return .None }
+    d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
+    let me = bencode.entry("id", .Bytes(d.id.clone()))
+    if q == "ping" { return .Some(response(t, [me])) }
+    if q == "find_node" {
+        let nodes = compact_nodes(d.closest(target, K))
+        return .Some(response(t, [me, bencode.entry("nodes", .Bytes(move nodes))]))
+    }
+    if q == "get_peers" {
+        let tok = d.token_for(from)
+        let fields: Vec<bencode.Entry> = [me, bencode.entry("token", .Bytes(move tok))]
+        if d.store.lookup(info_hash) is .Some(ps) {
+            let vals: Vec<bencode.Value> = []
+            for p in ps { vals.push(.Bytes(wire.compact_v4([p]))) }
+            fields.push(bencode.entry("values", .List(move vals)))
+        } else {
+            fields.push(bencode.entry("nodes", .Bytes(compact_nodes(d.closest(info_hash, K)))))
+        }
+        return .Some(response(t, move fields))
+    }
+    if q == "announce_peer" {
+        if token != d.token_for(from) || info_hash.len() != 20 { return .None }
+        let p: std.sys.SocketAddr = match from { .V4 { ip, port: src } => .V4 { ip, port: if implied_port { src } else { port } }, other => other }
+        let list = d.store.lookup(info_hash) ?? []
+        if !list.contains(p) { list.push(p) }
+        if list.len() > 200 { list = list.slice(list.len() - 200, list.len()) }
+        d.store.insert(info_hash.clone(), move list)
+        return .Some(response(t, [me]))
+    }
+    .None
+}
+
+// ---------- networking ----------
+
+priv fn send(fd: std.os.Fd, to: std.sys.SocketAddr, pkt: [u8]) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send_to(fd, to, pkt)
+}
+
+/// Receives one datagram if available (non-blocking socket).
+pub fn recv(fd: std.os.Fd) -> Option<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let r = try std.sys.Net.recv_from(fd, mut buf, 2048)
+    let .Ok(info) = r else { return .None }
+    if buf.len() == 0 { return .None }
+    .Some((info.addr, std.bytes.Bytes.into_vec(move buf)))
+}
+
+/// Pings bootstrap routers until the table has some nodes.
+pub fn bootstrap(mut d: Dht, fd: std.os.Fd) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    for b in BOOTSTRAP {
+        let hp = tracker.host_port(b, 6881) catch { _ => continue }
+        let a = tracker.resolve(hp.0, hp.1) catch { _ => continue }
+        let t = d.next_tx()
+        send(fd, a, find_node(t, d.id, d.id))
+    }
+}
+
+pub struct Lookup {
+    pub peers: Vec<std.sys.SocketAddr> = [],
+    pub tokens: Vec<(Node, Vec<u8>)> = [],
+}
+
+/// Iterative get_peers for `ih`, also answering incoming queries while it runs.
+pub fn lookup(mut d: Dht, fd: std.os.Fd, ih: [u8], budget_ms: u64, announce_port: u16) -> Lookup needs { std.sys.Net, std.sys.Clock } {
+    let res = Lookup {}
+    let start = std.sys.Clock.now()
+    let queried: Set<std.sys.SocketAddr> = Set.new()
+    let pending: Map<Vec<u8>, Node> = Map.new()
+    let cands = d.closest(ih, 32)
+    let last_send: u64 = 0
+    while std.sys.Clock.now() - start < budget_ms * 1_000_000 {
+        let now = std.sys.Clock.now()
+        // keep up to 8 queries in flight
+        if pending.len() < 8 || now - last_send > 1_000_000_000 {
+            cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
+            let sent: u64 = 0
+            for c in cands {
+                if sent >= 4 { break }
+                if queried.contains(c.addr) { continue }
+                queried.insert(c.addr)
+                let t = d.next_tx()
+                send(fd, c.addr, get_peers(t, d.id, ih))
+                pending.insert(move t, c.clone())
+                sent += 1
+            }
+            last_send = now
+            if sent == 0 && pending.is_empty() { break }
+        }
+        let got = recv(fd)
+        let .Some(pkt) = move got else { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }); continue }
+        let .Some(m) = decode(pkt.1) else { continue }
+        if m is .Query { .. } {
+            if d.answer(pkt.0, move m, now) is .Some(reply) { send(fd, pkt.0, reply) }
+            continue
+        }
+        match move m {
+            .Query { .. } => {}
+            .Response { t, id, nodes, values, token } => {
+                let _ = pending.remove(t)
+                let n = Node { id: id.clone(), addr: pkt.0, seen_ns: now }
+                d.add_node(n.clone())
+                for v in values { if !res.peers.contains(v) { res.peers.push(v) } }
+                if !token.is_empty() && id.len() == 20 { res.tokens.push((move n, move token)) }
+                for x in move nodes {
+                    d.add_node(x.clone())
+                    if !queried.contains(x.addr) { cands.push(move x) }
+                }
+                if cands.len() > 200 {
+                    cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
+                    cands.truncate(100)
+                }
+            }
+            .Error { t, .. } => { let _ = pending.remove(t) }
+        }
+    }
+    // announce ourselves to the closest nodes that gave us tokens
+    if announce_port > 0 {
+        res.tokens.sort_by { (a: (Node, Vec<u8>), b: (Node, Vec<u8>)) -> Ordering => closer(ih, a.0.id, b.0.id) }
+        for k in 0..std.num.min(K, res.tokens.len()) {
+            let t = d.next_tx()
+            send(fd, res.tokens[k].0.addr, announce_peer(t, d.id, ih, announce_port, res.tokens[k].1))
+        }
+    }
+    move res
+}
+
+/// Handles background traffic for up to `ms` milliseconds.
+pub fn serve(mut d: Dht, fd: std.os.Fd, ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < ms * 1_000_000 {
+        let now = std.sys.Clock.now()
+        let got = recv(fd)
+        let .Some(pkt) = move got else { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }); continue }
+        let .Some(m) = decode(pkt.1) else { continue }
+        if m is .Query { .. } {
+            if d.answer(pkt.0, move m, now) is .Some(reply) { send(fd, pkt.0, reply) }
+            continue
+        }
+        match move m {
+            .Query { .. } => {}
+            .Response { id, nodes, .. } => {
+                d.add_node(Node { id: move id, addr: pkt.0, seen_ns: now })
+                // grow the table while it is small
+                let small = d.nodes.len() < 300
+                for x in move nodes {
+                    if small {
+                        let t = d.next_tx()
+                        send(fd, x.addr, find_node(t, d.id, d.id))
+                    }
+                    d.add_node(move x)
+                }
+            }
+            .Error { .. } => {}
+        }
+    }
+}

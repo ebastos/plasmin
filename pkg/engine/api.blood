@@ -1,0 +1,318 @@
+namespace engine
+
+@derive(Show, Eq)
+pub enum AddError { BadSource { detail: str }, Duplicate { hash: str } }
+
+pub struct AddParams {
+    /// A magnet URI, or empty when `torrent` holds .torrent bytes.
+    pub magnet: str = "",
+    pub torrent: Vec<u8> = [],
+    pub save_path: str = "",
+    pub category: str = "",
+    pub tags: Vec<str> = [],
+    pub paused: Option<bool> = .None,
+    pub sequential: bool = false,
+    pub first_last: bool = false,
+    pub skip_check: bool = false,
+    pub rename: str = "",
+    pub dl_limit: u64 = 0,
+    pub up_limit: u64 = 0,
+    pub ratio_limit: f64 = -2.0,
+    pub seeding_time_limit: i64 = -2,
+    pub file_prio: Vec<u8> = [],
+}
+
+priv fn tracker_recs(tiers: Vec<Vec<str>>) -> Vec<TrackerRec> {
+    let out: Vec<TrackerRec> = []
+    let seen: Set<str> = Set.new()
+    for k in 0..tiers.len() {
+        for u in tiers[k] {
+            if seen.insert(u.clone()) { out.push(TrackerRec { url: u.clone(), tier: k }) }
+        }
+    }
+    move out
+}
+
+pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails { AddError } {
+    let hash: Vec<u8> = []
+    let name = ""
+    let tiers: Vec<Vec<str>> = []
+    let seeds: Vec<str> = []
+    let peers: Vec<std.sys.SocketAddr> = []
+    let select: Vec<u64> = []
+    let info: Option<metainfo.Info> = .None
+    if !p.magnet.is_empty() {
+        let m = metainfo.parse_magnet(p.magnet) catch { e => fail .BadSource { detail: "$e" } }
+        hash = m.info_hash.clone()
+        name = m.name.clone()
+        for t in m.trackers { tiers.push([t.clone()]) }
+        seeds = m.web_seeds.clone()
+        select = m.select_only.clone()
+        for pe in m.peers {
+            let hp = tracker.host_port(pe, 6881) catch { _ => continue }
+            if tracker.parse_ipv4(hp.0) is .Some(ip) { peers.push(.V4 { ip, port: hp.1 }) }
+        }
+    } else {
+        let t = metainfo.parse_torrent(p.torrent) catch { e => fail .BadSource { detail: "$e" } }
+        hash = t.info.info_hash.clone()
+        name = t.info.name.clone()
+        tiers = t.trackers.clone()
+        seeds = t.web_seeds.clone()
+        info = .Some(t.info.clone())
+    }
+    if st.settings.add_trackers_enabled {
+        for line in st.settings.add_trackers.lines() {
+            let u = line.trim()
+            if !u.is_empty() { tiers.push([u.clone()]) }
+        }
+    }
+    let hex = metainfo.hex(hash)
+    if st.find(hex) is .Some(i) {
+        // merge trackers into the existing torrent, as qBittorrent does
+        let existing = tracker_recs(tiers)
+        for tr in move existing {
+            let dup = st.torrents[i].trackers.find_index { x => x.url == tr.url }
+            if dup.is_none() { st.torrents[i].trackers.push(move tr) }
+        }
+        fail .Duplicate { hash: move hex }
+    }
+    let save = if !p.save_path.is_empty() { p.save_path.clone() }
+        else if !p.category.is_empty() && st.categories.contains(p.category) { st.categories.get_cloned(p.category) ?? st.settings.save_path.clone() }
+        else { st.settings.save_path.clone() }
+    if save.is_empty() { save = st.settings.save_path.clone() }
+    let paused = p.paused ?? st.settings.start_paused_enabled
+    let id = st.next_id
+    st.next_id += 1
+    let t = TorrentRec {
+        id,
+        info_hash: move hash,
+        hash_hex: hex.clone(),
+        name: if !p.rename.is_empty() { p.rename.clone() } else if name.is_empty() { hex.clone() } else { move name },
+        save_path: move save,
+        category: p.category.clone(),
+        tags: p.tags.clone(),
+        torrent_file: p.torrent.clone(),
+        trackers: tracker_recs(tiers),
+        web_seeds: move seeds,
+        paused,
+        sequential: p.sequential,
+        first_last_first: p.first_last,
+        select_only: move select,
+        file_prio: p.file_prio.clone(),
+        dl_limit: p.dl_limit,
+        up_limit: p.up_limit,
+        ratio_limit: p.ratio_limit,
+        seeding_time_limit: p.seeding_time_limit,
+        added_on: unix,
+        queue_pos: st.torrents.len(),
+    }
+    for a in peers { t.known.insert(a); t.candidates.push(a) }
+    if info is .Some(i) {
+        attach_meta(mut t, i.clone())
+        if p.skip_check {
+            t.check_requested = false
+            let n = t.have.len
+            for k in 0..n { t.have.set(k) }
+        }
+    }
+    for tag in p.tags { if !st.tags.contains(tag) { st.tags.push(tag.clone()) } }
+    if !p.category.is_empty() && !st.categories.contains(p.category) { st.categories.insert(p.category.clone(), "") }
+    st.push_log("added: ${t.name}")
+    st.torrents.push(move t)
+    st.rid += 1
+    move hex
+}
+
+/// Selects torrents by hash list ("all" or `|`-separated hashes).
+pub fn select(st: Session, hashes: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if hashes == "all" {
+        for i in 0..st.torrents.len() { out.push(i) }
+        return move out
+    }
+    for h in hashes.split("|") {
+        if st.find(h.trim()) is .Some(i) { out.push(i) }
+    }
+    move out
+}
+
+pub fn pause(mut st: Session, hashes: str) {
+    for i in select(st, hashes) { st.torrents[i].paused = true; st.torrents[i].dirty = true }
+    st.rid += 1
+}
+
+pub fn resume(mut st: Session, hashes: str) {
+    for i in select(st, hashes) {
+        st.torrents[i].paused = false
+        if st.torrents[i].state == .Error { st.torrents[i].state = .Downloading; st.torrents[i].error_msg = "" }
+        for tr in mut st.torrents[i].trackers { tr.next_ns = 0; tr.started_sent = false }
+        st.torrents[i].dht_next_ns = 0
+        st.torrents[i].dirty = true
+    }
+    st.rid += 1
+}
+
+pub fn force_start(mut st: Session, hashes: str, on: bool) {
+    for i in select(st, hashes) { st.torrents[i].force_start = on; st.torrents[i].paused = false }
+}
+
+pub fn remove(mut st: Session, hashes: str, delete_files: bool) {
+    for i in select(st, hashes) { st.torrents[i].remove = if delete_files { 2 } else { 1 }; st.torrents[i].paused = true }
+    st.rid += 1
+}
+
+pub fn recheck(mut st: Session, hashes: str) {
+    for i in select(st, hashes) { if st.torrents[i].meta.is_some() { st.torrents[i].check_requested = true } }
+}
+
+pub fn reannounce(mut st: Session, hashes: str) {
+    for i in select(st, hashes) {
+        for tr in mut st.torrents[i].trackers { tr.next_ns = 0 }
+        st.torrents[i].dht_next_ns = 0
+    }
+}
+
+pub fn set_category(mut st: Session, hashes: str, cat: str) {
+    for i in select(st, hashes) { st.torrents[i].category = cat.clone(); st.torrents[i].dirty = true }
+}
+
+pub fn add_tags(mut st: Session, hashes: str, tags: str) {
+    for tag in tags.split(",") {
+        let t = tag.trim()
+        if t.is_empty() { continue }
+        if !st.tags.contains(t) { st.tags.push(t.clone()) }
+        for i in select(st, hashes) { if !st.torrents[i].tags.contains(t) { st.torrents[i].tags.push(t.clone()); st.torrents[i].dirty = true } }
+    }
+}
+
+pub fn remove_tags(mut st: Session, hashes: str, tags: str) {
+    let drop: Vec<str> = []
+    for tag in tags.split(",") { drop.push(tag.trim()) }
+    for i in select(st, hashes) { st.torrents[i].tags.retain { x => !drop.contains(x) }; st.torrents[i].dirty = true }
+}
+
+pub fn set_file_prio(mut st: Session, hash: str, ids: str, prio: u8) {
+    let .Some(i) = st.find(hash) else { return }
+    for part in ids.split("|") {
+        let n: Option<u64> = try std.num.parse_u64(part.trim())
+        let .Some(f) = n else { continue }
+        if f < st.torrents[i].file_prio.len() { st.torrents[i].file_prio[f] = prio }
+        if st.torrents[i].layout is .Some(_) {
+            if f < st.torrents[i].file_prio.len() { set_layout_prio(mut st.torrents[i], f, prio) }
+        }
+    }
+    st.torrents[i].dirty = true
+}
+
+priv fn set_layout_prio(mut t: TorrentRec, f: u64, prio: u8) {
+    if t.layout is .Some(l) {
+        let nl = l.clone()
+        nl.priority[f] = prio
+        t.layout = .Some(move nl)
+    }
+}
+
+pub fn set_location(mut st: Session, hashes: str, path: str) needs { std.sys.Fs } {
+    for i in select(st, hashes) {
+        st.torrents[i].save_path = path.clone()
+        relocate(mut st.torrents[i], path)
+    }
+}
+
+priv fn relocate(mut t: TorrentRec, path: str) needs { std.sys.Fs } {
+    if t.layout is .Some(l) {
+        let nl = l.clone()
+        nl.move_to(path) ?? ()
+        t.layout = .Some(move nl)
+    }
+    t.dirty = true
+}
+
+pub fn rename(mut st: Session, hash: str, name: str) {
+    if st.find(hash) is .Some(i) { st.torrents[i].name = name.clone(); st.torrents[i].dirty = true }
+}
+
+pub fn set_limits(mut st: Session, hashes: str, dl: Option<u64>, up: Option<u64>) {
+    for i in select(st, hashes) {
+        if dl is .Some(d) { st.torrents[i].dl_limit = d }
+        if up is .Some(u) { st.torrents[i].up_limit = u }
+        st.torrents[i].dirty = true
+    }
+}
+
+pub fn set_share_limits(mut st: Session, hashes: str, ratio: f64, minutes: i64) {
+    for i in select(st, hashes) { st.torrents[i].ratio_limit = ratio; st.torrents[i].seeding_time_limit = minutes; st.torrents[i].dirty = true }
+}
+
+pub fn toggle_sequential(mut st: Session, hashes: str) {
+    for i in select(st, hashes) { st.torrents[i].sequential = !st.torrents[i].sequential; st.torrents[i].dirty = true }
+}
+
+pub fn toggle_first_last(mut st: Session, hashes: str) {
+    for i in select(st, hashes) { st.torrents[i].first_last_first = !st.torrents[i].first_last_first; st.torrents[i].dirty = true }
+}
+
+/// "top", "bottom", "increase", "decrease".
+pub fn move_queue(mut st: Session, hashes: str, how: str) {
+    let n = st.torrents.len()
+    for i in select(st, hashes) {
+        let cur = st.torrents[i].queue_pos
+        let target: u64 = if how == "top" { 0 } else if how == "bottom" { n } else if how == "increase" { if cur > 0 { cur - 1 } else { 0 } } else { cur + 1 }
+        for t in mut st.torrents {
+            if target < cur && t.queue_pos >= target && t.queue_pos < cur { t.queue_pos += 1 }
+            else if target > cur && t.queue_pos <= target && t.queue_pos > cur { t.queue_pos -= 1 }
+        }
+        st.torrents[i].queue_pos = std.num.min(target, n - 1)
+    }
+}
+
+pub fn add_trackers(mut st: Session, hash: str, urls: str) {
+    let .Some(i) = st.find(hash) else { return }
+    let tier = st.torrents[i].trackers.len()
+    for u in urls.lines() {
+        let url = u.trim()
+        if url.is_empty() { continue }
+        let dup = st.torrents[i].trackers.find_index { x => x.url == url }
+        if dup.is_none() { st.torrents[i].trackers.push(TrackerRec { url: url.clone(), tier }) }
+    }
+    st.torrents[i].dirty = true
+}
+
+pub fn remove_trackers(mut st: Session, hash: str, urls: str) {
+    let .Some(i) = st.find(hash) else { return }
+    let drop: Vec<str> = []
+    for u in urls.split("|") { drop.push(u.trim()) }
+    st.torrents[i].trackers.retain { x => !drop.contains(x.url) }
+    st.torrents[i].dirty = true
+}
+
+pub fn edit_tracker(mut st: Session, hash: str, orig: str, new_url: str) {
+    let .Some(i) = st.find(hash) else { return }
+    for tr in mut st.torrents[i].trackers {
+        if tr.url == orig { tr.url = new_url.clone(); tr.next_ns = 0; tr.status = 1 }
+    }
+}
+
+pub fn add_peers(mut st: Session, hashes: str, peers: str) {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for pe in peers.split("|") {
+        let hp = tracker.host_port(pe.trim(), 6881) catch { _ => continue }
+        if tracker.parse_ipv4(hp.0) is .Some(ip) { addrs.push(.V4 { ip, port: hp.1 }) }
+    }
+    for i in select(st, hashes) {
+        for a in addrs { st.torrents[i].known.insert(a); st.torrents[i].candidates.push(a) }
+    }
+}
+
+pub fn ban_peer(mut st: Session, peer: str) {
+    if !st.settings.banned_ips.contains(peer) {
+        if !st.settings.banned_ips.is_empty() { st.settings.banned_ips.push("\n") }
+        st.settings.banned_ips.push(peer)
+    }
+}
+
+pub fn magnet_of(t: TorrentRec) -> str {
+    let trs: Vec<str> = []
+    for tr in t.trackers { trs.push(tr.url.clone()) }
+    metainfo.Magnet { info_hash: t.info_hash.clone(), name: t.name.clone(), trackers: move trs, web_seeds: t.web_seeds.clone() }.to_uri()
+}

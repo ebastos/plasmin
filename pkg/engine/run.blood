@@ -1,0 +1,198 @@
+namespace engine
+
+pub struct RunOptions {
+    pub peer_workers: u64 = 100,
+    pub incoming_workers: u64 = 16,
+    pub tracker_workers: u64 = 6,
+    /// Stop once every torrent has finished downloading (CLI one-shot mode).
+    pub exit_when_done: bool = false,
+    pub quiet: bool = true,
+}
+
+pub fn new_session(state_dir: str) -> Session needs { std.sys.Random, std.sys.Clock } {
+    let id = std.bytes.of_str(PEER_ID_PREFIX)
+    let rnd = std.sys.Random.bytes(12) ?? Vec.filled(12, 7)
+    let alpha: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+    for b in rnd { id.push(alpha.byte((b % 36).to_u64())) }
+    Session { settings: Settings {}, state_dir: state_dir.clone(), peer_id: move id, started_ns: std.sys.Clock.now() }
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+priv fn is_shutdown(s: std.sync.Shared<std.sync.Mutex<Session>>) -> bool { std.sync.Shared.with_mutex(s, { st => st.shutdown }) }
+
+priv fn banned(st: Session, a: std.sys.SocketAddr) -> bool { banned_in(st.settings.banned_ips, a) }
+
+pub fn banned_in(list: str, a: std.sys.SocketAddr) -> bool {
+    if list.is_empty() { return false }
+    let ip = addr_str(a)
+    for line in list.lines() {
+        let b = line.trim()
+        if !b.is_empty() && ip.starts_with("$b:") { return true }
+    }
+    false
+}
+
+pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while !is_shutdown(s) {
+        let now = now_ns()
+        let job = std.sync.Shared.with_mutex(s, { mut st => claim_outgoing(mut st, now) })
+        let .Some(j) = move job else { sleep_ms(300); continue }
+        let fd_r = try std.sys.Net.connect(j.1, .Some(std.os.Timespec { sec: 6, nsec: 0 }))
+        match move fd_r {
+            .Ok(fd) => {
+                let _ = try run_peer(s, fd, j.0, false, [])
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => {}
+        }
+        std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, j.0.tid, j.0.pid) })
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.SocketAddr) -> Option<Hello> {
+    if banned(st, addr) { return .None }
+    let pid = st.next_peer
+    let limit = st.settings.max_connec_per_torrent
+    for t in mut st.torrents {
+        if t.info_hash != info_hash { continue }
+        if !t.is_active() || t.peers.len() >= limit { return .None }
+        t.peers.push(PeerRec { id: pid, addr, incoming: true })
+        st.next_peer += 1
+        return .Some(Hello { tid: t.id, pid, info_hash: t.info_hash.clone() })
+    }
+    .None
+}
+
+pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while !is_shutdown(s) {
+        let r = try std.sys.Net.accept(listener)
+        let fd = match move r { .Ok(f) => move f, .Err(_) => { sleep_ms(100); continue } }
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        let buf = std.bytes.Bytes.new()
+        let ok = try read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 8000)
+        if ok.is_ok() {
+            if (try wire.decode_handshake(buf.view_of())) is .Ok(hs) {
+                let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 }
+                let hello = std.sync.Shared.with_mutex(s, { mut st => register_incoming(mut st, hs.info_hash, addr) })
+                if hello is .Some(h) {
+                    let tid = h.tid
+                    let pid = h.pid
+                    let _ = try run_peer(s, fd, h.clone(), true, buf.view_of())
+                    std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, tid, pid) })
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, n: u64) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
+    let tx: u32 = (now_ns() % 1_000_000).to_u32() * 16 + n.to_u32()
+    while !is_shutdown(s) {
+        let now = now_ns()
+        let job = std.sync.Shared.with_mutex(s, { mut st => claim_announce(mut st, now) })
+        let .Some(j) = move job else { sleep_ms(500); continue }
+        tx += 2
+        let event = j.3.event
+        let r = try tracker.announce(j.2, j.3, tx)
+        let done = now_ns()
+        std.sync.Shared.with_mutex(s, { mut st => finish_announce(mut st, j.0, j.1, done, event, move r) })
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub fn checker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Fs, std.sys.Clock } {
+    while !is_shutdown(s) {
+        let job = std.sync.Shared.with_mutex(s, { mut st => claim_check(mut st) })
+        let .Some(j) = move job else { sleep_ms(300); continue }
+        let have = j.2.check_all(j.1)
+        std.sync.Shared.with_mutex(s, { mut st => finish_check(mut st, j.0, have) })
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn take_removed(mut st: Session) -> Vec<(str, Option<storage.Layout>, bool)> {
+    let out: Vec<(str, Option<storage.Layout>, bool)> = []
+    for t in st.torrents {
+        if t.remove == 0 { continue }
+        // wait for peers and stopped announces to finish
+        if !t.peers.is_empty() { continue }
+        let busy = t.trackers.find_index { tr => tr.busy }
+        if busy.is_some() { continue }
+        out.push((t.hash_hex.clone(), t.layout.clone(), t.remove == 2))
+    }
+    for r in out {
+        let h = r.0.clone()
+        st.torrents.retain { t => t.hash_hex != h }
+        st.push_log("removed: $h")
+    }
+    if !out.is_empty() { st.rid += 1 }
+    move out
+}
+
+priv fn all_done(st: Session) -> bool {
+    if st.torrents.is_empty() { return false }
+    for t in st.torrents { if !t.is_finished() && t.state != .Error { return false } }
+    true
+}
+
+pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, exit_when_done: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let tick: u64 = 0
+    let dir = std.sync.Shared.with_mutex(s, { st => st.state_dir.clone() })
+    while true {
+        sleep_ms(1000)
+        tick += 1
+        let now = now_ns()
+        let unix = unix_now()
+        let stop = std.sync.Shared.with_mutex(s, { mut st =>
+            manage(mut st, now, unix, tick)
+            if exit_when_done && all_done(st) { st.shutdown = true }
+            st.shutdown
+        })
+        let removed = std.sync.Shared.with_mutex(s, { mut st => take_removed(mut st) })
+        for r in removed {
+            forget_files(dir, r.0)
+            if r.2 { if r.1 is .Some(l) { l.delete_files() } }
+        }
+        if tick % 15 == 0 || stop {
+            let saves = std.sync.Shared.with_mutex(s, { mut st => collect_saves(mut st, stop) })
+            write_saves(dir, move saves)
+        }
+        if stop { break }
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Runs the engine until `shutdown` is set. Opens the listening port and all workers.
+pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs { std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = std.sync.Shared.with_mutex(s, { st => st.settings.listen_port })
+    // a previous instance may still be releasing the port; retry for about 15 seconds
+    let tries: u64 = 0
+    let listener = loop {
+        let r = try std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port }, std.sys.ListenOptions {})
+        match move r {
+            .Ok(fd) => break move fd,
+            .Err(e) => {
+                tries += 1
+                if tries >= 30 { fail e }
+                sleep_ms(500)
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    scope {
+        let tasks = Vec.new_linear()
+        tasks.push_linear(fork { manager_worker(move s.share(), opts.exit_when_done) })
+        tasks.push_linear(fork { checker_worker(move s.share()) })
+        tasks.push_linear(fork { dht_worker(move s.share()) })
+        for i in 0..opts.tracker_workers { tasks.push_linear(fork { tracker_worker(move s.share(), i) }) }
+        for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share()) }) }
+        for _ in 0..opts.incoming_workers { tasks.push_linear(fork { incoming_worker(move s.share(), listener) }) }
+        std.Vec.drain_with(move tasks, { move t => t.join_ok() })
+    }
+}
+
