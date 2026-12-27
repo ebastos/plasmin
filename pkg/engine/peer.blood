@@ -66,11 +66,12 @@ priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64) nee
     }
 }
 
-/// Bytes after the first `n` of `buf`.
-priv fn drop_front(mut buf: std.bytes.Bytes, n: u64) {
-    let rest = buf.view_of()[n..buf.len()].to_vec()
-    buf.clear()
-    buf.push_bytes(rest)
+/// A frame waiting to be applied under the session lock.
+priv enum Incoming {
+    Msg { m: wire.Message },
+    /// A piece message left in the receive buffer at `at..at + len`, so its block is copied
+    /// once, straight into the piece being assembled.
+    Block { at: u64, len: u64 },
 }
 
 pub struct Hello { pub tid: u64, pub pid: u64, pub info_hash: Vec<u8> }
@@ -145,7 +146,7 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
     if hs.info_hash != hello.info_hash { fail .Protocol { detail: "info hash mismatch" } }
     if hs.peer_id == peer_id { fail .Rejected }
     if incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id))? }
-    drop_front(mut buf, wire.HANDSHAKE_LEN)
+    buf.consume(wire.HANDSHAKE_LEN)
     // greet
     let greet = std.sync.Shared.with_mutex(s, { mut st => greet_peer(mut st, hello.tid, hello.pid, hs.supports_extensions(), hs.supports_fast(), std.bytes.of_str(CLIENT_NAME)) })
     for m in greet { send_all(fd, m)? }
@@ -200,7 +201,7 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
         let finished: Vec<Finished> = []
         let consumed: u64 = 0
         let err: Option<str> = .None
-        let msgs: Vec<wire.Message> = []
+        let msgs: Vec<Incoming> = []
         loop (pos: u64 = 0) {
             let view = buf.view_of()[pos..buf.len()]
             let fl = try wire.frame_len(view)
@@ -209,8 +210,11 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
                 .Ok(.None) => break,
                 .Err(_) => { err = .Some("frame too large"); break }
             }
-            let msg = try wire.decode(view[4..n])
-            if msg is .Ok(m) { msgs.push(move m) }
+            if n >= 13 && view[4] == 7 { msgs.push(.Block { at: pos + 4, len: n - 4 }) }
+            else {
+                let msg = try wire.decode(view[4..n])
+                if msg is .Ok(m) { msgs.push(.Msg(move m)) }
+            }
             consumed = pos + n
             continue(pos + n)
         }
@@ -218,12 +222,17 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
             let got_ns = last_data
             std.sync.Shared.with_mutex(s, { mut st =>
                 for m in move msgs {
-                    if handle_msg(mut st, hello.tid, hello.pid, move m, got_ns) is .Some(f) { finished.push(move f) }
+                    let fin = match move m {
+                        .Msg(x) => handle_msg(mut st, hello.tid, hello.pid, move x, got_ns),
+                        .Block { at, len } => handle_block(mut st, hello.tid, hello.pid, buf.view_of()[at..at + len], got_ns),
+                    }
+                    if fin is .Some(f) { finished.push(move f) }
                 }
             })
         }
         if err is .Some(e) { fail .Protocol { detail: move e } }
-        if consumed > 0 { drop_front(mut buf, consumed) }
+        // keeps the capacity; moves only an unfinished frame at the tail
+        if consumed > 0 { buf.consume(consumed) }
         for f in move finished {
             let ok = sha1_eq(f.data, f.hash)
             if ok { f.layout.write(f.index * f.layout.piece_length, f.data) catch { e => {
@@ -477,10 +486,55 @@ priv fn remove_outstanding(mut p: PeerRec, index: u32, begin: u32) -> u32 {
 priv fn handle_msg(mut st: Session, tid: u64, pid: u64, move m: wire.Message, now: u64) -> Option<Finished> {
     let .Some(ti) = st.find_id(tid) else { return .None }
     let r = handle_msg_t(mut st.torrents[ti], pid, move m)
-    if r.1 > 0 && st.torrents[ti].first_block_ns == 0 { st.torrents[ti].first_block_ns = now }
-    st.dl_total += r.1
-    st.dl_bucket.tokens -= r.1.to_i64()
+    count_download(mut st, ti, r.1, now)
     move r.0
+}
+
+/// Applies a piece message whose body (id, index, offset, block) is still in the receive buffer.
+priv fn handle_block(mut st: Session, tid: u64, pid: u64, body: [u8], now: u64) -> Option<Finished> {
+    let .Some(ti) = st.find_id(tid) else { return .None }
+    let .Some(p) = wire.piece_block(body) else { return .None }
+    let .Some(pi) = st.torrents[ti].find_peer(pid) else { return .None }
+    let r = take_block(mut st.torrents[ti], pi, pid, p.0, p.1, p.2)
+    count_download(mut st, ti, r.1, now)
+    move r.0
+}
+
+priv fn count_download(mut st: Session, ti: u64, n: u64, now: u64) {
+    if n == 0 { return }
+    if st.torrents[ti].first_block_ns == 0 { st.torrents[ti].first_block_ns = now }
+    st.dl_total += n
+    st.dl_bucket.tokens -= n.to_i64()
+}
+
+/// Accounts for a block from peer `pid` and stores it. Returns the piece if this block
+/// completed it, and the number of bytes received.
+priv fn take_block(mut t: TorrentRec, pi: u64, pid: u64, index: u32, begin: u32, block: [u8]) -> (Option<Finished>, u64) {
+    let n = block.len()
+    let asked = remove_outstanding(mut t.peers[pi], index, begin)
+    if asked != 0 && asked.to_u64() != n {
+        // not the block we asked for: drop the peer and request the block elsewhere
+        t.peers[pi].kill = true
+        t.release_block(pid, index, begin)
+        return (.None, n)
+    }
+    t.peers[pi].last_piece_ns = 0
+    t.peers[pi].downloaded += n
+    t.peers[pi].dl_window += n
+    t.downloaded += n
+    t.downloaded_session += n
+    t.dl_window += n
+    t.dl_bucket.tokens -= n.to_i64()
+    // grow the pipeline for fast peers
+    if t.peers[pi].max_outstanding < 256 && t.peers[pi].outstanding.len() < 2 { t.peers[pi].max_outstanding += 4 }
+    if t.store_block(pid, index, begin, block) is .Some(done) {
+        let hash = if t.meta is .Some(meta) { meta.piece_hash(done.0) } else { [] }
+        if t.layout is .Some(l) {
+            let fin = Finished { index: done.0, data: move done.1, hash: move hash, layout: l.clone(), senders: move done.2 }
+            return (.Some(move fin), n)
+        }
+    }
+    (.None, n)
 }
 
 priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Option<Finished>, u64) {
@@ -537,35 +591,7 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
             let _ = remove_outstanding(mut t.peers[pi], index, begin)
             t.release_block(pid, index, begin)
         }
-        .Piece { index, begin, block } => {
-            let n = block.len()
-            let asked = remove_outstanding(mut t.peers[pi], index, begin)
-            if asked != 0 && asked.to_u64() != n {
-                // not the block we asked for: drop the peer and request the block elsewhere
-                t.peers[pi].kill = true
-                t.release_block(pid, index, begin)
-                return (.None, n)
-            }
-            t.peers[pi].last_piece_ns = 0
-            t.peers[pi].downloaded += n
-            t.peers[pi].dl_window += n
-            t.downloaded += n
-            t.downloaded_session += n
-            t.dl_window += n
-            let now_dummy: u64 = 0
-            let _ = now_dummy
-            t.dl_bucket.tokens -= n.to_i64()
-            // grow the pipeline for fast peers
-            if t.peers[pi].max_outstanding < 256 && t.peers[pi].outstanding.len() < 2 { t.peers[pi].max_outstanding += 4 }
-            if t.store_block(pid, index, begin, block) is .Some(done) {
-                let hash = if t.meta is .Some(meta) { meta.piece_hash(done.0) } else { [] }
-                if t.layout is .Some(l) {
-                    let fin = Finished { index: done.0, data: move done.1, hash: move hash, layout: l.clone(), senders: move done.2 }
-                    return (.Some(move fin), n)
-                }
-            }
-            return (.None, n)
-        }
+        .Piece { index, begin, block } => return take_block(mut t, pi, pid, index, begin, block),
         .Port { .. } => {}
         .Suggest { .. } => {}
         .AllowedFast { .. } => {}

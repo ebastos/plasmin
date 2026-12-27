@@ -53,3 +53,13 @@ test "compact peers" {
     assert ps.len() == 1
     assert compact_v4(ps) == [127, 0, 0, 1, 0x1a, 0xe1]
 }
+
+test "piece_block borrows the block from a piece message" {
+    let m = encode(.Piece { index: 3, begin: 16384, block: [9, 8, 7] })
+    let body = m.view_of()[4..m.len()]
+    let .Some(p) = piece_block(body) else { assert false; return }
+    assert p.0 == 3 && p.1 == 16384
+    assert p.2.len() == 3 && p.2[0] == 9 && p.2[2] == 7
+    let other = encode(.Have { index: 3 })
+    assert piece_block(other.view_of()[4..other.len()]).is_none()
+}

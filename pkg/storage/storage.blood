@@ -110,24 +110,24 @@ pub fn Layout.write(l: Layout, offset: u64, data: [u8]) needs { std.sys.Fs } fai
 
 /// Reads torrent bytes [offset, offset+len). Missing files or padding read as zeros.
 pub fn Layout.read(l: Layout, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Vec<u8> = Vec.filled(len, 0)
+    let out = std.bytes.Bytes.with_capacity(len)
     for s in l.spans(offset, len) {
         if l.pads[s.file] { continue }
         let path = l.paths[s.file]
         if !(std.sys.Fs.exists(path) ?? false) { continue }
+        // spans come in order; anything skipped or short before this one reads as zeros
+        if out.len() < s.buf_offset { out.resize(s.buf_offset, 0) }
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        let buf = std.bytes.Bytes.with_capacity(s.len)
         loop (got: u64 = 0) {
             if got >= s.len { break }
-            let n = std.sys.Fs.read_at(fd, s.file_offset + got, s.len - got, mut buf)?
+            let n = std.sys.Fs.read_at(fd, s.file_offset + got, s.len - got, mut out)?
             if n == 0 { break }
             continue(got + n)
         }
-        let v = buf.view_of()
-        for i in 0..v.len() { out[s.buf_offset + i] = v[i] }
     }
-    move out
+    if out.len() < len { out.resize(len, 0) }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn Layout.verify_piece(l: Layout, info: metainfo.Info, index: u64) -> bool needs { std.sys.Fs } {

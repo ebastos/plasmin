@@ -194,7 +194,7 @@ pub fn TorrentRec.store_block(mut t: TorrentRec, pid: u64, index: u32, begin: u3
             if j[0].blocks[b] == 1 && j[0].owner[b] == pid { j[0].blocks[b] = 0; j[0].owner[b] = 0 }
             return .None
         }
-        for i in 0..block.len() { j[0].data[begin.to_u64() + i] = block[i] }
+        j[0].data.copy_from_slice(begin.to_u64(), block, 0, block.len())
         j[0].blocks[b] = 2
         j[0].owner[b] = pid
         j[0].received += 1

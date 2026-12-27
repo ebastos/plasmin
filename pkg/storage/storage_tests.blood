@@ -84,3 +84,21 @@ test "writes refuse a symlink in place of a file, reads follow it" {
         assert l.read(0, 3)? == std.bytes.of_str("XYZ")
     }
 }
+
+test "missing files read as zeros around the data that exists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let data = std.bytes.of_str("abcdefgh")
+        let info = two_file_info(data)?
+        let l = Layout.new(info, dir.path())
+        // only the second file (torrent bytes 3..8) exists
+        l.write(4, data.view_of()[4..8])?
+        assert l.read(0, 8)? == [0, 0, 0, 0, 'e', 'f', 'g', 'h']
+        assert l.read(2, 3)? == [0, 0, 'e']
+        // only the first file exists
+        std.sys.Fs.remove(l.paths[1])?
+        l.write(0, data.view_of()[0..3])?
+        assert l.read(0, 8)? == ['a', 'b', 'c', 0, 0, 0, 0, 0]
+    }
+}

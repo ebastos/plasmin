@@ -109,6 +109,13 @@ pub fn decode(d: [u8]) -> Message fails { Error } {
     }
 }
 
+/// For a piece message body (as passed to `decode`): its index, its offset and the block itself,
+/// borrowed from `d`. Lets the hot path skip the copy that `decode` makes.
+pub fn piece_block(d: [u8]) -> Option<(u32, u32, [u8])> from { d } {
+    if d.len() < 9 || d[0] != 7 { return .None }
+    .Some((be32(d, 1), be32(d, 5), d[9..d.len()]))
+}
+
 priv fn head(mut b: std.bytes.Bytes, len: u64, id: u8) {
     b.push_u32_be(len.to_u32())
     b.push_byte(id)
