@@ -6,19 +6,99 @@ priv fn json(move s: str) -> http.Response { http.Response.text(200, move s).wit
 priv fn ok() -> http.Response { http.Response.text(200, "Ok.") }
 priv fn bad(code: u16, msg: str) -> http.Response { http.Response.text(code, msg.clone()) }
 
-priv fn sid_of(st: engine.Session) -> str {
-    let b = std.bytes.of_str(st.settings.web_ui_password)
-    for x in st.peer_id { b.push(x) }
-    metainfo.hex(std.crypto.sha1(b))
+/// Host name of an authority such as `Example.com:8080` or `[::1]:8080`: lowercased, without the port.
+priv fn host_name(authority: str) -> str {
+    let a = std.text.ascii_lower_str(authority.trim())
+    if a.starts_with("[") {
+        let end = a.find("]") catch { NotFound { .. } => return "" }
+        return a[0..end + 1].clone()
+    }
+    if (try a.find(":")) is .Ok(i) { return a[0..i].clone() }
+    move a
+}
+
+/// Authority (`host[:port]`) of an `Origin` or `Referer` value, lowercased.
+priv fn authority_of(url: str) -> str {
+    let u = std.text.ascii_lower_str(url.trim())
+    let rest: str = if (try u.find("://")) is .Ok(i) { u[i + 3..u.len()].clone() } else { u.clone() }
+    if (try rest.find("/")) is .Ok(j) { return rest[0..j].clone() }
+    move rest
+}
+
+/// Whether `name` is in the `;`-separated list. `*.example.com` matches subdomains;
+/// a lone `*` matches everything only when `star` is set.
+priv fn domain_listed(domains: str, name: str, star: bool) -> bool {
+    for d in domains.split(";") {
+        let p = std.text.ascii_lower_str(d.trim())
+        if p.is_empty() { continue }
+        if p == "*" { if star { return true } ; continue }
+        if p == name { return true }
+        if p.starts_with("*.") {
+            let suffix = p[1..p.len()].clone()
+            if name.ends_with(suffix) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a `Host` name is one we answer to: an IP address, `localhost`, or a listed domain.
+/// A page that rebinds its own DNS name to our address still sends its own name here.
+priv fn host_allowed(domains: str, name: str) -> bool {
+    if name.is_empty() { return false }
+    if name == "localhost" || name.starts_with("[") || tracker.parse_ipv4(name).is_some() { return true }
+    domain_listed(domains, name, true)
+}
+
+/// Whether a request was sent by our own pages. Requests without browser headers (CLI tools) pass.
+priv fn same_origin(domains: str, host: str, origin: Option<str>, referer: Option<str>, fetch_site: Option<str>) -> bool {
+    if fetch_site is .Some(fs) {
+        let v = fs.trim()
+        if v != "same-origin" && v != "none" { return false }
+    }
+    let src: str = ""
+    if origin is .Some(o) { src = o.clone() } else if referer is .Some(r) { src = r.clone() } else { return true }
+    let a = authority_of(src)
+    if a.is_empty() || a == "null" { return false }
+    a == std.text.ascii_lower_str(host.trim()) || domain_listed(domains, host_name(a), false)
+}
+
+/// Endpoints that only read state; everything else must be a POST, so that a link or an
+/// image tag on another site cannot change anything.
+priv fn read_only(key: str) -> bool {
+    let ks: Vec<str> = ["app/version", "app/webapiVersion", "app/buildInfo", "app/preferences", "app/defaultSavePath", "log/main",
+        "transfer/info", "transfer/speedLimitsMode", "transfer/downloadLimit", "transfer/uploadLimit", "sync/maindata", "sync/torrentPeers",
+        "torrents/info", "torrents/count", "torrents/categories", "torrents/tags", "torrents/properties", "torrents/trackers",
+        "torrents/files", "torrents/peers", "torrents/pieceStates", "torrents/webseeds", "torrents/export"]
+    ks.contains(key)
+}
+
+priv fn host_ok(st: engine.Session, req: http.Request) -> bool {
+    !st.settings.web_ui_host_header_validation_enabled || host_allowed(st.settings.web_ui_domain_list, host_name(req.header("host") ?? ""))
+}
+
+priv fn origin_ok(st: engine.Session, req: http.Request) -> bool {
+    !st.settings.web_ui_csrf_protection_enabled || same_origin(st.settings.web_ui_domain_list, req.header("host") ?? "", req.header("origin"), req.header("referer"), req.header("sec-fetch-site"))
+}
+
+priv fn cookie_sid(req: http.Request) -> str {
+    let cookie = req.header("cookie") ?? ""
+    for part in cookie.split(";") {
+        let p = part.trim()
+        if p.starts_with("SID=") { return p[4..p.len()].clone() }
+    }
+    ""
 }
 
 priv fn authorized(st: engine.Session, req: http.Request) -> bool {
     if st.settings.web_ui_password.is_empty() { return true }
-    let cookie = req.header("cookie") ?? ""
-    let want = "SID=${sid_of(st)}"
-    for part in cookie.split(";") { if part.trim() == want { return true } }
+    let sid = cookie_sid(req)
+    if sid.is_empty() { return false }
+    for s in st.web_sessions { if std.crypto.ct_eq(sid, s) { return true } }
     false
 }
+
+const HOST_REFUSED: str = "This host name is not allowed. Use the IP address or localhost, or add the name to the web_ui_domain_list preference."
+const SESSION_COOKIE: str = "HttpOnly; SameSite=Strict; path=/"
 
 /// Merges a JSON object of preference keys into the current settings.
 priv fn apply_prefs(mut st: engine.Session, text: str) -> bool {
@@ -34,6 +114,8 @@ priv fn apply_prefs(mut st: engine.Session, text: str) -> bool {
     }
     let merged = std.json.encode(o.finish())
     let s = std.json.decode<engine.Settings>(merged) catch { _ => return false }
+    // a new password ends every open session
+    if s.web_ui_password != st.settings.web_ui_password { st.web_sessions.clear() }
     st.settings = move s
     for t in mut st.torrents { t.dirty = true }
     true
@@ -150,18 +232,30 @@ priv fn export(t: engine.TorrentRec) -> Vec<u8> {
 }
 
 /// Handles one API call under the session lock. Returns the response and whether to shut down.
-priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.Request) -> http.Response needs { std.sys.Fs } {
+/// `fresh` is a new random session token, used only by `auth/login`.
+priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.Request, fresh: str) -> http.Response needs { std.sys.Fs } {
     let key = "$group/$method"
+    if !host_ok(st, req) { return bad(401, HOST_REFUSED) }
+    if !origin_ok(st, req) { return bad(403, "cross-origin request refused") }
+    if req.route_id == 1 && !read_only(key) { return http.Response.wrong_method("POST") }
     if key == "auth/login" {
         let user = f.get_or("username", "")
         let pass = f.get_or("password", "")
-        if st.settings.web_ui_password.is_empty() || (user == st.settings.web_ui_username && pass == st.settings.web_ui_password) {
-            return http.Response.text(200, "Ok.").with_header("set-cookie", "SID=${sid_of(st)}; HttpOnly; SameSite=Strict; path=/")
-        }
-        return http.Response.text(200, "Fails.")
+        let open = st.settings.web_ui_password.is_empty()
+        let good = user == st.settings.web_ui_username && std.crypto.ct_eq(pass, st.settings.web_ui_password)
+        if !open && !good { return http.Response.text(200, "Fails.") }
+        if fresh.is_empty() { return bad(500, "no random source for a session token") }
+        st.web_sessions.push(fresh.clone())
+        let n = st.web_sessions.len()
+        if n > 64 { st.web_sessions = st.web_sessions.slice(n - 64, n) }
+        return http.Response.text(200, "Ok.").with_header("set-cookie", "SID=$fresh; $SESSION_COOKIE")
     }
     if !authorized(st, req) { return bad(403, "Forbidden") }
-    if key == "auth/logout" { return ok() }
+    if key == "auth/logout" {
+        let sid = cookie_sid(req)
+        st.web_sessions.retain { x => x != sid }
+        return http.Response.text(200, "Ok.").with_header("set-cookie", "SID=; Max-Age=0; $SESSION_COOKIE")
+    }
     if key == "app/version" { return http.Response.text(200, "v5.0.0") }
     if key == "app/webapiVersion" { return http.Response.text(200, "2.11.2") }
     if key == "app/buildInfo" { return json("{\"qt\":\"none\",\"libtorrent\":\"plasmin-0.1.0\",\"boost\":\"none\",\"openssl\":\"blood-tls\",\"bitness\":64,\"app\":\"${engine.CLIENT_NAME}\"}") }
@@ -296,7 +390,7 @@ priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.
     bad(404, "unknown endpoint $key")
 }
 
-pub layer PlasminWeb(s: view std.sync.Shared<std.sync.Mutex<engine.Session>>): http.App needs { std.sys.Fs } {
+pub layer PlasminWeb(s: view std.sync.Shared<std.sync.Mutex<engine.Session>>): http.App needs { std.sys.Fs, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/api/v2/{group}/{method}", 1)?
@@ -305,10 +399,17 @@ pub layer PlasminWeb(s: view std.sync.Shared<std.sync.Mutex<engine.Session>>): h
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
-        if req.route_id == 0 { return http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8") }
+        if req.route_id == 0 {
+            let known = std.sync.Shared.with_mutex(s, { st => host_ok(st, req) })
+            if !known { return bad(401, HOST_REFUSED) }
+            return http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8")
+                .with_header("x-frame-options", "DENY").with_header("x-content-type-options", "nosniff").with_header("referrer-policy", "same-origin")
+        }
         let group = req.param(0) ?? ""
         let method = req.param(1) ?? ""
         let f = read_form(req)
-        std.sync.Shared.with_mutex(s, { mut st => api(mut st, group, method, f, req) })
+        // made outside the lock; only a successful login keeps it
+        let fresh: str = if group == "auth" && method == "login" { metainfo.hex(std.sys.Random.bytes(16) ?? []) } else { "" }
+        std.sync.Shared.with_mutex(s, { mut st => api(mut st, group, method, f, req, fresh) })
     }
 }

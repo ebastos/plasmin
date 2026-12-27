@@ -57,6 +57,13 @@ pub struct Settings {
     pub web_ui_username: str = "admin",
     pub web_ui_password: str = "",
     pub bypass_local_auth: bool = true,
+    /// Refuse requests whose `Host` is a name we do not answer to (DNS rebinding defence).
+    pub web_ui_host_header_validation_enabled: bool = true,
+    /// Refuse requests sent by pages from another origin.
+    pub web_ui_csrf_protection_enabled: bool = true,
+    /// Extra host names the web UI answers to, separated by `;`. `*` allows any name.
+    /// IP addresses and `localhost` are always accepted.
+    pub web_ui_domain_list: str = "",
     pub anonymous_mode: bool = false,
     pub enable_piece_extent_affinity: bool = false,
     /// Keep incomplete torrents in `temp_path`, moving them to the save path when finished.
@@ -237,6 +244,8 @@ pub struct Session {
     pub outgoing_slots: u64 = 100,
     /// http(s) .torrent URLs waiting to be fetched by a worker (Web API add).
     pub url_queue: Vec<UrlAdd> = [],
+    /// Random tokens of logged-in web sessions (not saved across restarts).
+    pub web_sessions: Vec<str> = [],
 }
 
 pub struct UrlAdd { pub url: str, pub params: AddParams }
