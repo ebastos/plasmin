@@ -16,7 +16,6 @@ pub struct Handshake {
 
 pub fn Handshake.supports_extensions(h: Handshake) -> bool { (h.reserved[5] & 0x10) != 0 }
 pub fn Handshake.supports_fast_ext(h: Handshake) -> bool { (h.reserved[7] & 0x04) != 0 }
-pub fn Handshake.supports_fast(h: Handshake) -> bool { h.supports_fast_ext() }
 pub fn Handshake.supports_dht(h: Handshake) -> bool { (h.reserved[7] & 0x01) != 0 }
 
 /// Our reserved bits: BEP 10 extension protocol, BEP 6 fast, BEP 5 DHT.

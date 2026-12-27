@@ -47,7 +47,7 @@ priv fn domain_listed(domains: str, name: str, star: bool) -> bool {
 /// A page that rebinds its own DNS name to our address still sends its own name here.
 priv fn host_allowed(domains: str, name: str) -> bool {
     if name.is_empty() { return false }
-    if name == "localhost" || name.starts_with("[") || tracker.parse_ipv4(name).is_some() { return true }
+    if name == "localhost" || name.starts_with("[") || wire.parse_ipv4(name).is_some() { return true }
     domain_listed(domains, name, true)
 }
 
@@ -119,6 +119,7 @@ priv fn apply_prefs(mut st: engine.Session, text: str) -> bool {
     // a new password ends every open session
     if s.web_ui_password != st.settings.web_ui_password { st.web_sessions.clear() }
     st.settings = move s
+    st.dirty = true
     for t in mut st.torrents { t.dirty = true }
     true
 }
@@ -132,7 +133,7 @@ priv fn info_list(st: engine.Session, f: Form) -> str {
     let only = f.get("hashes")
     let views: Vec<engine.TorrentView> = []
     for t in st.torrents {
-        if t.remove > 0 { continue }
+        if t.is_removing() { continue }
         if only is .Some(h) { if !h.split("|").contains(t.hash_hex) { continue } }
         if engine.matches_filter(t, filter, cat, tag) { views.push(engine.torrent_view(t)) }
     }
@@ -162,7 +163,7 @@ priv struct MainRaw { torrents: Vec<engine.TorrentView>, categories: Vec<engine.
 
 priv fn main_raw(st: engine.Session) -> MainRaw {
     let ts: Vec<engine.TorrentView> = []
-    for t in st.torrents { if t.remove == 0 { ts.push(engine.torrent_view(t)) } }
+    for t in st.torrents { if !t.is_removing() { ts.push(engine.torrent_view(t)) } }
     let cats: Vec<engine.CategoryView> = []
     st.categories.for_each { k, v => cats.push(engine.CategoryView { name: k.clone(), save_path: v.clone() }) }
     MainRaw { torrents: move ts, categories: move cats, tags: st.tags.clone(), server: engine.transfer_view(st) }
@@ -196,11 +197,11 @@ priv struct Props {
 priv fn props(st: engine.Session, t: engine.TorrentRec) -> str {
     let v = engine.torrent_view(t)
     std.json.encode(Props {
-        save_path: v.save_path.clone(), creation_date: 0, piece_size: v.piece_size, comment: "", total_wasted: v.wasted,
+        save_path: v.save_path.clone(), creation_date: t.creation_date, piece_size: v.piece_size, comment: t.comment.clone(), total_wasted: v.wasted,
         total_uploaded: v.uploaded, total_uploaded_session: v.uploaded_session, total_downloaded: v.downloaded, total_downloaded_session: v.downloaded_session,
         up_limit: v.up_limit, dl_limit: v.dl_limit, time_elapsed: v.time_active, seeding_time: v.seeding_time,
         nb_connections: v.num_peers, nb_connections_limit: st.settings.max_connec_per_torrent, share_ratio: v.ratio, addition_date: v.added_on,
-        completion_date: v.completion_on, created_by: "", dl_speed_avg: if v.time_active > 0 { v.downloaded_session / v.time_active } else { 0 },
+        completion_date: v.completion_on, created_by: t.created_by.clone(), dl_speed_avg: if v.time_active > 0 { v.downloaded_session / v.time_active } else { 0 },
         dl_speed: v.dlspeed, eta: v.eta, last_seen: 0, peers: v.num_leechs, peers_total: v.num_incomplete, pieces_have: v.pieces_have,
         pieces_num: v.pieces_num, reannounce: 0, seeds: v.num_seeds, seeds_total: v.num_complete, total_size: v.total_size,
         up_speed_avg: if v.time_active > 0 { v.uploaded_session / v.time_active } else { 0 }, up_speed: v.upspeed, isPrivate: v.private,
@@ -208,13 +209,7 @@ priv fn props(st: engine.Session, t: engine.TorrentRec) -> str {
     })
 }
 
-priv fn piece_states(t: engine.TorrentRec) -> str {
-    let out: Vec<u64> = []
-    for i in 0..t.piece_count() {
-        if t.have.has(i) { out.push(2) } else if t.in_flight(i) { out.push(1) } else { out.push(0) }
-    }
-    std.json.encode(out)
-}
+priv fn piece_states(t: engine.TorrentRec) -> str { std.json.encode(t.piece_states()) }
 
 @derive(std.Json)
 priv struct LogEntry { id: u64, message: str, timestamp: i64, @std.Json(rename: "type") kind: u64 }
@@ -254,7 +249,7 @@ priv fn announce_list(trackers: [engine.TrackerRec]) -> bencode.Value {
 
 priv fn export(t: engine.TorrentRec) -> Option<Vec<u8>> {
     if !t.torrent_file.is_empty() { return .Some(t.torrent_file.clone()) }
-    let .Some(m) = t.meta else { return .None }
+    let .Some(raw) = t.raw_meta() else { return .None }
     // rebuild a .torrent around the raw info dictionary
     let b = std.bytes.Bytes.new()
     b.push_str("d")
@@ -267,7 +262,7 @@ priv fn export(t: engine.TorrentRec) -> Option<Vec<u8>> {
         bencode.encode_into(announce_list(t.trackers), mut b)
     }
     b.push_str("4:info")
-    b.push_bytes(m.raw)
+    b.push_bytes(raw)
     b.push_str("e")
     .Some(std.bytes.Bytes.into_vec(move b))
 }
@@ -314,12 +309,12 @@ priv fn api_app(mut st: engine.Session, method: str, f: Form) -> http.Response {
 priv fn api_transfer(mut st: engine.Session, method: str, f: Form) -> http.Response {
     if method == "info" { return json(std.json.encode(engine.transfer_view(st))) }
     if method == "speedLimitsMode" { return http.Response.text(200, if st.settings.use_alt_speed_limits { "1" } else { "0" }) }
-    if method == "toggleSpeedLimitsMode" { st.settings.use_alt_speed_limits = !st.settings.use_alt_speed_limits; return ok() }
-    if method == "setSpeedLimitsMode" { st.settings.use_alt_speed_limits = f.get_or("mode", "0") == "1"; return ok() }
+    if method == "toggleSpeedLimitsMode" { st.settings.use_alt_speed_limits = !st.settings.use_alt_speed_limits; st.dirty = true; return ok() }
+    if method == "setSpeedLimitsMode" { st.settings.use_alt_speed_limits = f.get_or("mode", "0") == "1"; st.dirty = true; return ok() }
     if method == "downloadLimit" { return http.Response.text(200, "${st.settings.dl_limit}") }
     if method == "uploadLimit" { return http.Response.text(200, "${st.settings.up_limit}") }
-    if method == "setDownloadLimit" { st.settings.dl_limit = f.u64_of("limit") ?? 0; return ok() }
-    if method == "setUploadLimit" { st.settings.up_limit = f.u64_of("limit") ?? 0; return ok() }
+    if method == "setDownloadLimit" { st.settings.dl_limit = f.u64_of("limit") ?? 0; st.dirty = true; return ok() }
+    if method == "setUploadLimit" { st.settings.up_limit = f.u64_of("limit") ?? 0; st.dirty = true; return ok() }
     if method == "banPeers" { for p in f.get_or("peers", "").split("|") { engine.ban_peer(mut st, p.trim()) } ; return ok() }
     bad(404, "unknown endpoint transfer/$method")
 }
@@ -404,23 +399,36 @@ priv fn api_torrents_collection(mut st: engine.Session, method: str, f: Form, un
         let name = f.get_or("category", "")
         if name.is_empty() { return .Some(bad(400, "category name is empty")) }
         st.categories.insert(move name, f.get_or("savePath", ""))
+        st.dirty = true
         return .Some(ok())
     }
-    if method == "editCategory" { st.categories.insert(f.get_or("category", ""), f.get_or("savePath", "")); return .Some(ok()) }
+    if method == "editCategory" { st.categories.insert(f.get_or("category", ""), f.get_or("savePath", "")); st.dirty = true; return .Some(ok()) }
     if method == "removeCategories" {
         for c in f.get_or("categories", "").split("\n") {
             let trimmed = c.trim()
-            let _ = st.categories.remove(trimmed)
-            for t in mut st.torrents { if t.category == trimmed { t.category = "" } }
+            if st.categories.remove(trimmed).is_some() { st.dirty = true }
+            for t in mut st.torrents { if t.category == trimmed { t.category = ""; t.dirty = true } }
         }
         return .Some(ok())
     }
-    if method == "createTags" { for tg in f.get_or("tags", "").split(",") { let x = tg.trim(); if !x.is_empty() && !st.tags.contains(x) { st.tags.push(move x) } } ; return .Some(ok()) }
+    if method == "createTags" {
+        for tg in f.get_or("tags", "").split(",") {
+            let x = tg.trim()
+            if !x.is_empty() && !st.tags.contains(x) { st.tags.push(move x); st.dirty = true }
+        }
+        return .Some(ok())
+    }
     if method == "deleteTags" {
         let drop: Vec<str> = []
         for tg in f.get_or("tags", "").split(",") { drop.push(tg.trim()) }
+        let before = st.tags.len()
         st.tags.retain { x => !drop.contains(x) }
-        for t in mut st.torrents { t.tags.retain { x => !drop.contains(x) } }
+        if st.tags.len() != before { st.dirty = true }
+        for t in mut st.torrents {
+            let tb = t.tags.len()
+            t.tags.retain { x => !drop.contains(x) }
+            if t.tags.len() != tb { t.dirty = true }
+        }
         return .Some(ok())
     }
     if method == "add" { return .Some(add_torrents(mut st, f, unix)) }

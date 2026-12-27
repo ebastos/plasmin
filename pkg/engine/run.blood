@@ -293,15 +293,13 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
     std.sync.Sink.release(move disk)
 }
 
-pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, n: u64) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
-    let tx: u32 = (now_ns() % 1_000_000).to_u32() * 16 + n.to_u32()
+pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http.Client, std.sys.Clock, std.sys.Process } {
     while !is_shutdown(s) {
         let now = now_ns()
         let job = std.sync.Shared.with_mutex(s, { mut st => claim_announce(mut st, now, false) })
         let .Some(j) = move job else { sleep_ms(250); continue }
-        tx += 2
         let event = j.3.event
-        let r = try tracker.announce(j.2, j.3, tx)
+        let r = try tracker.announce(j.2, j.3)
         let done = now_ns()
         std.sync.Shared.with_mutex(s, { mut st => finish_announce(mut st, j.0, j.1, done, event, move r) })
     }
@@ -377,10 +375,10 @@ pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) need
             let .Some(id) = tracker.udp_tx_of(buf.view_of()) else { continue }
             let .Some(ji) = jobs.find_index({ j => j.x.tx == id && j.x.to == info.addr }) else { continue }
             tx = tx.wrapping_add(1)
-            let connecting = jobs[ji].x.stage == 0
+            let connecting = jobs[ji].x.stage == .Connecting
             let step = jobs[ji].x.on_packet(buf.view_of(), tx, now)
             // a connection id just given can serve other announces to this tracker for a while
-            if connecting && jobs[ji].x.stage == 1 { conns.insert(info.addr, (jobs[ji].x.conn, now)) }
+            if connecting && jobs[ji].x.stage == .Announcing { conns.insert(info.addr, (jobs[ji].x.conn, now)) }
             match move step {
                 .Wait => {}
                 .Send { pkt } => { let sent = try std.sys.Net.send_to(fd, info.addr, pkt); let _ = sent }
@@ -418,18 +416,17 @@ pub fn url_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http
         let .Some(j) = move job else { sleep_ms(500); continue }
         if j.url.is_empty() { continue }
         let url = j.url.clone()
-        let native = try http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(32 * 1024 * 1024))
-        let body: Option<Vec<u8>> = match native {
-            .Ok(resp) => if resp.status == 200 { .Some(resp.body.clone()) } else { .None },
-            .Err(_) => .None,
+        let fetch_err = ""
+        let data: Vec<u8> = match try tracker.http_fetch(url, 32 * 1024 * 1024) {
+            .Ok(b) => move b,
+            .Err(e) => { fetch_err = "$e"; [] }
         }
-        // TLS 1.2 sites and redirects: fall back to curl
-        let data = if body is .Some(b) { move b } else { tracker.curl_get(url) ?? [] }
         let p = j.params
         p.torrent = move data
         let unix = unix_now()
         std.sync.Shared.with_mutex(s, { mut st =>
-            if p.torrent.is_empty() { st.push_log("error: could not download $url") }
+            if !fetch_err.is_empty() { st.push_log("error: could not download $url: $fetch_err") }
+            else if p.torrent.is_empty() { st.push_log("error: could not download $url") }
             else {
                 let r = try add_torrent(mut st, move p, unix)
                 if r is .Err(e) { st.push_log("error: add $url: $e") }
@@ -599,7 +596,7 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, options: RunOptions) nee
         // workers that can sit in a connect, a handshake or an HTTP request for seconds
         let waiting = Vec.new_linear()
         waiting.push_linear(fork { url_worker(move s.share()) })
-        for i in 0..options.tracker_workers { waiting.push_linear(fork { tracker_worker(move s.share(), i) }) }
+        for _ in 0..options.tracker_workers { waiting.push_linear(fork { tracker_worker(move s.share()) }) }
         if shared_dial { waiting.push_linear(fork { dialer_worker(move s.share(), move dialed.share()) }) }
         for _ in 0..options.peer_workers { waiting.push_linear(fork { outgoing_worker(move s.share(), move files.share(), move disk.share(), dials, shared_dial) }) }
         waiting.push_linear(fork { acceptor_worker(move s.share(), move accepted.share(), listener) })

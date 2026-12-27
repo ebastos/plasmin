@@ -272,7 +272,7 @@ test "rejected mutations do not mark WebSync stale, and export handles missing m
             let want_hash = metainfo.hex(info.info_hash)
             let attached = std.sync.Shared.with_mutex(s, { mut sess =>
                 let .Some(idx) = sess.find(ih) else { return false }
-                sess.torrents[idx].meta = .Some(move info)
+                engine.attach_meta(mut sess.torrents[idx], move info)
                 sess.torrents[idx].torrent_file.clear()
                 sess.torrents[idx].trackers = [
                     engine.TrackerRec { url: "http://t1.example/announce", tier: 0 },
@@ -292,6 +292,75 @@ test "rejected mutations do not mark WebSync stale, and export handles missing m
             assert parsed.trackers[0][1] == "http://t2.example/announce"
             assert parsed.trackers[1].len() == 1
             assert parsed.trackers[1][0] == "http://t3.example/announce"
+        }
+    }
+}
+
+test "web API mutations mark Session.dirty and properties expose torrent metadata fields" {
+    provide { std.sys.Host } {
+        let st = engine.new_session("/tmp/plasmin-web-test-3")
+        let s = std.sync.Shared.new_mutex(move st)
+        let w = std.sync.Shared.new_mutex(WebSync { stale: false })
+        defer {
+            std.sync.Shared.release_mutex(move w)
+            std.sync.Shared.release_mutex(move s)
+        }
+        provide { PlasminWeb(s, w), http.Exchange.FromApp } {
+            let .Ok(srv) = try http.TestServer.new() else { assert false; return }
+
+            let calls: Vec<(str, str)> = [
+                ("/api/v2/app/setPreferences", "json=%7B%22dl_limit%22%3A2048%7D"),
+                ("/api/v2/transfer/setDownloadLimit", "limit=4096"),
+                ("/api/v2/transfer/setUploadLimit", "limit=1024"),
+                ("/api/v2/transfer/toggleSpeedLimitsMode", ""),
+                ("/api/v2/transfer/setSpeedLimitsMode", "mode=0"),
+                ("/api/v2/transfer/banPeers", "peers=1.2.3.4"),
+                ("/api/v2/torrents/createCategory", "category=linux&savePath=/dl/linux"),
+                ("/api/v2/torrents/editCategory", "category=linux&savePath=/dl/isos"),
+                ("/api/v2/torrents/removeCategories", "categories=linux"),
+                ("/api/v2/torrents/createTags", "tags=fav,hd"),
+                ("/api/v2/torrents/deleteTags", "tags=fav"),
+            ]
+            for c in calls {
+                std.sync.Shared.with_mutex(s, { mut sess => sess.dirty = false })
+                let r = srv.call(
+                    http.TestReq.post(c.0)
+                        .host("127.0.0.1:8080")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body_text(c.1)
+                )
+                assert r.status == 200
+                assert std.sync.Shared.with_mutex(s, { sess => sess.dirty })
+            }
+
+            // Add a .torrent with comment, created by, and creation date; verify torrents/properties exposes them
+            let pieces = Vec.filled(20, 0xbb)
+            let raw_torrent = bencode.encode(.Dict([
+                bencode.entry("comment", bencode.str_value("hello swarm")),
+                bencode.entry("created by", bencode.str_value("plasmin-test")),
+                bencode.entry("creation date", .Int(1700000123)),
+                bencode.entry("info", .Dict([
+                    bencode.entry("length", .Int(16384)),
+                    bencode.entry("name", bencode.str_value("meta.bin")),
+                    bencode.entry("piece length", .Int(16384)),
+                    bencode.entry("pieces", .Bytes(move pieces)),
+                ])),
+            ]))
+            let .Ok(parsed) = try metainfo.parse_torrent(raw_torrent) else { assert false; return }
+            let hash = metainfo.hex(parsed.info.info_hash)
+            let r_add = srv.call(
+                http.TestReq.post("/api/v2/torrents/add")
+                    .host("127.0.0.1:8080")
+                    .header("content-type", "application/x-bittorrent")
+                    .body_bytes(raw_torrent)
+            )
+            assert r_add.status == 200
+            let r_props = srv.call(http.TestReq.get("/api/v2/torrents/properties?hash=$hash").host("127.0.0.1:8080"))
+            assert r_props.status == 200
+            let body = r_props.body_text() ?? ""
+            assert body.contains("\"comment\":\"hello swarm\"")
+            assert body.contains("\"created_by\":\"plasmin-test\"")
+            assert body.contains("\"creation_date\":1700000123")
         }
     }
 }

@@ -171,14 +171,6 @@ pub fn parse_udp_announce(d: [u8], tx: u32) -> Reply fails { Error } {
     }
 }
 
-/// Compatibility delegate to `wire.parse_ipv4` for workspace callers until migrated to `wire`.
-pub fn parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> { wire.parse_ipv4(s) }
-
-/// Compatibility delegate to `wire.host_port` for workspace callers until migrated to `wire`.
-pub fn host_port(url: str, default_port: u16) -> (str, u16) fails { Error } {
-    wire.host_port(url, default_port) ?? fail .Unsupported { url: url.clone() }
-}
-
 pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
     if wire.parse_ipv4(host) is .Some(ip) { return .V4 { ip, port } }
     let addrs = std.sys.Dns.resolve(host) catch { e => fail .Network { detail: "dns: $e" } }

@@ -9,7 +9,7 @@ priv fn default_state_dir() -> str needs { std.sys.Env } {
 
 priv fn parse_addr(s: str) -> u32 {
     if s == "0.0.0.0" || s == "*" { return http.ANY_ADDR }
-    if tracker.parse_ipv4(s) is .Some(ip) { return ip.addr }
+    if wire.parse_ipv4(s) is .Some(ip) { return ip.addr }
     0x7f000001
 }
 

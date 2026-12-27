@@ -37,7 +37,7 @@ test "handshake round trip" {
     let pid: Vec<u8> = Vec.filled(20, 9)
     let h = decode_handshake(encode_handshake(ih, pid))?
     assert h.info_hash == ih
-    assert h.supports_extensions() && h.supports_fast_ext() && h.supports_fast() && h.supports_dht()
+    assert h.supports_extensions() && h.supports_fast_ext() && h.supports_dht()
 }
 
 test "message round trip" {

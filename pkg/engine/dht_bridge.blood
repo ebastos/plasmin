@@ -29,7 +29,7 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
     let cfg = std.sync.Shared.with_mutex(s, { st => (st.settings.listen_port, st.settings.dht) })
     let id = std.sys.Random.bytes(20) ?? Vec.filled(20, 3)
     let secret = std.sys.Random.bytes(16) ?? Vec.filled(16, 5)
-    let d = dht.Dht { id: move id, secret: move secret }
+    let d = dht.Dht.new(move id, move secret)
     let fd_r = try std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: cfg.0 })
     let fd = match move fd_r {
         .Ok(f) => move f,
