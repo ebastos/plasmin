@@ -103,11 +103,125 @@ test "a search keeps to ALPHA queries at once and skips nodes that cannot be nea
 }
 
 test "a search stops at its time budget" {
-    let d = Dht { id: Vec.filled(20, 200), secret: [1] }
+    let d = Dht.new(Vec.filled(20, 200), [1])
     d.add_node(node(3))
     let ih: Vec<u8> = Vec.filled(20, 0)
     let s = Search.new(d, 1, ih, 50)
     assert s.next_queries(mut d, 50).len() == 1
     assert s.next_queries(mut d, 50 + SEARCH_BUDGET_NS).is_empty()
     assert s.done
+}
+
+priv fn indexed_node(i: u64, seen_ns: u64) -> Node {
+    let id: Vec<u8> = Vec.filled(20, 0)
+    id[0] = ((i >> 8) & 255).to_u8()
+    id[1] = (i & 255).to_u8()
+    id[2] = 1
+    let ip: u32 = 0x0a000000 + i.to_u32() + 1
+    Node { id: move id, addr: .V4 { ip: std.sys.Ipv4Addr { addr: ip }, port: 6881 }, seen_ns }
+}
+
+test "timed-out queries increment Node.fails and demote unresponsive nodes from closest" {
+    let d = Dht.new(Vec.filled(20, 200), [1, 2, 3])
+    d.add_node(node(1))
+    d.add_node(node(2))
+    let ih: Vec<u8> = Vec.filled(20, 0)
+    // Two timeouts leave node(1) with fails == 2, still eligible for closest (< 3)
+    for round in 0..2 {
+        let t0: u64 = round * 10_000_000_000
+        let s = Search.new(d, round, ih, t0)
+        let qs = s.next_queries(mut d, t0)
+        assert qs.len() == 2
+        // node(2) replies, node(1) stays silent
+        assert s.on_response(mut d, node(2).addr, tx_of(qs[1].1), node(2).id, [], [], [], t0 + 10)
+        let _ = s.next_queries(mut d, t0 + QUERY_TIMEOUT_NS)
+        assert s.done
+    }
+    assert d.nodes[0].addr == node(1).addr && d.nodes[0].fails == 2
+    assert d.nodes[1].addr == node(2).addr && d.nodes[1].fails == 0
+    assert d.closest(ih, 8).len() == 2
+
+    // Third timeout raises fails to 3, demoting node(1) out of closest
+    let t2: u64 = 30_000_000_000
+    let s3 = Search.new(d, 3, ih, t2)
+    let qs3 = s3.next_queries(mut d, t2)
+    assert qs3.len() == 2
+    assert s3.on_response(mut d, node(2).addr, tx_of(qs3[1].1), node(2).id, [], [], [], t2 + 10)
+    let _ = s3.next_queries(mut d, t2 + QUERY_TIMEOUT_NS)
+    assert d.nodes[0].fails == 3
+    let near = d.closest(ih, 8)
+    assert near.len() == 1 && near[0].addr == node(2).addr
+
+    // A later response rehabilitates node(1) by resetting fails to 0
+    d.add_node(node(1))
+    assert d.nodes[0].fails == 0
+    assert d.closest(ih, 8).len() == 2
+}
+
+test "add_node evicts nodes with higher fails before older healthy nodes" {
+    let d = Dht.new(Vec.filled(20, 255), [4, 5, 6])
+    for i in 0..MAX_NODES {
+        // Give node 0 a much newer seen_ns than every other node
+        let seen: u64 = if i == 0 { 10_000 } else { i + 1 }
+        d.add_node(indexed_node(i, seen))
+    }
+    assert d.nodes.len() == MAX_NODES
+    // Let node 0 time out once so its fails becomes 1 while all others stay 0
+    let bad = indexed_node(0, 10_000)
+    let s = Search.new(d, 1, bad.id, 0)
+    let qs = s.next_queries(mut d, 0)
+    assert qs.len() == ALPHA && qs[0].0 == bad.addr
+    // Answer all except node 0
+    for k in 1..qs.len() {
+        let n = indexed_node(k, k + 1)
+        let _ = s.on_response(mut d, qs[k].0, tx_of(qs[k].1), n.id, [], [], [], 10)
+    }
+    let _ = s.next_queries(mut d, QUERY_TIMEOUT_NS)
+    assert d.nodes[0].addr == bad.addr && d.nodes[0].fails == 1
+
+    // Adding one more node must evict bad (fails=1, seen=10_000) rather than node 1 (fails=0, seen=2)
+    let fresh = indexed_node(MAX_NODES + 5, 50)
+    d.add_node(fresh.clone())
+    assert d.nodes.len() == MAX_NODES
+    assert d.nodes[0].addr == fresh.addr
+    assert d.nodes[1].addr == indexed_node(1, 2).addr
+}
+
+test "store caps distinct info_hashes at MAX_STORE_HASHES" {
+    let d = Dht.new(Vec.filled(20, 9), [1, 2, 3, 4])
+    let from: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020304 }, port: 6881 }
+    let from2: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020305 }, port: 6882 }
+    let other: Vec<u8> = Vec.filled(20, 3)
+    let other2: Vec<u8> = Vec.filled(20, 4)
+
+    let probe_ih: Vec<u8> = Vec.filled(20, 5)
+    let q = decode(get_peers([1, 1], other, probe_ih)) ?? Msg.Error { t: [], code: 0 }
+    let r = d.answer(from, move q, 1) ?? []
+    let .Some(resp) = decode(r) else { assert false; return }
+    let .Response { token, .. } = resp else { assert false; return }
+
+    let q2 = decode(get_peers([1, 2], other2, probe_ih)) ?? Msg.Error { t: [], code: 0 }
+    let r2 = d.answer(from2, move q2, 2) ?? []
+    let .Some(resp2) = decode(r2) else { assert false; return }
+    let .Response { token: token2, .. } = resp2 else { assert false; return }
+
+    let last_ih: Vec<u8> = Vec.filled(20, 0)
+    for i in 0..(MAX_STORE_HASHES + 50) {
+        let ih: Vec<u8> = Vec.filled(20, 0)
+        ih[0] = ((i >> 8) & 255).to_u8()
+        ih[1] = (i & 255).to_u8()
+        let ann = decode(announce_peer([2, 2], other, ih, 5000, token)) ?? Msg.Error { t: [], code: 0 }
+        let reply = d.answer(from, move ann, 10 + i)
+        assert reply.is_some()
+        assert d.store.len() <= MAX_STORE_HASHES
+        last_ih = move ih
+    }
+    assert d.store.len() == MAX_STORE_HASHES
+
+    // Re-announcing an existing hash adds the second peer without exceeding the cap
+    let ann_existing = decode(announce_peer([2, 3], other2, last_ih, 5001, token2)) ?? Msg.Error { t: [], code: 0 }
+    assert d.answer(from2, move ann_existing, 9999).is_some()
+    assert d.store.len() == MAX_STORE_HASHES
+    let .Some(peers) = d.store.get_cloned(last_ih) else { assert false; return }
+    assert peers.len() == 2
 }

@@ -1,4 +1,4 @@
 Package {
     name: "dht"
-    deps: [Dep { name: "bencode" }, Dep { name: "wire" }, Dep { name: "tracker", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    deps: [Dep { name: "bencode" }, Dep { name: "wire" }]
 }

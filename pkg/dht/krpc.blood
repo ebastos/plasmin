@@ -56,7 +56,7 @@ priv fn int_of(v: Option<view bencode.Value>) -> i64 {
 }
 
 pub fn decode(d: [u8]) -> Option<Msg> {
-    let v = bencode.decode(d) catch { _ => return .None }
+    let .Ok(v) = try bencode.decode(d) else { return .None }
     let t = bytes_of(v.lookup("t"))
     let y = bytes_of(v.lookup("y"))
     if y == std.bytes.of_str("q") {

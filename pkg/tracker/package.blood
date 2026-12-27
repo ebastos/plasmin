@@ -2,6 +2,7 @@ Package {
     name: "tracker"
     deps: [
         Dep { name: "bencode" }
+        Dep { name: "metainfo" }
         Dep { name: "wire" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

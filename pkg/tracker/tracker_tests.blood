@@ -5,6 +5,8 @@ test "http url" {
     let u = http_url("http://t/announce", a)
     assert u.starts_with("http://t/announce?info_hash=%12%ABa&peer_id=-PL0001-&port=6881")
     assert u.contains("&event=started")
+    let u2 = http_url("http://t/announce?passkey=xyz", a)
+    assert u2.starts_with("http://t/announce?passkey=xyz&info_hash=%12%ABa")
 }
 
 test "http reply compact" {
@@ -17,10 +19,40 @@ test "http reply compact" {
     assert r.peers.len() == 1
 }
 
+test "http reply dict peers" {
+    let peer = bencode.Value.Dict([
+        bencode.entry("ip", bencode.str_value("10.0.0.2")),
+        bencode.entry("port", .Int(6881)),
+    ])
+    let bad = bencode.Value.Dict([
+        bencode.entry("ip", bencode.str_value("not-an-ip")),
+        bencode.entry("port", .Int(6881)),
+    ])
+    let body = bencode.encode(.Dict([
+        bencode.entry("interval", .Int(30)),
+        bencode.entry("peers", .List([move peer, move bad])),
+    ]))
+    let r = parse_http_reply(body)?
+    assert r.interval == 60
+    assert r.peers.len() == 1
+    assert r.peers[0] == .V4 { ip: std.sys.Ipv4Addr { addr: 0x0a000002 }, port: 6881 }
+}
+
 test "http failure" {
     let body = bencode.encode(.Dict([bencode.entry("failure reason", bencode.str_value("nope"))]))
     let r = try parse_http_reply(body)
     assert r.is_err()
+}
+
+test "curl args and fallback classification" {
+    let args = curl_args("https://example.org/announce?a=1")
+    assert args == ["-sSfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "20", "-A", "Plasmin/0.1", "--", "https://example.org/announce?a=1"]
+    assert should_fallback_to_curl(.Network { detail: "tls handshake failed" })
+    assert should_fallback_to_curl(.Network { detail: "TLS version mismatch" })
+    assert should_fallback_to_curl(.Network { detail: "HTTP 302" })
+    assert !should_fallback_to_curl(.Network { detail: "HTTP 404" })
+    assert !should_fallback_to_curl(.Timeout)
+    assert !should_fallback_to_curl(.Malformed)
 }
 
 test "udp packets" {
@@ -30,13 +62,6 @@ test "udp packets" {
     let reply: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 7, 8, 0, 0, 0, 2, 0, 0, 0, 3, 1, 2, 3, 4, 0, 80]
     let r = parse_udp_announce(reply, 9)?
     assert r.interval == 1800 && r.leechers == 2 && r.seeders == 3 && r.peers.len() == 1
-}
-
-test "host port" {
-    let hp = host_port("udp://tracker.opentrackr.org:1337/announce", 80)?
-    assert hp.0 == "tracker.opentrackr.org" && hp.1 == 1337
-    assert parse_ipv4("1.2.3.4") is .Some(_)
-    assert parse_ipv4("1.2.3") is .None
 }
 
 priv fn be32(v: u32) -> Vec<u8> { [(v >> 24).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()] }
@@ -64,6 +89,7 @@ priv fn announce_reply(tx: u32) -> Vec<u8> {
 
 test "udp announce: connect, then announce, then the peers" {
     let u = udp_job()
+    assert u.stage == .Connecting && u.stage.is_connecting() && !u.stage.is_announcing()
     let first = u.start(.None, 100, 1000)
     assert first == udp_connect_packet(100)
     assert udp_tx_of(connect_reply(100, 7)) == .Some(100)
@@ -71,7 +97,7 @@ test "udp announce: connect, then announce, then the peers" {
     assert u.tick(101, 1000 + UDP_WAIT_NS - 1) is .Wait
     let step = u.on_packet(connect_reply(100, 7), 102, 2000)
     let .Send { pkt } = step else { assert false; return }
-    assert u.stage == 1 && u.tx == 102
+    assert u.stage == .Announcing && u.stage.is_announcing() && !u.stage.is_connecting() && u.tx == 102
     assert pkt == udp_announce_packet(u.conn, 102, u.a)
     let fin = u.on_packet(announce_reply(102), 103, 3000)
     let .Done { reply } = fin else { assert false; return }
@@ -95,13 +121,13 @@ test "udp announce: a silent tracker is tried twice and then given up" {
 test "udp announce: a kept connection id skips the connect step, and a stale one starts over" {
     let u = udp_job()
     let first = u.start(.Some(0x0707070707070707), 100, 0)
-    assert u.stage == 1 && u.reused
+    assert u.stage == .Announcing && u.stage.is_announcing() && u.reused
     assert first == udp_announce_packet(0x0707070707070707, 100, u.a)
     // no answer: do not wait out the tries on an id that may be dead, connect afresh
     let step = u.tick(200, UDP_WAIT_NS)
     let .Send { pkt } = step else { assert false; return }
     assert pkt == udp_connect_packet(200)
-    assert u.stage == 0 && !u.reused && u.tries == 0
+    assert u.stage == .Connecting && u.stage.is_connecting() && !u.reused && u.tries == 0
 }
 
 test "udp announce: a tracker error is reported with its text" {
