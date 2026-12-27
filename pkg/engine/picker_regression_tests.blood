@@ -59,28 +59,63 @@ test "interesting is false when open job remains after skipping all files" {
     assert !pk.interesting(false, empty)
 }
 
-test "interesting is false when open job remains after set_have marks last piece had" {
-    let info = picker_test_info([2 * wire.BLOCK_SIZE], 2 * wire.BLOCK_SIZE)?
+test "set_have drops open job, keeps inflight consistent, and prevents re-picking" {
+    let info = picker_test_info([3 * wire.BLOCK_SIZE], 3 * wire.BLOCK_SIZE)?
     let layout = storage.Layout.new(info, "/save")
     let pk = PiecePicker.new(info, layout, [1u8], false)
     let empty = wire.Bitfield.new(pk.piece_count)
     let full = wire.Bitfield.new(pk.piece_count)
     full.set(0)
 
-    // Request only 1 of 2 blocks so the job stays open in pk.jobs
+    // Request only 1 of 3 blocks so the job stays open in pk.jobs
     let reqs = pk.pick(picker_test_ctx(1, true), empty, layout, 1)
     assert reqs.len() == 1
     assert !pk.jobs.is_empty()
+    assert pk.inflight[0]
     assert pk.interesting(true, empty)
 
-    // Mark piece 0 had while its job is still in pk.jobs
+    // Mark piece 0 had while its job is open: job is dropped and inflight cleared
     pk.set_have(0)
-    assert !pk.jobs.is_empty()
+    assert pk.jobs.is_empty()
+    assert !pk.inflight[0]
+    assert pk.index_consistent()
     assert pk.wanted_left_bytes == 0
     assert !pk.pick_dirty
     assert !pk.interesting(true, empty)
     assert !pk.interesting(true, full)
     assert !pk.interesting(false, full)
+
+    // Subsequent pick (same peer or another peer in endgame) must not request piece 0
+    assert pk.pick(picker_test_ctx(1, true), empty, layout, 4).is_empty()
+    assert pk.pick(picker_test_ctx(2, true), full, layout, 4).is_empty()
+}
+
+test "set_have keeps inflight true while piece is still in writing" {
+    let info = picker_test_info([wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8], false)
+    let empty = wire.Bitfield.new(pk.piece_count)
+
+    let reqs = pk.pick(picker_test_ctx(1, true), empty, layout, 1)
+    assert reqs.len() == 1
+    let payload: Vec<u8> = Vec.filled(wire.BLOCK_SIZE, 5)
+    assert pk.store_block(1, 0, 0, payload).is_some()
+    assert pk.writing.len() == 1
+    assert pk.inflight[0]
+
+    pk.set_have(0)
+    assert pk.jobs.is_empty()
+    assert pk.writing.len() == 1
+    assert pk.inflight[0]
+    assert pk.wanted_left_bytes == 0
+    assert pk.index_consistent()
+
+    pk.piece_done(0, false)
+    assert pk.writing.is_empty()
+    assert !pk.inflight[0]
+    assert pk.have.has(0)
+    assert pk.index_consistent()
+    assert pk.pick(picker_test_ctx(1, true), empty, layout, 1).is_empty()
 }
 
 test "interesting stays true while last wanted piece is in writing" {

@@ -185,6 +185,10 @@ pub fn PiecePicker.set_have(mut pk: PiecePicker, index: u64) {
         if pk.wanted_left_bytes >= sz { pk.wanted_left_bytes -= sz }
         pk.hist_move(old_b, pk.hist_bucket(index))
     }
+    if pk.in_flight(index) {
+        pk.jobs.retain { j => j.index != index }
+        pk.inflight[index] = pk.writing.contains(index)
+    }
     pk.index_fix(index)
 }
 
