@@ -57,8 +57,13 @@ pub fn summary_lines(st: engine.Session) -> Vec<str> {
 
 priv fn reporter(move s: std.sync.Shared<std.sync.Mutex<engine.Session>>, quiet: bool) needs { std.sys.Clock, std.sys.Stdio } {
     let last_log: u64 = 0
+    let slice: u64 = 0
     while true {
-        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000_000 })
+        // short naps so the command returns as soon as the engine stops; a line every 2 s
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        slice += 1
+        let stopping = std.sync.Shared.with_mutex(s, { st => st.shutdown })
+        if !stopping && slice % 20 != 0 { continue }
         let r = std.sync.Shared.with_mutex(s, { st =>
             let logs: Vec<str> = []
             let start = if last_log > st.log_base { last_log - st.log_base } else { 0 }
@@ -85,7 +90,7 @@ pub fn source_params(src: str) -> engine.AddParams needs { std.sys.Fs, http.Clie
     engine.AddParams { torrent: move data }
 }
 
-pub fn cmd_download(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+pub fn cmd_download(a: Args) needs { std.sys.Poll, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { CliError } {
     if a.pos.len() < 1 { fail .Usage { msg: "download needs a magnet link, info hash, URL or .torrent file" } }
     let state = a.opt("state") ?? std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "plasmin-oneshot")
     let st = engine.new_session(state)

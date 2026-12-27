@@ -314,13 +314,30 @@ pub fn piece_matches(info: metainfo.Info, index: u64, data: [u8]) -> bool {
     true
 }
 
-/// Full recheck: which pieces on disk already match their hashes. One buffer serves every piece.
+/// Whether any of the torrent's files is on disk. When none is, there is nothing to check.
+pub fn Layout.any_file_exists(l: Layout) -> bool needs { std.sys.Fs } {
+    for i in 0..l.paths.len() {
+        if l.pads[i] { continue }
+        if (std.sys.Fs.exists(l.paths[i]) ?? false) { return true }
+    }
+    false
+}
+
+/// Full recheck: which pieces on disk already match their hashes. One buffer serves every
+/// piece, and a piece none of whose files exist is not read or hashed at all.
 pub fn Layout.check_all(l: Layout, files: std.sync.Shared<std.sync.Mutex<Files>>, info: metainfo.Info) -> Vec<bool> needs { std.sys.Fs } {
     let out: Vec<bool> = []
+    let here: Set<str> = Set.new()
+    for i in 0..l.paths.len() {
+        if l.pads[i] { continue }
+        if (std.sys.Fs.exists(l.paths[i]) ?? false) { here.insert(l.paths[i].clone()) }
+    }
     let buf = std.bytes.Bytes.with_capacity(l.piece_length)
     for i in 0..info.piece_count() {
         let len = l.piece_len(i)
-        let r = try read_parts_into(files, l.parts(l.piece_offset(i), len), len, false, mut buf)
+        let parts = l.parts(l.piece_offset(i), len)
+        if parts.find_index({ p => here.contains(p.path) }).is_none() { out.push(false); continue }
+        let r = try read_parts_into(files, parts, len, false, mut buf)
         out.push(r.is_ok() && piece_matches(info, i, buf.view_of()))
     }
     move out

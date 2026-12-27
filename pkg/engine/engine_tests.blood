@@ -326,7 +326,7 @@ test "the picker's index follows every change" {
         } else if op == 3 {
             // peer 5 lets go of what it was asked for
             t.release_peer(5)
-            held.retain { r => false }
+            held.retain { _ => false }
         } else if op == 4 {
             // peer 6 gets a piece, or leaves and comes back
             let i = lcg(mut seed) % 40
@@ -388,4 +388,124 @@ test "small pieces may have more jobs open at once" {
     // 2 blocks a piece: the old limit of 56 pieces would stop at 112 blocks
     assert got.len() == 400
     assert t.jobs.len() == 200
+}
+
+test "a torrent with nothing on disk skips the check and keeps its peers" {
+    let st = Session { settings: Settings { save_path: "/tmp/a" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(100000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    let id = st.torrents[i].id
+    assert st.torrents[i].check_requested
+    assert peek_check(st).is_some()
+    // nothing is asked of a peer while the check is still due
+    st.torrents[i].state = .Downloading
+    st.torrents[i].peers.push(PeerRec { id: 5, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 5 }, port: 1 }, incoming: false, has_all: true, connected: true, peer_choking: false })
+    let quiet = tick_peer_t(mut st.torrents[i], 5, 1000, false, true, true, TickOut {})
+    assert !quiet.stop
+    assert st.torrents[i].peers[0].outstanding.is_empty()
+    // no file exists: the check is skipped, the state and the peers are left alone
+    assert skip_check(mut st, id)
+    assert !st.torrents[i].check_requested
+    assert st.torrents[i].state == .Downloading && st.torrents[i].peers.len() == 1
+    assert peek_check(st).is_none()
+    let busy = tick_peer_t(mut st.torrents[i], 5, 2000, false, true, true, TickOut {})
+    assert !st.torrents[i].peers[0].outstanding.is_empty()
+    assert !busy.msgs.is_empty()
+    // a torrent that claims pieces whose files are gone gets the real check
+    st.torrents[i].check_requested = true
+    st.torrents[i].have.set(0)
+    assert !skip_check(mut st, id)
+    assert st.torrents[i].check_requested
+}
+
+test "one-shot mode does not stop before a finished torrent has moved to its save path" {
+    let st = Session { settings: Settings { temp_path_enabled: true, temp_path: "/tmp/inc", save_path: "/tmp/done" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(1000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    st.torrents[i].check_requested = false
+    st.torrents[i].state = .Downloading
+    assert !all_done(st)
+    st.torrents[i].have.set(0)
+    // complete, but the manager has not recorded it yet
+    assert !all_done(st)
+    manage(mut st, 1_000_000_000, 100, 1)
+    assert st.torrents[i].state == .Seeding && st.torrents[i].move_pending
+    assert !all_done(st)
+    let _ = claim_move(mut st)
+    assert !all_done(st)
+    let job = claim_move(mut st)
+    let .Some(j) = move job else { assert false; return }
+    assert !all_done(st)
+    let nl = j.1.clone()
+    nl.root = "/tmp/done"
+    finish_move(mut st, j.0, move nl, "")
+    assert all_done(st)
+}
+
+test "an interested peer is unchoked at once while a slot is free" {
+    let data: Vec<u8> = Vec.filled(65536, 7)
+    let t = swarm(data, [5, 6, 7])?
+    t.upload_slots = 2
+    for p in mut t.peers { p.has_all = false }
+    let _ = handle_msg_t(mut t, 5, .Interested)
+    let _ = handle_msg_t(mut t, 6, .Interested)
+    let _ = handle_msg_t(mut t, 7, .Interested)
+    assert !t.peers[0].want_choke && !t.peers[1].want_choke
+    assert t.peers[2].want_choke
+}
+
+test "metadata is asked for a few pieces at a time, different pieces from different peers" {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" }, 0)?
+    let t = st.torrents[st.find(h) ?? 0].clone()
+    t.meta_size = 10 * wire.METADATA_PIECE
+    for id in [5u64, 6, 7] { t.peers.push(PeerRec { id, addr: .V4 { ip: std.sys.Ipv4Addr { addr: id.to_u32() }, port: 1 }, incoming: false, connected: true, ext_metadata: 3 }) }
+    let a = tick_peer_t(mut t, 5, 1000, false, true, true, TickOut {})
+    assert a.msgs.len() == META_PIPELINE
+    assert t.meta_asked[0].0 == 5 && t.meta_asked[3].0 == 5 && t.meta_asked[4].0 == 0
+    let b = tick_peer_t(mut t, 6, 1000, false, true, true, TickOut {})
+    assert b.msgs.len() == META_PIPELINE
+    assert t.meta_asked[4].0 == 6 && t.meta_asked[7].0 == 6
+    // a peer with its share out is not asked for more
+    assert tick_peer_t(mut t, 5, 2000, false, true, true, TickOut {}).msgs.is_empty()
+    // an answer frees a place for the next piece
+    let piece: Vec<u8> = Vec.filled(wire.METADATA_PIECE, 1)
+    let _ = handle_msg_t(mut t, 5, .Extended { id: wire.UT_METADATA, payload: wire.encode_meta_data(0, t.meta_size, piece) })
+    assert !t.meta_pieces[0].is_empty()
+    let more = tick_peer_t(mut t, 5, 3000, false, true, true, TickOut {})
+    assert more.msgs.len() == 1 && t.meta_asked[8].0 == 5
+    // a refusal frees that peer's pieces for others, and it is not asked again
+    let _ = handle_msg_t(mut t, 6, .Extended { id: wire.UT_METADATA, payload: wire.encode_meta_reject(4) })
+    assert t.meta_asked[4].0 == 0 && t.meta_refused.contains(6)
+    assert tick_peer_t(mut t, 6, 4000, false, true, true, TickOut {}).msgs.is_empty()
+    let c = tick_peer_t(mut t, 7, 4000, false, true, true, TickOut {})
+    assert c.msgs.len() == META_PIPELINE
+    assert t.meta_asked[4].0 == 7 && t.meta_asked[7].0 == 7 && t.meta_asked[9].0 == 0
+    // pieces with no answer for a while go to someone else
+    let late = 1000 + META_RETRY_NS + 1
+    t.meta_pieces[4] = piece.clone()
+    t.meta_pieces[5] = piece.clone()
+    let again = tick_peer_t(mut t, 7, late, false, true, true, TickOut {})
+    assert again.msgs.len() == 2
+    assert t.meta_asked[1].0 == 7 && t.meta_asked[2].0 == 7 && t.meta_asked[3].0 == 5
+}
+
+test "speed limits hold from the moment a torrent is added" {
+    let st = Session { settings: Settings { save_path: "/tmp/a", dl_limit: 5000, up_limit: 7000 }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(100000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    // no manager round has run yet
+    assert st.dl_bucket.rate == 5000 && st.ul_bucket.rate == 7000
+    let i = st.find(h) ?? 0
+    st.torrents[i].dl_limit = 300
+    st.settings.use_alt_speed_limits = true
+    st.settings.alt_dl_limit = 40
+    apply_limits(mut st)
+    assert st.dl_bucket.rate == 40
+    assert st.torrents[i].dl_bucket.rate == 300
+    // with the bucket drained, nothing more may be taken until time passes
+    assert st.dl_bucket.take(1_000_000_000, 40)
+    assert !st.dl_bucket.take(1_000_000_001, 1)
 }

@@ -1,11 +1,45 @@
 namespace engine
 
 /// Once per second: rates, choking, state transitions, queueing and share limits.
-pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
-    // global limits
+/// Records a download as finished the moment its last piece is in: seeding state, completion
+/// time, and the move out of the temporary folder. True when the state changed.
+priv fn mark_finished(mut t: TorrentRec, unix: i64) -> bool {
+    if t.state == .Seeding { return false }
+    let fresh = t.state == .Downloading
+    t.state = .Seeding
+    if t.completion_on == 0 { t.completion_on = unix }
+    if t.in_temp { t.move_pending = true }
+    t.dirty = true
+    fresh
+}
+
+/// The part of `manage` that cannot wait for the next whole second: a download whose last
+/// piece just landed. Called between the once-a-second rounds.
+pub fn settle_finished(mut st: Session, unix: i64) {
+    let logs: Vec<str> = []
+    for t in mut st.torrents {
+        if t.paused || t.state != .Downloading || t.meta.is_none() || !t.is_finished() { continue }
+        if mark_finished(mut t, unix) { logs.push("finished: ${t.name}") }
+    }
+    for l in logs { st.push_log(l) }
+}
+
+/// Copies the speed limits from the preferences and the torrents into the buckets the peer
+/// workers draw from. Cheap, and called wherever a limit can change or first matter (start,
+/// adding a torrent, a Web API change, every manager turn), so a transfer that begins within
+/// a fraction of a second never runs ahead of its limit.
+pub fn apply_limits(mut st: Session) {
     let alt = st.settings.use_alt_speed_limits
     st.dl_bucket.rate = if alt { st.settings.alt_dl_limit } else { st.settings.dl_limit }
     st.ul_bucket.rate = if alt { st.settings.alt_up_limit } else { st.settings.up_limit }
+    for t in mut st.torrents {
+        t.dl_bucket.rate = t.dl_limit
+        t.ul_bucket.rate = t.up_limit
+    }
+}
+
+pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
+    apply_limits(mut st)
     let dl: u64 = 0
     let ul: u64 = 0
     let slots = st.settings.max_uploads_per_torrent
@@ -18,14 +52,14 @@ pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
     let budget = st.settings.max_inflight_bytes
     for t in mut st.torrents {
         t.inflight_budget = budget
+        t.upload_slots = slots
+        t.rate_tick_ns = now
         t.dl_rate = t.dl_window
         t.ul_rate = t.ul_window
         t.dl_window = 0
         t.ul_window = 0
         dl += t.dl_rate
         ul += t.ul_rate
-        t.dl_bucket.rate = t.dl_limit
-        t.ul_bucket.rate = t.up_limit
         for p in mut t.peers {
             p.dl_rate = (p.dl_rate + p.dl_window) / 2
             p.ul_rate = (p.ul_rate + p.ul_window) / 2
@@ -39,13 +73,7 @@ pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
         if t.state == .Downloading && t.jobs.is_empty() && t.writing.is_empty() { t.pick_dirty = true }
         if t.meta.is_none() { t.state = .Metadata }
         else if t.is_finished() {
-            if t.state != .Seeding {
-                if t.state == .Downloading { logs.push("finished: ${t.name}") }
-                t.state = .Seeding
-                if t.completion_on == 0 { t.completion_on = unix }
-                if t.in_temp { t.move_pending = true }
-                t.dirty = true
-            }
+            if mark_finished(mut t, unix) { logs.push("finished: ${t.name}") }
         } else if t.state == .Seeding || t.state == .Metadata || t.state == .Paused { t.state = .Downloading }
         if t.state != .Queued { t.active_secs += 1 }
         if t.state == .Seeding { t.seeding_secs += 1 }
@@ -180,6 +208,29 @@ priv fn finish_announce_t(mut t: TorrentRec, k: u64, now: u64, event: tracker.Ev
     }
 }
 
+/// The torrent that `claim_check` would take next, and where its files are.
+pub fn peek_check(st: Session) -> Option<(u64, storage.Layout)> {
+    for t in st.torrents {
+        if !t.check_requested || t.remove > 0 || t.meta.is_none() { continue }
+        if t.layout is .Some(l) { return .Some((t.id, l.clone())) }
+    }
+    .None
+}
+
+/// Called when none of the torrent's files exist: there is nothing to hash. Only for a
+/// torrent that has no pieces yet; one that claims to have some gets the full check, which
+/// will find them gone. Returns false when the full check is needed.
+pub fn skip_check(mut st: Session, tid: u64) -> bool {
+    let .Some(ti) = st.find_id(tid) else { return true }
+    if !st.torrents[ti].check_requested { return true }
+    if st.torrents[ti].have.count() > 0 { return false }
+    st.torrents[ti].check_requested = false
+    st.torrents[ti].dirty = true
+    let name = st.torrents[ti].name.clone()
+    st.push_log("checked: $name")
+    true
+}
+
 /// Torrent ids whose files need hashing.
 pub fn claim_check(mut st: Session) -> Option<(u64, metainfo.Info, storage.Layout)> {
     for t in mut st.torrents {
@@ -211,6 +262,8 @@ pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
     let t = st.torrents.items.slice_mut(ti, ti + 1)
     t[0].have = move bf
     t[0].pick_dirty = true
+    // peers' cached interest was worked out against the old pieces
+    t[0].prio_ver += 1
     t[0].state = .Downloading
     t[0].dirty = true
     let name = t[0].name.clone()

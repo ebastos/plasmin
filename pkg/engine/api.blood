@@ -127,6 +127,7 @@ pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails {
     st.push_log("added: ${t.name}")
     st.torrents.push(move t)
     st.rid += 1
+    apply_limits(mut st)
     move hex
 }
 

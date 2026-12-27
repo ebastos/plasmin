@@ -53,7 +53,7 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
         let flags = std.sync.Shared.with_mutex(s, { st => (st.shutdown, st.settings.dht) })
         if flags.0 { break }
         // switched off: stay quiet, but notice if the preference is turned back on
-        if !flags.1 { searches.clear(); std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 }); continue }
+        if !flags.1 { searches.clear(); sleep_ms(250); continue }
         let now = std.sys.Clock.now()
         if d.nodes.len() < 30 && now - last_boot > 20_000_000_000 {
             dht.bootstrap(mut d, fd)

@@ -26,17 +26,45 @@ pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 
 pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
+/// How a peer connection waits for its socket: on the system's readiness queue when `on`,
+/// otherwise by short naps. `mode` is what the queue is watching: 0 nothing, 1 readable,
+/// 2 writable.
+priv struct Waiter { src: std.sync.WaitSource, mode: u8 = 0, on: bool }
+
+/// Waits up to `ms` for the socket to be readable (`want` 1) or writable (2). Returns false
+/// when this connection has no readiness queue, or the queue failed; the caller naps instead.
+priv fn wait_socket(mut slot: std.sync.IoSlot, mut w: Waiter, fd: std.os.Fd, want: u8, ms: u64) -> bool needs { std.sys.Poll } {
+    if !w.on { return false }
+    if w.mode != want {
+        if w.mode != 0 {
+            let _: Option<bool> = try slot.remove(w.src)
+            w.mode = 0
+        }
+        let made = try slot.io(fd.borrow(), std.sys.Interest.of(if want == 1 { .Readable } else { .Writable }))
+        match made {
+            .Ok(src) => { w.src = src; w.mode = want }
+            .Err(_) => { w.on = false; return false }
+        }
+    }
+    let until = std.sync.wait_clock_ns() + ms * 1_000_000
+    let r: Option<Option<u32>> = try std.sync.wait_any(mut slot, [w.src], .Some(until))
+    // a wait that fails, or is cancelled at shutdown, must not become a busy loop
+    if r.is_none() { w.on = false; return false }
+    true
+}
+
 /// Writes all of `b` to a non-blocking socket, waiting while its buffer is full.
-priv fn send_all(fd: std.os.Fd, b: [u8]) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+priv fn send_all(fd: std.os.Fd, b: [u8], mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
     if b.is_empty() { return }
     let tx = std.bytes.Bytes.new()
     tx.push_bytes(b)
-    send_bytes(fd, tx)?
+    send_bytes(fd, tx, mut slot, mut w)?
 }
 
-/// Sends all of `tx` without copying it. A full socket is retried after a short nap that
-/// grows from 0.2 ms to 5 ms: a fixed long nap caps a fast link at one socket buffer per nap.
-priv fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+/// Sends all of `tx` without copying it. A full socket is waited on; without a readiness
+/// queue it is retried after a nap that grows from 0.2 ms to 5 ms (a fixed long nap caps a
+/// fast link at one socket buffer per nap).
+priv fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes, mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
     let start = std.sys.Clock.now()
     let nap: i64 = 200_000
     loop (at: u64 = 0) {
@@ -47,6 +75,7 @@ priv fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.
             .Err(e) => {
                 if e.kind != .WouldBlock { fail io(e) }
                 if std.sys.Clock.now() - start > 60_000_000_000 { fail .Protocol { detail: "send stalled" } }
+                if wait_socket(mut slot, mut w, fd, 2, 100) { continue(at) }
                 std.sys.Clock.sleep(std.time.Duration { ns: nap })
                 nap = std.num.min(nap * 2, 5_000_000)
                 continue(at)
@@ -56,26 +85,48 @@ priv fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.
 }
 
 /// Reads whatever is available into `buf`, waiting up to `ms`. Returns false if nothing came.
-priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64, mut slot: std.sync.IoSlot, mut w: Waiter) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
     let start = std.sys.Clock.now()
+    let limit = ms.to_u64() * 1_000_000
     loop (nap: i64 = 1_000_000) {
         let r = try std.sys.Net.recv_upto(fd, mut buf, 262144)
         match r {
             .Ok(n) => { if n == 0 { fail .Closed } ; return true }
             .Err(e) => { if e.kind != .WouldBlock { fail io(e) } }
         }
-        if std.sys.Clock.now() - start >= ms.to_u64() * 1_000_000 { return false }
+        let spent = std.sys.Clock.now() - start
+        if spent >= limit { return false }
+        if wait_socket(mut slot, mut w, fd, 1, (limit - spent) / 1_000_000 + 1) { continue(nap) }
         std.sys.Clock.sleep(std.time.Duration { ns: nap })
         continue(std.num.min(nap * 2, 25_000_000))
     }
     false
 }
 
-priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { PeerError } {
+/// Reads until `buf` holds `n` bytes. Used for handshakes.
+priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64, mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
     let start = now_ns()
     while buf.len() < n {
         if now_ns() - start > ms.to_u64() * 1_000_000 { fail .Protocol { detail: "handshake timeout" } }
-        let _ = recv_some(fd, mut buf, 1000)?
+        let _ = recv_some(fd, mut buf, 250, mut slot, mut w)?
+    }
+}
+
+/// The first bytes of an incoming connection, before it is known which torrent it is for.
+/// Gives up early when the engine is stopping.
+priv fn read_hello(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    let start = now_ns()
+    let nap: i64 = 1_000_000
+    while buf.len() < n {
+        if now_ns() - start > ms.to_u64() * 1_000_000 { fail .Protocol { detail: "handshake timeout" } }
+        let r = try std.sys.Net.recv_upto(fd, mut buf, 262144)
+        match r {
+            .Ok(got) => { if got == 0 { fail .Closed } ; nap = 1_000_000; continue }
+            .Err(e) => { if e.kind != .WouldBlock { fail io(e) } }
+        }
+        if is_shutdown(s) { fail .Closed }
+        std.sys.Clock.sleep(std.time.Duration { ns: nap })
+        nap = std.num.min(nap * 2, 25_000_000)
     }
 }
 
@@ -86,6 +137,11 @@ priv enum Incoming {
     /// once, straight into the piece being assembled.
     Block { at: u64, len: u64 },
 }
+
+/// Metadata pieces asked of one peer at a time.
+pub const META_PIPELINE: u64 = 4
+/// A metadata piece with no answer after this long is asked of another peer.
+pub const META_RETRY_NS: u64 = 4_000_000_000
 
 pub struct Hello { pub tid: u64, pub pid: u64, pub info_hash: Vec<u8> }
 
@@ -142,27 +198,50 @@ priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
     }
     t.peers.retain { q => q.id != pid }
     t.release_peer(pid)
-    t.meta_requested.retain { r => r != pid }
+    t.meta_refused.retain { r => r != pid }
+    for a in mut t.meta_asked { if a.0 == pid { a = (0, 0) } }
 }
 
 priv fn ext_msg(id: u8, move payload: Vec<u8>) -> Vec<u8> { wire.encode(.Extended { id, payload }) }
 
+/// Takes one of the limited readiness queues for a connection, if any is left. Each costs a
+/// file descriptor, and the usual limit on those is low, so only so many connections get one;
+/// the others wait by short naps. Windows always naps: its queue is untested here.
+priv fn take_wait_slot(mut st: Session) -> bool {
+    if std.os.target() is .Windows { return false }
+    if st.wait_used >= st.wait_slots { return false }
+    st.wait_used += 1
+    true
+}
+
 /// Runs one peer connection to completion.
-pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
+pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { PeerError } {
+    let on = std.sync.Shared.with_mutex(s, { mut st => take_wait_slot(mut st) })
+    let w = Waiter { src: std.sync.WaitSource.none(), on }
+    let slot = std.sync.IoSlot.new()
+    let r = try peer_session(s, files, disk, fd, hello, incoming, pre, mut slot, mut w)
+    // the socket must leave the queue before the caller closes it
+    if w.mode != 0 { let _: Option<bool> = try slot.remove(w.src) }
+    std.sync.IoSlot.close(move slot) ?? ()
+    if on { std.sync.Shared.with_mutex(s, { mut st => if st.wait_used > 0 { st.wait_used -= 1 } }) }
+    if r is .Err(e) { fail e }
+}
+
+priv fn peer_session(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8], mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { PeerError } {
     let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(pre)
-    if !incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id))? }
-    read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 10000)?
+    if !incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id), mut slot, mut w)? }
+    read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 10000, mut slot, mut w)?
     let hs = wire.decode_handshake(buf.view_of()) catch { _ => fail .Protocol { detail: "bad handshake" } }
     if hs.info_hash != hello.info_hash { fail .Protocol { detail: "info hash mismatch" } }
     if hs.peer_id == peer_id { fail .Rejected }
-    if incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id))? }
+    if incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id), mut slot, mut w)? }
     buf.consume(wire.HANDSHAKE_LEN)
     // greet
     let greet = std.sync.Shared.with_mutex(s, { mut st => greet_peer(mut st, hello.tid, hello.pid, hs.supports_extensions(), hs.supports_fast(), std.bytes.of_str(CLIENT_NAME)) })
-    for m in greet { send_all(fd, m)? }
+    for m in greet { send_all(fd, m, mut slot, mut w)? }
     let last_send = now_ns()
     let last_data = now_ns()
     // the piece most recently read from disk, to serve consecutive blocks without re-reading
@@ -196,16 +275,18 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Sha
             tx.push_bytes(cache.view_of()[b..e])
             sent_up += u.length.to_u64()
         }
-        if tx.len() > 0 { send_bytes(fd, tx)?; last_send = now }
+        if tx.len() > 0 { send_bytes(fd, tx, mut slot, mut w)?; last_send = now }
         if sent_up > 0 { std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, sent_up) }) }
-        if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive))?; last_send = now }
+        if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive), mut slot, mut w)?; last_send = now }
         if out.throttle_dl {
             std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
             continue
         }
         let buffered = (try wire.frame_len(buf.view_of())) is .Ok(.Some(_))
-        let wait: i64 = if out.more_uploads { 0 } else { 250 }
-        let got = buffered || recv_some(fd, mut buf, wait)?
+        // waiting on the queue costs nothing, so it can be short: what other threads decide
+        // for this peer (an unchoke, new pieces to announce) then goes out within 50 ms
+        let wait: i64 = if out.more_uploads { 0 } else if w.on { 50 } else { 250 }
+        let got = buffered || recv_some(fd, mut buf, wait, mut slot, mut w)?
         if !got {
             if now - last_data > 180_000_000_000 { fail .Protocol { detail: "idle" } }
             continue
@@ -394,7 +475,7 @@ priv fn tick_peer(mut st: Session, tid: u64, pid: u64, now: u64) -> TickOut {
     move r
 }
 
-priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_global_ok: bool, ul_global_ok: bool, move out: TickOut) -> TickOut {
+pub fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_global_ok: bool, ul_global_ok: bool, move out: TickOut) -> TickOut {
     let .Some(pi) = t.find_peer(pid) else { out.stop = true; return move out }
     if t.paused || t.remove > 0 || t.peers[pi].kill || t.state == .Checking || t.state == .Error { out.stop = true; return move out }
     // files are being moved: wait, and start no disk work
@@ -465,9 +546,14 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
     let dl_ok = dl_global_ok && t.dl_bucket.take(now, 0)
     out.throttle_dl = !dl_ok
     // requests
-    if dl_ok && !t.peers[pi].peer_choking && t.peers[pi].am_interested {
-        // keep about 2 seconds of data in flight, based on measured speed
-        let by_rate = t.peers[pi].dl_rate * 2 / 16384
+    // nothing is asked for while a check is due: what is on disk is not known yet
+    if dl_ok && !t.check_requested && !t.peers[pi].peer_choking && t.peers[pi].am_interested {
+        // keep about 2 seconds of data in flight, based on measured speed; the speed since
+        // the last one-second reading counts too, so a new fast peer is not held to a short
+        // queue until the next reading
+        let since_ms = if now > t.rate_tick_ns { (now - t.rate_tick_ns) / 1_000_000 } else { 0 }
+        let live = if since_ms >= 50 { t.peers[pi].dl_window / since_ms * 1000 } else { 0 }
+        let by_rate = std.num.max(t.peers[pi].dl_rate, live) * 2 / 16384
         let cap = std.num.clamp(std.num.max(t.peers[pi].max_outstanding, by_rate), 16, 500)
         let have_n = t.peers[pi].outstanding.len()
         if have_n < cap * 3 / 4 {
@@ -479,15 +565,22 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
         }
     }
     // metadata
-    if t.meta.is_none() && t.peers[pi].ext_metadata > 0 && t.meta_size > 0 && !t.meta_requested.contains(pid) {
+    if t.meta.is_none() && t.peers[pi].ext_metadata > 0 && t.meta_size > 0 && !t.meta_refused.contains(pid) {
         let n = (t.meta_size + wire.METADATA_PIECE - 1) / wire.METADATA_PIECE
         if t.meta_pieces.len() != n { t.meta_pieces = Vec.filled(n, []) }
+        if t.meta_asked.len() != n { t.meta_asked = Vec.filled(n, (0, 0)) }
+        // a few pieces at a time from each peer, different pieces from different peers;
+        // a piece that has had no answer for a while is asked of someone else
+        let mine: u64 = 0
+        for k in 0..n { if t.meta_asked[k].0 == pid && t.meta_pieces[k].is_empty() { mine += 1 } }
         for k in 0..n {
-            if t.meta_pieces[k].is_empty() {
-                out.msgs.push(ext_msg(t.peers[pi].ext_metadata, wire.encode_meta_request(k)))
-                t.meta_requested.push(pid)
-                break
-            }
+            if mine >= META_PIPELINE { break }
+            if !t.meta_pieces[k].is_empty() { continue }
+            let a = t.meta_asked[k]
+            if a.0 == pid || (a.0 != 0 && now < a.1 + META_RETRY_NS) { continue }
+            out.msgs.push(ext_msg(t.peers[pi].ext_metadata, wire.encode_meta_request(k)))
+            t.meta_asked[k] = (pid, now)
+            mine += 1
         }
     }
     // PEX every minute
@@ -594,7 +687,7 @@ priv fn take_block(mut t: TorrentRec, pi: u64, pid: u64, index: u32, begin: u32,
     (.None, n)
 }
 
-priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Option<Finished>, u64) {
+pub fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Option<Finished>, u64) {
     let .Some(pi) = t.find_peer(pid) else { return (.None, 0) }
     let has_meta = t.meta.is_some()
     match m {
@@ -607,7 +700,13 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
             }
         }
         .Unchoke => t.peers[pi].peer_choking = false,
-        .Interested => t.peers[pi].peer_interested = true,
+        .Interested => {
+            t.peers[pi].peer_interested = true
+            // a free upload slot is given at once; the manager's next round may reshuffle
+            let busy: u64 = 0
+            for q in t.peers { if q.connected && q.peer_interested && !q.want_choke { busy += 1 } }
+            if busy < t.upload_slots { t.peers[pi].want_choke = false }
+        }
         .NotInterested => t.peers[pi].peer_interested = false,
         .Have { index } => {
             let i = index.to_u64()
@@ -689,9 +788,11 @@ priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg)
             }
             t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_reject(mm.piece)))
         }
-        .Reject => t.meta_requested.retain { r => r != pid },
+        .Reject => {
+            if !t.meta_refused.contains(pid) { t.meta_refused.push(pid) }
+            for a in mut t.meta_asked { if a.0 == pid { a = (0, 0) } }
+        }
         .Data => {
-            t.meta_requested.retain { r => r != pid }
             if t.meta.is_some() || mm.piece >= t.meta_pieces.len() || mm.data.is_empty() { return }
             t.meta_pieces[mm.piece] = move mm.data
             for p in t.meta_pieces { if p.is_empty() { return } }
@@ -699,6 +800,7 @@ priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg)
             for p in t.meta_pieces { for b in p { raw.push(b) } }
             if !sha1_eq(raw, t.info_hash) {
                 t.meta_pieces = Vec.filled(t.meta_pieces.len(), [])
+                t.meta_asked = Vec.filled(t.meta_pieces.len(), (0, 0))
                 return
             }
             match try metainfo.parse_info(raw) {
@@ -731,6 +833,9 @@ pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
     t.availability = Vec.filled(n, 0)
     t.layout = .Some(move layout)
     t.meta = .Some(move info)
+    // known at once, not at the manager's next round: the list shows the right state and a
+    // download that ends within the second is recorded as finished without delay
+    if t.state == .Metadata { t.state = if t.paused { .Paused } else { .Downloading } }
     t.refresh_prio()
     t.prio_ver += 1
     t.meta_pieces = []

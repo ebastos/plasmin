@@ -7,11 +7,13 @@
 #
 # Speed is read from the leecher's own "done:" line, which runs from the first block received
 # to the last piece written. Process startup, peer discovery and shutdown are not counted.
+# The source file is read once before each run so the seeders serve it from memory.
 # CPU time is for the whole leecher process. Every run compares the result with the source
 # byte for byte, and the script exits non-zero if any run fails.
 #
 # Variables: B (binary), D (work dir), N (seeders), SIZE_MB, PIECE (bytes, default automatic),
 # RUNS, T (seconds allowed per run), BASE (first TCP port; the leecher uses BASE, seeders BASE+1..).
+# KEEP_LOGS=1 keeps each run's leecher output as $D/leech-runN.log.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -98,6 +100,9 @@ while [ "$run" -le "$RUNS" ]; do
   # let the previous run's writes and its delete reach the disk, or they slow this run down
   sync
   sleep 1
+  # have the source in memory, so every run measures the client and not how fast the disk
+  # hands the seeders a file the system has dropped from its cache
+  cat "$DATA" > /dev/null
   TIMEFORMAT='%U %S'
   ( { time "$B" download "$magnet" -o "$D/leech" --no-dht --port "$BASE" --state "$D/state/leech" > "$D/leech.log" 2>&1; } 2> "$D/time.txt" ) &
   lp=$!
@@ -114,6 +119,7 @@ while [ "$run" -le "$RUNS" ]; do
   done
   wait "$lp" 2>/dev/null
 
+  [ -n "${KEEP_LOGS:-}" ] && cp "$D/leech.log" "$D/leech-run$run.log"
   line=$(tr '\r' '\n' < "$D/leech.log" | grep '^done: ' | tail -1)
   rate=$(field "$line" '.* s, \([0-9.]*\) MiB\/s;.*')
   secs=$(field "$line" '.* bytes in \([0-9.]*\) s, .*')

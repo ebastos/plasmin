@@ -448,9 +448,15 @@ pub layer PlasminWeb(s: view std.sync.Shared<std.sync.Mutex<engine.Session>>, w:
         if group == "sync" && method == "maindata" { return sync_main(s, w, req, f) }
         // made outside the lock; only a successful login keeps it
         let fresh: str = if group == "auth" && method == "login" { metainfo.hex(std.sys.Random.bytes(16) ?? []) } else { "" }
-        let answer = std.sync.Shared.with_mutex(s, { mut st => api(mut st, group, method, f, req, fresh) })
+        let changes = !read_only("$group/$method")
+        let answer = std.sync.Shared.with_mutex(s, { mut st =>
+            let a = api(mut st, group, method, f, req, fresh)
+            // a new speed limit holds from this moment, not from the manager's next turn
+            if changes { engine.apply_limits(mut st) }
+            move a
+        })
         // anything that can change what the UI shows makes the next poll take a new snapshot
-        if !read_only("$group/$method") { std.sync.Shared.with_mutex(w, { mut ws => ws.stale = true }) }
+        if changes { std.sync.Shared.with_mutex(w, { mut ws => ws.stale = true }) }
         move answer
     }
 }

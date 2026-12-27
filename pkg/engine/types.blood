@@ -206,7 +206,10 @@ pub struct TorrentRec {
     pub failures: Map<std.sys.SocketAddr, u64> = Map.new(),
     pub peers: Vec<PeerRec> = [],
     pub meta_pieces: Vec<Vec<u8>> = [],
-    pub meta_requested: Vec<u64> = [],
+    /// For each metadata piece, who was asked for it and when: (peer id, time); 0 = nobody.
+    pub meta_asked: Vec<(u64, u64)> = [],
+    /// Peers that refused a metadata request; they are not asked again.
+    pub meta_refused: Vec<u64> = [],
     pub meta_size: u64 = 0,
     pub dl_limit: u64 = 0,
     pub up_limit: u64 = 0,
@@ -238,6 +241,10 @@ pub struct TorrentRec {
     pub temp_dir: str = "",
     /// Byte budget for open piece buffers; copied from settings by the manager.
     pub inflight_budget: u64 = 268435456,
+    /// Peers that may be unchoked at once; copied from the settings by the manager.
+    pub upload_slots: u64 = 4,
+    /// When the manager last took the one-second speed readings.
+    pub rate_tick_ns: u64 = 0,
     /// Monotonic time of the first block received and of the latest piece verified and written,
     /// for measuring transfer speed without startup and shutdown time.
     pub first_block_ns: u64 = 0,
@@ -274,6 +281,12 @@ pub struct Session {
     pub claim_cursor: u64 = 0,
     /// Number of outgoing peer workers; set by `run`.
     pub outgoing_slots: u64 = 100,
+    /// Outgoing connections being dialled or run, so no more are started than there are
+    /// workers to run them.
+    pub dial_busy: u64 = 0,
+    /// Peer connections that may wait on the system's readiness queue, and how many do.
+    pub wait_slots: u64 = 32,
+    pub wait_used: u64 = 0,
     /// http(s) .torrent URLs waiting to be fetched by a worker (Web API add).
     pub url_queue: Vec<UrlAdd> = [],
     /// Random tokens of logged-in web sessions (not saved across restarts).
