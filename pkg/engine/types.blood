@@ -185,6 +185,7 @@ pub struct TorrentRec {
     pub check_requested: bool = false,
     pub remove: u8 = 0,
     pub dirty: bool = true,
+    pub custom_name: bool = false,
 }
 
 pub struct Session {

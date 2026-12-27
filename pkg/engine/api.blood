@@ -106,6 +106,7 @@ pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails {
         added_on: unix,
         queue_pos: st.torrents.len(),
     }
+    t.custom_name = !p.rename.is_empty()
     for a in peers { t.known.insert(a); t.candidates.push(a) }
     if info is .Some(i) {
         attach_meta(mut t, i.clone())
@@ -229,7 +230,7 @@ priv fn relocate(mut t: TorrentRec, path: str) needs { std.sys.Fs } {
 }
 
 pub fn rename(mut st: Session, hash: str, name: str) {
-    if st.find(hash) is .Some(i) { st.torrents[i].name = name.clone(); st.torrents[i].dirty = true }
+    if st.find(hash) is .Some(i) { st.torrents[i].name = name.clone(); st.torrents[i].custom_name = true; st.torrents[i].dirty = true }
 }
 
 pub fn set_limits(mut st: Session, hashes: str, dl: Option<u64>, up: Option<u64>) {

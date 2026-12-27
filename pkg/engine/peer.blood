@@ -19,25 +19,40 @@ pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 
 pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-priv fn send_all(fd: std.os.Fd, b: [u8]) needs { std.sys.Net } fails { PeerError } {
-    std.sys.Net.send(fd, b) catch { e => fail io(e) }
+/// Writes all of `b` to a non-blocking socket, waiting while its buffer is full.
+priv fn send_all(fd: std.os.Fd, b: [u8]) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    if b.is_empty() { return }
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(b)
+    let start = std.sys.Clock.now()
+    loop (at: u64 = 0) {
+        if at >= tx.len() { break }
+        let r = try std.sys.Net.send_from(fd, tx, at)
+        match r {
+            .Ok(n) => continue(at + n),
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail io(e) }
+                if std.sys.Clock.now() - start > 60_000_000_000 { fail .Protocol { detail: "send stalled" } }
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                continue(at)
+            }
+        }
+    }
 }
 
-/// Reads more bytes into `buf`, waiting at most `ms`. Returns false on timeout.
-priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { PeerError } {
-    let got = try {
-        with_timeout(std.time.Duration { ns: ms * 1_000_000 }) {
-            let tmp = std.bytes.Bytes.new()
-            let _ = std.sys.Net.recv_upto(fd, mut tmp, 262144)?
-            move tmp
+/// Reads whatever is available into `buf`, waiting up to `ms`. Returns false if nothing came.
+priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    let start = std.sys.Clock.now()
+    while true {
+        let r = try std.sys.Net.recv_upto(fd, mut buf, 262144)
+        match r {
+            .Ok(n) => { if n == 0 { fail .Closed } ; return true }
+            .Err(e) => { if e.kind != .WouldBlock { fail io(e) } }
         }
-    } catch {
-        std.tasks.Timeout { .. } => return false,
-        std.sys.IoError { kind, .. } => fail .Io { detail: "$kind" },
+        if std.sys.Clock.now() - start >= ms.to_u64() * 1_000_000 { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
     }
-    if got.len() == 0 { fail .Closed }
-    buf.push_bytes(got.view_of())
-    true
+    false
 }
 
 priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { PeerError } {
@@ -105,6 +120,7 @@ priv fn ext_msg(id: u8, move payload: Vec<u8>) -> Vec<u8> { wire.encode(.Extende
 /// Runs one peer connection to completion.
 pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { PeerError } {
     let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(pre)
     if !incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id))? }
@@ -524,7 +540,7 @@ pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
         for i in 0..layout.priority.len() { layout.priority[i] = if t.select_only.contains(i) { 1 } else { 0 } }
     }
     t.file_prio = layout.priority.clone()
-    if t.name.is_empty() || t.name == t.hash_hex { t.name = info.name.clone() }
+    if !t.custom_name { t.name = info.name.clone() }
     let n = info.piece_count()
     if t.have.len != n { t.have = wire.Bitfield.new(n) }
     t.availability = Vec.filled(n, 0)

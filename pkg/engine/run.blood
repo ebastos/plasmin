@@ -69,7 +69,7 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, listene
     while !is_shutdown(s) {
         let r = try std.sys.Net.accept(listener)
         let fd = match move r { .Ok(f) => move f, .Err(_) => { sleep_ms(100); continue } }
-        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
         let buf = std.bytes.Bytes.new()
         let ok = try read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 8000)
         if ok.is_ok() {
