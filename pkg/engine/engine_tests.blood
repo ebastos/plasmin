@@ -826,6 +826,75 @@ test "choke marks optimistic peer and queue handles pending without queueing" {
     assert pv[1].flags.contains("O")
 }
 
+test "choke respects max_uploads_per_torrent for 0, 1, and >= 2 slots" {
+    let d: Vec<u8> = Vec.filled(65536, 7)
+    let st = Session { settings: Settings { queueing_enabled: false, max_uploads_per_torrent: 0 }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    st.torrents[i].state = .Downloading
+    // Non-monotonic dl_window order so ranking cannot pass by insertion-order coincidence:
+    // sorted by dl_rate descending -> [1 (4000), 3 (3000), 2 (2000), 0 (1000)]
+    let windows = [1000u64, 4000, 2000, 3000]
+    for k in 0u64..4 {
+        st.torrents[i].peers.push(PeerRec {
+            id: k + 1,
+            addr: .V4 { ip: std.sys.Ipv4Addr { addr: 1 + k.to_u32() }, port: 6881 },
+            incoming: false,
+            connected: true,
+            peer_interested: true,
+            dl_window: windows[k],
+        })
+    }
+
+    // 0 slots: nobody unchoked, no optimistic slot
+    manage(mut st, 1_000_000_000, 100, 0)
+    assert st.torrents[i].state == .Downloading
+    for p in st.torrents[i].peers {
+        assert p.want_choke
+        assert !p.optimistic
+    }
+
+    // 1 slot: only the fastest peer (index 1) unchoked, no optimistic slot
+    st.settings.max_uploads_per_torrent = 1
+    manage(mut st, 2_000_000_000, 101, 0)
+    assert st.torrents[i].state == .Downloading
+    assert !st.torrents[i].peers[1].want_choke && !st.torrents[i].peers[1].optimistic
+    for k in [0u64, 2, 3] {
+        assert st.torrents[i].peers[k].want_choke
+        assert !st.torrents[i].peers[k].optimistic
+    }
+
+    // 3 slots: 2 regular (indices 1, 3) + 1 rotating optimistic slot (index 2 -> 0)
+    st.settings.max_uploads_per_torrent = 3
+    manage(mut st, 3_000_000_000, 102, 0)
+    assert !st.torrents[i].peers[1].want_choke && !st.torrents[i].peers[1].optimistic
+    assert !st.torrents[i].peers[3].want_choke && !st.torrents[i].peers[3].optimistic
+    assert !st.torrents[i].peers[2].want_choke && st.torrents[i].peers[2].optimistic
+    assert st.torrents[i].peers[0].want_choke && !st.torrents[i].peers[0].optimistic
+
+    manage(mut st, 33_000_000_000, 132, 30)
+    assert !st.torrents[i].peers[1].want_choke && !st.torrents[i].peers[1].optimistic
+    assert !st.torrents[i].peers[3].want_choke && !st.torrents[i].peers[3].optimistic
+    assert st.torrents[i].peers[2].want_choke && !st.torrents[i].peers[2].optimistic
+    assert !st.torrents[i].peers[0].want_choke && st.torrents[i].peers[0].optimistic
+
+    // Dropping back from 3 slots to 1 and 0 clears optimistic and enforces the cap
+    st.settings.max_uploads_per_torrent = 1
+    manage(mut st, 34_000_000_000, 133, 31)
+    assert !st.torrents[i].peers[1].want_choke && !st.torrents[i].peers[1].optimistic
+    for k in [0u64, 2, 3] {
+        assert st.torrents[i].peers[k].want_choke
+        assert !st.torrents[i].peers[k].optimistic
+    }
+
+    st.settings.max_uploads_per_torrent = 0
+    manage(mut st, 35_000_000_000, 134, 32)
+    for p in st.torrents[i].peers {
+        assert p.want_choke
+        assert !p.optimistic
+    }
+}
+
 test "queue positions compact when torrents are removed" {
     let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
     let h0 = add_torrent(mut st, AddParams { magnet: "magnet:?xt=urn:btih:0000000000000000000000000000000000000001" }, 0)?

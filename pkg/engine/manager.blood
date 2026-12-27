@@ -99,7 +99,7 @@ pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
     queue(mut st)
 }
 
-/// Tit-for-tat with one rotating optimistic slot.
+/// Tit-for-tat with one rotating optimistic slot when slots > 1.
 priv fn choke(mut t: TorrentRec, slots: u64, tick: u64) {
     let seeding = t.state == .Seeding
     let order: Vec<u64> = []
@@ -114,7 +114,7 @@ priv fn choke(mut t: TorrentRec, slots: u64, tick: u64) {
     for k in 0..std.num.min(regular, order.len()) { unchoke.insert(order[k]) }
     // optimistic unchoke rotates every 30 seconds
     let opt_idx: Option<u64> = .None
-    if order.len() > regular {
+    if slots > regular && order.len() > regular {
         let rest = order.len() - regular
         let pick = order[regular + (tick / 30) % rest]
         unchoke.insert(pick)
