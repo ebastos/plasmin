@@ -20,11 +20,11 @@ pub fn Args.flag(a: Args, k: str) -> bool { a.flags.contains(k) }
 
 /// Options that take a value; everything else starting with `-` is a flag.
 priv fn takes_value(k: str) -> bool {
-    let vs: Vec<str> = ["o", "output", "port", "state", "url", "web-port", "web-address", "max-peers", "select", "t", "tracker", "piece-size", "category", "tags", "save-path", "dl", "up", "filter", "prio", "files", "user", "pass", "comment", "name", "w", "web-seed", "ratio", "minutes", "how", "set", "peers", "username", "password", "source"]
+    let vs: Vec<str> = ["o", "output", "port", "state", "url", "web-port", "web-address", "max-peers", "t", "tracker", "piece-size", "category", "tags", "save-path", "dl", "up", "filter", "prio", "files", "user", "pass", "comment", "w", "web-seed", "ratio", "minutes", "username", "password", "source"]
     vs.contains(k)
 }
 
-pub fn parse_args(raw: Vec<str>) -> Args {
+pub fn parse_args(raw: Vec<str>) -> Args fails { CliError } {
     let a = Args { cmd: "", pos: [], opts: [], flags: [] }
     let i: u64 = 0
     while i < raw.len() {
@@ -33,7 +33,8 @@ pub fn parse_args(raw: Vec<str>) -> Args {
             let k: str = if x.starts_with("--") { x[2..x.len()].clone() } else { x[1..x.len()].clone() }
             if (try k.find("=")) is .Ok(eq) {
                 a.opts.push((k[0..eq].clone(), k[eq + 1..k.len()].clone()))
-            } else if takes_value(k) && i + 1 < raw.len() {
+            } else if takes_value(k) {
+                if i + 1 >= raw.len() { fail .Usage { msg: "option `$x` requires a value" } }
                 a.opts.push((move k, raw[i + 1].clone()))
                 i += 1
             } else { a.flags.push(move k) }
@@ -53,13 +54,13 @@ Local commands:
         -o DIR  --port N  --sequential  --first-last  --max-peers N  --quiet
         --state DIR  --skip-check  --no-dht
   daemon                         run the engine with the web UI and Web API
-        --state DIR  --port N  --web-port N  --web-address ADDR  -o DIR
+        --state DIR  --port N  --web-port N  --web-address ADDR  -o DIR  --password PASS
   info <file.torrent>            show torrent contents
   magnet <file.torrent>          print a magnet link
   create <path> -o out.torrent   make a torrent  [-t URL]... [-w URL]... [--private]
         [--piece-size BYTES] [--comment TEXT] [--source TEXT]
 
-Remote commands (talk to a running daemon, --url http://127.0.0.1:8080):
+Remote commands (talk to a running daemon, --url http://127.0.0.1:8080 [--user U --pass P]):
   add <magnet|hash|url|file>...  [--save-path DIR] [--category C] [--tags a,b]
                                  [--paused] [--sequential] [--first-last] [--skip-check]
   list [--filter F] [--category C]   status   log
@@ -79,8 +80,10 @@ Remote commands (talk to a running daemon, --url http://127.0.0.1:8080):
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let a = parse_args(std.os.args())
-        let r = try dispatch(a)
+        let r = try {
+            let a = parse_args(std.os.args())?
+            dispatch(a)?
+        }
         match r {
             .Ok(code) => code,
             .Err(e) => {

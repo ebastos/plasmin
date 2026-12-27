@@ -56,6 +56,45 @@ priv fn auto_piece(total: u64) -> u64 {
     p
 }
 
+const CREATE_CHUNK: u64 = 65536
+
+/// Streams `files` in fixed-size chunks and hashes piece-length slices across file boundaries.
+priv fn hash_files(files: [(Vec<str>, str, u64)], plen: u64) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    let pieces = std.bytes.Bytes.new()
+    let hasher = std.crypto.Sha1.new()
+    let in_piece: u64 = 0
+    let chunk = std.bytes.Bytes.with_capacity(CREATE_CHUNK)
+    for f in files {
+        let path = f.1
+        let fd = std.sys.Fs.open(path, .Read) catch { e => fail .Usage { msg: "$path: ${e.kind}" } }
+        defer std.sys.Fs.close_quiet(move fd)
+        let file_off: u64 = 0
+        while true {
+            chunk.clear()
+            let got = std.sys.Fs.read_at(fd, file_off, CREATE_CHUNK, mut chunk) catch { e => fail .Usage { msg: "$path: ${e.kind}" } }
+            if got == 0 { break }
+            file_off += got
+            let data = chunk.view_of()
+            let off: u64 = 0
+            while off < data.len() {
+                let take = std.num.min(plen - in_piece, data.len() - off)
+                hasher.update(data[off..off + take])
+                in_piece += take
+                off += take
+                if in_piece == plen {
+                    pieces.push_bytes(hasher.finish())
+                    hasher.reset()
+                    in_piece = 0
+                }
+            }
+        }
+    }
+    if in_piece > 0 {
+        pieces.push_bytes(hasher.finish())
+    }
+    std.bytes.Bytes.into_vec(move pieces)
+}
+
 pub fn cmd_create(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     if a.pos.is_empty() { fail .Usage { msg: "create needs a file or folder" } }
     let root = std.path.normalize(a.pos[0])
@@ -65,26 +104,23 @@ pub fn cmd_create(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     if files.is_empty() { fail .Usage { msg: "nothing to add" } }
     let total: u64 = 0
     for f in files { total += f.2 }
-    let plen = if a.opt("piece-size") is .Some(ps) { std.num.parse_u64(ps) ?? auto_piece(total) } else { auto_piece(total) }
-    // hash pieces across file boundaries
-    let pieces = std.bytes.Bytes.new()
-    let buf = std.bytes.Bytes.new()
-    for f in files {
-        let data = std.sys.Fs.read(f.1) catch { e => fail .Usage { msg: "${f.1}: ${e.kind}" } }
-        let off: u64 = 0
-        while off < data.len() {
-            let take = std.num.min(plen - buf.len(), data.len() - off)
-            buf.push_bytes(data.view_of()[off..off + take])
-            off += take
-            if buf.len() == plen { pieces.push_bytes(std.crypto.sha1(buf.view_of())); buf.clear() }
+    let plen: u64 = if a.opt("piece-size") is .Some(ps) {
+        let n = std.num.parse_u64(ps) catch {
+            std.Malformed { .. } => fail .Usage { msg: "invalid --piece-size `$ps`" }
+            std.Overflow { .. } => fail .Usage { msg: "--piece-size `$ps` exceeds maximum (${metainfo.MAX_PIECE_LENGTH} bytes)" }
         }
-    }
-    if buf.len() > 0 { pieces.push_bytes(std.crypto.sha1(buf.view_of())) }
+        if n == 0 || n > metainfo.MAX_PIECE_LENGTH {
+            fail .Usage { msg: "--piece-size must be between 1 and ${metainfo.MAX_PIECE_LENGTH} bytes, got $n" }
+        }
+        n
+    } else { auto_piece(total) }
+    // hash pieces across file boundaries in streaming chunks
+    let pieces = hash_files(files, plen)?
     let name = (std.path.file_name_in(std.path.host_flavor(), root) ?? "torrent")
     let info_entries: Vec<bencode.Entry> = [
         bencode.entry("name", bencode.str_value(name)),
         bencode.entry("piece length", .Int(plen.to_i64())),
-        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+        bencode.entry("pieces", .Bytes(move pieces)),
     ]
     let single = files.len() == 1 && files[0].0.is_empty()
     if single { info_entries.push(bencode.entry("length", .Int(total.to_i64()))) } else {

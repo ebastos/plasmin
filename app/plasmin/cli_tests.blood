@@ -1,0 +1,287 @@
+namespace plasmin
+
+priv fn mock_view(hash: str, name: str) -> engine.TorrentView {
+    engine.TorrentView {
+        hash: hash.clone(), name: name.clone(), size: 0, total_size: 0, progress: 0.0, dlspeed: 0, upspeed: 0,
+        priority: 0, num_seeds: 0, num_complete: 0, num_leechs: 0, num_incomplete: 0, ratio: 0.0, eta: 0,
+        state: "pausedDL", seq_dl: false, f_l_piece_prio: false, force_start: false, category: "", tags: "",
+        save_path: "", content_path: "", added_on: 0, completion_on: 0, amount_left: 0, completed: 0,
+        downloaded: 0, uploaded: 0, downloaded_session: 0, uploaded_session: 0, dl_limit: 0, up_limit: 0,
+        ratio_limit: -2.0, seeding_time_limit: -2, magnet_uri: "", tracker: "", time_active: 0, seeding_time: 0,
+        availability: 0.0, num_peers: 0, error: "", private: false, pieces_have: 0, pieces_num: 0,
+        piece_size: 0, wasted: 0, comment: "",
+    }
+}
+
+priv fn body_text(b: http.ClientBody) -> str {
+    match b {
+        .Bytes { data } => std.text.from_utf8_slice(data) ?? "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Empty => "",
+    }
+}
+
+test "parse_args rejects value option missing its value" {
+    let ok = try parse_args(["list", "--url", "http://127.0.0.1:9090", "--json"])
+    assert ok is .Ok(_)
+    if ok is .Ok(a) {
+        assert a.cmd == "list"
+        assert a.opt("url") == .Some("http://127.0.0.1:9090")
+        assert a.flag("json")
+    }
+
+    let missing_url = try parse_args(["list", "--url"])
+    assert missing_url is .Err(.Usage { .. })
+
+    let missing_pass = try parse_args(["status", "--pass"])
+    assert missing_pass is .Err(.Usage { .. })
+
+    let missing_short = try parse_args(["create", "foo", "-o"])
+    assert missing_short is .Err(.Usage { .. })
+
+    // Dead option names were removed from takes_value, so they do not swallow the next arg.
+    let dead = try parse_args(["list", "--select", "foo"])
+    assert dead is .Ok(_)
+    if dead is .Ok(a) {
+        assert a.flag("select")
+        assert a.pos == ["foo"]
+    }
+}
+
+test "resolve_hash handles unique match, no match, and ambiguous prefix" {
+    let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let h2 = "aaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let h3 = "cccccccccccccccccccccccccccccccccccccccc"
+    let known: Vec<str> = [h1.clone(), h2.clone(), h3.clone()]
+
+    assert (try resolve_hash("cccc", known)) == .Ok(h3.clone())
+    assert (try resolve_hash("aaaab", known)) == .Ok(h2.clone())
+    assert (try resolve_hash("CCCC", known)) == .Ok(h3.clone())
+    assert (try resolve_hash("all", known)) == .Ok("all")
+    assert (try resolve_hash(h1, [])) == .Ok(h1.clone())
+
+    let none = try resolve_hash("deadbeef", known)
+    assert none is .Err(.Usage { .. })
+
+    let amb = try resolve_hash("aaaa", known)
+    assert amb is .Err(.Usage { .. })
+    if amb is .Err(.Usage { msg }) {
+        assert msg.contains("ambiguous prefix")
+    }
+}
+
+test "hashes fetches torrents/info once for multiple prefixes and zero times for full hashes" {
+    let h1 = "1111111111111111111111111111111111111111"
+    let h2 = "2222222222222222222222222222222222222222"
+    let views: Vec<engine.TorrentView> = [
+        mock_view(h1, "one"),
+        mock_view(h2, "two"),
+    ]
+    let info_json = std.json.encode(views)
+    let cfg = http.ClientStubConfig {
+        routes: [http.StubRoute.text(.Post, .Exact { path: "/api/v2/torrents/info" }, 200, info_json)],
+    }
+    provide { http.Client.Stub(move cfg), std.sys.Env.Empty } {
+        let a = parse_args(["pause", "1111", "2222"])?
+        let r = Remote.from_args(a)
+        let got = try hashes(mut r, a)
+        assert got == .Ok("$h1|$h2")
+        assert http.ClientStubCtrl.request_count() == 1
+
+        http.ClientStubCtrl.clear_requests()
+        let full = parse_args(["pause", h1.clone(), "all"])?
+        let r2 = Remote.from_args(full)
+        let got2 = try hashes(mut r2, full)
+        assert got2 == .Ok("$h1|all")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "remote auth logs in once and sends SID cookie on subsequent requests" {
+    let sid_hdrs = http.ClientHeaders.new()
+    sid_hdrs.append("set-cookie", "SID=deadbeefcafebabe; HttpOnly; SameSite=Strict; path=/")?
+    let views: Vec<engine.TorrentView> = [
+        mock_view("abcdef0123456789abcdef0123456789abcdef01", "demo"),
+    ]
+    let info_json = std.json.encode(views)
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Exact { path: "/api/v2/auth/login" }, 200, move sid_hdrs, std.bytes.of_str("Ok.")),
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/torrents/info" }, 200, info_json),
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/torrents/stop" }, 200, "Ok."),
+        ],
+    }
+    provide { http.Client.Stub(move cfg), std.sys.Env.Empty, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let a = parse_args(["pause", "abcdef01", "--user", "alice", "--pass", "s3cr3t"])?
+        cmd_remote(a)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[0].url.ends_with("/api/v2/auth/login")
+        assert body_text(reqs[0].body) == "username=alice&password=s3cr3t"
+        assert reqs[1].url.ends_with("/api/v2/torrents/info")
+        assert reqs[1].headers.get("cookie") == .Some("SID=deadbeefcafebabe")
+        assert reqs[2].url.ends_with("/api/v2/torrents/stop")
+        assert reqs[2].headers.get("cookie") == .Some("SID=deadbeefcafebabe")
+    }
+}
+
+test "remote auth reads PLASMIN_USER and PLASMIN_PASS from env" {
+    let sid_hdrs = http.ClientHeaders.new()
+    sid_hdrs.append("set-cookie", "SID=envtoken99; HttpOnly; path=/")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.ok(.Post, .Exact { path: "/api/v2/auth/login" }, 200, move sid_hdrs, std.bytes.of_str("Ok.")),
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/app/shutdown" }, 200, "Ok."),
+        ],
+    }
+    provide { http.Client.Stub(move cfg), std.sys.Env.Test, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("PLASMIN_PASS", "hunter2")
+        let a = parse_args(["shutdown"])?
+        let r = Remote.from_args(a)
+        assert r.user == "admin"
+        assert r.pass == .Some("hunter2")
+        cmd_remote(a)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert body_text(reqs[0].body) == "username=admin&password=hunter2"
+        assert reqs[1].headers.get("cookie") == .Some("SID=envtoken99")
+    }
+}
+
+test "cmd_add forwards http(s) URLs in urls to torrents/add" {
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/torrents/add" }, 200, "Ok."),
+        ],
+    }
+    provide { http.Client.Stub(move cfg), std.sys.Env.Empty, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let a = parse_args(["add", "https://example.com/file.torrent"])?
+        cmd_remote(a)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url.ends_with("/api/v2/torrents/add")
+        assert body_text(reqs[0].body).starts_with("urls=https")
+    }
+}
+
+test "remote auth handles login failure, 403 without credentials, and extract_sid" {
+    assert extract_sid(["foo=bar; path=/", "SID=abc123; HttpOnly; SameSite=Strict"]) == .Some("abc123")
+    assert extract_sid(["SID=; Max-Age=0; path=/"]) == .None
+    assert extract_sid([]) == .None
+
+    let cfg_fail = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/auth/login" }, 200, "Fails."),
+        ],
+    }
+    provide { http.Client.Stub(move cfg_fail), std.sys.Env.Empty, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let a = parse_args(["shutdown", "--pass", "wrong"])?
+        let res = try cmd_remote(a)
+        assert res is .Err(.Remote { .. })
+    }
+
+    let cfg_403 = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/app/shutdown" }, 403, "Forbidden"),
+        ],
+    }
+    provide { http.Client.Stub(move cfg_403), std.sys.Env.Empty, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let a = parse_args(["shutdown"])?
+        let res = try cmd_remote(a)
+        assert res is .Err(.Remote { .. })
+        if res is .Err(.Remote { msg }) {
+            assert msg.contains("403")
+        }
+    }
+}
+
+test "set-pref fetches current preferences and posts typed JSON" {
+    let cur = std.json.encode(engine.Settings {})
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/app/preferences" }, 200, cur),
+            http.StubRoute.text(.Post, .Exact { path: "/api/v2/app/setPreferences" }, 200, "Ok."),
+        ],
+    }
+    provide { http.Client.Stub(move cfg), std.sys.Env.Empty, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let a = parse_args(["set-pref", "web_ui_password=123456", "dht=false", "dl_limit=1024"])?
+        cmd_remote(a)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url.ends_with("/api/v2/app/preferences")
+        assert reqs[1].url.ends_with("/api/v2/app/setPreferences")
+        let want = "json=${metainfo.url_encode(std.bytes.of_str("{\"web_ui_password\":\"123456\",\"dht\":false,\"dl_limit\":1024}"))}"
+        assert body_text(reqs[1].body) == want
+    }
+}
+
+test "build_prefs_json preserves schema types and rejects invalid values" {
+    let cur = std.json.encode(engine.Settings {})
+
+    let pw = try build_prefs_json(cur, ["web_ui_password=123456", "save_path=007"])
+    assert pw == .Ok("{\"web_ui_password\":\"123456\",\"save_path\":\"007\"}")
+
+    let typed = try build_prefs_json(cur, ["dht=false", "use_alt_speed_limits=true", "dl_limit=50000", "max_ratio=1.5"])
+    assert typed == .Ok("{\"dht\":false,\"use_alt_speed_limits\":true,\"dl_limit\":50000,\"max_ratio\":1.5}")
+
+    assert (try build_prefs_json(cur, ["dl_limit=NaN"])) is .Err(.Usage { .. })
+    assert (try build_prefs_json(cur, ["dl_limit=Infinity"])) is .Err(.Usage { .. })
+    assert (try build_prefs_json(cur, ["max_ratio=1e400"])) is .Err(.Usage { .. })
+    assert (try build_prefs_json(cur, ["dl_limit=007"])) is .Err(.Usage { .. })
+    assert (try build_prefs_json(cur, ["dht=yes"])) is .Err(.Usage { .. })
+    assert (try build_prefs_json(cur, ["no_such_pref=1"])) is .Err(.Usage { .. })
+}
+
+test "cmd_create streams across multiple files and validates piece-size" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/data")?
+        // Make two files whose combined size exceeds CREATE_CHUNK (64 KiB) and crosses piece boundaries.
+        let b1 = std.bytes.Bytes.new()
+        for i in 0..70000 { b1.push_byte((i % 251).to_u8()) }
+        let f1 = std.bytes.Bytes.into_vec(move b1)
+
+        let b2 = std.bytes.Bytes.new()
+        for i in 0..50000 { b2.push_byte(((i * 7 + 3) % 251).to_u8()) }
+        let f2 = std.bytes.Bytes.into_vec(move b2)
+
+        std.sys.Fs.write("/data/a.bin", f1)?
+        std.sys.Fs.write("/data/b.bin", f2)?
+
+        // Reject --piece-size 0 and > MAX_PIECE_LENGTH and non-numeric
+        let bad0 = parse_args(["create", "/data", "-o", "/out.torrent", "--piece-size", "0"])?
+        assert (try cmd_create(bad0)) is .Err(.Usage { .. })
+
+        let huge = "${metainfo.MAX_PIECE_LENGTH + 1}"
+        let bad_big = parse_args(["create", "/data", "-o", "/out.torrent", "--piece-size", huge])?
+        assert (try cmd_create(bad_big)) is .Err(.Usage { .. })
+
+        let bad_str = parse_args(["create", "/data", "-o", "/out.torrent", "--piece-size", "notanumber"])?
+        assert (try cmd_create(bad_str)) is .Err(.Usage { .. })
+
+        // Valid multi-file create with piece size 16384
+        let good = parse_args(["create", "/data", "-o", "/out.torrent", "--piece-size", "16384"])?
+        cmd_create(good)?
+
+        let raw = std.sys.Fs.read("/out.torrent")?
+        let t = metainfo.parse_torrent(raw)?
+        assert t.info.piece_length == 16384
+        assert t.info.total_length == 120000
+        assert t.info.files.len() == 2
+
+        // Verify streamed piece hashes match naive concatenation
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(f1)
+        all.push_bytes(f2)
+        let combined = all.view_of()
+        let expected_pieces = (120000 + 16383) / 16384
+        assert t.info.piece_count() == expected_pieces
+        for p in 0..expected_pieces {
+            let start = p * 16384
+            let end = std.num.min(start + 16384, combined.len())
+            let want = std.crypto.sha1(combined[start..end])
+            let got = t.info.piece_hash(p)
+            assert got == want
+        }
+    }
+}

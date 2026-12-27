@@ -23,7 +23,8 @@ pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, st
     if a.opt("port") is .Some(p) { st.settings.listen_port = (std.num.parse_u64(p) ?? 6881).to_u16() }
     if a.opt("web-port") is .Some(p) { st.settings.web_ui_port = (std.num.parse_u64(p) ?? 8080).to_u16() }
     if a.opt("web-address") is .Some(w) { st.settings.web_ui_address = w }
-    if a.opt("password") is .Some(pw) { st.settings.web_ui_password = pw }
+    if a.opt("username") is .Some(u) { st.settings.web_ui_username = u } else if a.opt("user") is .Some(u) { st.settings.web_ui_username = u }
+    if a.opt("password") is .Some(pw) { st.settings.web_ui_password = pw } else if a.opt("pass") is .Some(pw) { st.settings.web_ui_password = pw }
     let web_port = st.settings.web_ui_port
     let web_addr = st.settings.web_ui_address.clone()
     let n = st.torrents.len()
@@ -45,7 +46,7 @@ pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, st
             let opts = http.ServeOptions { addr: parse_addr(web_addr), config: http.Config { max_body: 32 * 1024 * 1024 }, tick_ms: .Some(500) }
             http.serve_with(web_port, opts, { _ => if std.sync.Shared.with_mutex(s, { st => st.shutdown }) { .Stop } else { .Continue } }) catch {
                 std.sys.IoError { kind, .. } => { failed = "web server port $web_port: $kind" }
-                _ => { failed = "route conflict" }
+                e => { failed = "route conflict: $e" }
             }
             std.sync.Shared.with_mutex(s, { mut st => st.shutdown = true })
             let er = eng.join_ok()
@@ -59,8 +60,32 @@ pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, st
 
 // ---------------- remote client ----------------
 
+pub struct Remote {
+    pub url: str,
+    pub user: str,
+    pub pass: Option<str>,
+    pub sid: Option<str>,
+}
+
 priv fn base_url(a: Args) -> str needs { std.sys.Env } {
-    a.opt("url") ?? std.sys.Env.var("PLASMIN_URL") ?? "http://127.0.0.1:8080"
+    let raw = a.opt("url") ?? std.sys.Env.var_non_empty("PLASMIN_URL") ?? "http://127.0.0.1:8080"
+    if raw.ends_with("/") && raw.len() > 1 { raw[0..raw.len() - 1].clone() } else { move raw }
+}
+
+pub fn Remote.from_args(a: Args) -> Remote needs { std.sys.Env } {
+    let user = a.opt("user") ?? a.opt("username") ?? std.sys.Env.var_non_empty("PLASMIN_USER") ?? "admin"
+    let raw_pass: Option<str> = match a.opt("pass") {
+        .Some(p) => .Some(p),
+        .None => match a.opt("password") {
+            .Some(p) => .Some(p),
+            .None => std.sys.Env.var_non_empty("PLASMIN_PASS"),
+        },
+    }
+    let pass: Option<str> = match move raw_pass {
+        .Some(p) if !p.is_empty() => .Some(move p),
+        _ => .None,
+    }
+    Remote { url: base_url(a), user: move user, pass: move pass, sid: .None }
 }
 
 priv fn enc(s: str) -> str { metainfo.url_encode(std.bytes.of_str(s)) }
@@ -71,26 +96,77 @@ priv fn form_body(fields: [(str, str)]) -> str {
     std.text.join(parts, "&")
 }
 
-priv fn call(a: Args, path: str, fields: Vec<(str, str)>) -> Vec<u8> needs { http.Client, std.sys.Env } fails { CliError } {
-    let url = "${base_url(a)}/api/v2/$path"
-    let req = (http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(form_body(fields)))
-        .with_header("content-type", "application/x-www-form-urlencoded") catch { _ => fail .Usage { msg: "bad header" } })
+/// Extracts the `SID=<token>` value from one or more `set-cookie` header values.
+pub fn extract_sid(set_cookies: [str]) -> Option<str> {
+    for hdr in set_cookies {
+        for part in hdr.split(";") {
+            let p = part.trim()
+            if p.starts_with("SID=") {
+                let tok = p[4..p.len()].clone()
+                if !tok.is_empty() { return .Some(move tok) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Remote.login(mut r: Remote) needs { http.Client } fails { CliError } {
+    let .Some(pw) = r.pass else {
+        fail .Remote { msg: "authentication required (pass --user/--pass or set PLASMIN_USER/PLASMIN_PASS)" }
+    }
+    let url = "${r.url}/api/v2/auth/login"
+    let body = form_body([("username", r.user.clone()), ("password", pw.clone())])
+    let req = (http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(body))
+        .with_header("content-type", "application/x-www-form-urlencoded") catch { e => fail .Usage { msg: "bad header: $e" } })
         .with_timeout(http.ClientTimeout { total_ms: 30_000 })
-    let resp = http.Client.execute(req) catch { e => fail .Remote { msg: "cannot reach the daemon at ${base_url(a)}: $e (start it with `plasmin daemon`)" } }
-    if resp.status != 200 { fail .Remote { msg: "HTTP ${resp.status}: ${std.text.from_utf8_slice(resp.body) ?? ""}" } }
+    let resp = http.Client.execute(req) catch { e => fail .Remote { msg: "cannot reach the daemon at ${r.url}: $e (start it with `plasmin daemon`)" } }
+    let text = (std.text.from_utf8_slice(resp.body) ?? "").trim()
+    if resp.status != 200 { fail .Remote { msg: "login failed: HTTP ${resp.status}: $text" } }
+    if text != "Ok." { fail .Remote { msg: "login failed: invalid username or password" } }
+    let .Some(sid) = extract_sid(resp.headers.get_all("set-cookie")) else {
+        fail .Remote { msg: "login succeeded without a SID cookie" }
+    }
+    r.sid = .Some(move sid)
+}
+
+priv fn Remote.exec_post(r: Remote, url: str, content_type: str, body: [u8]) -> http.ClientResponse needs { http.Client } fails { CliError } {
+    let req = (http.ClientRequest.post(url).with_bytes_body(body.to_vec())
+        .with_header("content-type", content_type) catch { e => fail .Usage { msg: "bad header: $e" } })
+        .with_timeout(http.ClientTimeout { total_ms: 30_000 })
+    if r.sid is .Some(sid) {
+        req = req.with_header("cookie", "SID=$sid") catch { e => fail .Usage { msg: "bad header: $e" } }
+    }
+    http.Client.execute(req) catch { e => fail .Remote { msg: "cannot reach the daemon at ${r.url}: $e (start it with `plasmin daemon`)" } }
+}
+
+pub fn Remote.post_raw(mut r: Remote, path: str, content_type: str, body: [u8]) -> Vec<u8> needs { http.Client } fails { CliError } {
+    if r.sid.is_none() && r.pass.is_some() { r.login()? }
+    let url = "${r.url}/api/v2/$path"
+    let resp = r.exec_post(url, content_type, body)?
+    if resp.status == 403 && r.pass.is_some() {
+        r.sid = .None
+        r.login()?
+        resp = r.exec_post(url, content_type, body)?
+    }
+    if resp.status != 200 {
+        let msg = std.text.from_utf8_slice(resp.body) ?? ""
+        if resp.status == 403 {
+            fail .Remote { msg: "HTTP 403: $msg (pass --user/--pass or set PLASMIN_USER/PLASMIN_PASS)" }
+        }
+        fail .Remote { msg: "HTTP ${resp.status}: $msg" }
+    }
     resp.body.clone()
 }
 
-priv fn call_text(a: Args, path: str, fields: Vec<(str, str)>) -> str needs { http.Client, std.sys.Env } fails { CliError } {
-    std.text.from_utf8(call(a, path, fields)?) ?? ""
+pub fn Remote.call(mut r: Remote, path: str, fields: [(str, str)]) -> Vec<u8> needs { http.Client } fails { CliError } {
+    r.post_raw(path, "application/x-www-form-urlencoded", std.bytes.of_str(form_body(fields)))?
+}
+
+pub fn Remote.call_text(mut r: Remote, path: str, fields: [(str, str)]) -> str needs { http.Client } fails { CliError } {
+    std.text.from_utf8(r.call(path, fields)?) ?? ""
 }
 
 priv fn print(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? () }
-
-priv fn hashes_arg(a: Args) -> str fails { CliError } {
-    if a.pos.is_empty() { fail .Usage { msg: "${a.cmd} needs a torrent hash (or `all`)" } }
-    std.text.join(a.pos, "|")
-}
 
 priv fn pad(s: str, n: u64) -> str {
     let o = s.clone()
@@ -104,42 +180,98 @@ priv fn pct(p: f64) -> str {
     "${x / 10}.${x % 10}%"
 }
 
-priv fn cmd_list(a: Args) needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
+priv fn cmd_list(mut r: Remote, a: Args) needs { http.Client, std.sys.Stdio } fails { CliError } {
     let fields: Vec<(str, str)> = [("filter", a.opt("filter") ?? "all")]
     if a.opt("category") is .Some(c) { fields.push(("category", c)) }
-    let body = call_text(a, "torrents/info", fields)?
-    let ts = std.json.decode<Vec<engine.TorrentView>>(body) catch { _ => fail .Remote { msg: "unexpected reply" } }
+    let body = r.call_text("torrents/info", fields)?
+    let ts = std.json.decode<Vec<engine.TorrentView>>(body) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply" } }
     if a.flag("json") { print("$body\n"); return }
     let o = "${pad("HASH", 9)}${pad("NAME", 40)} ${pad("SIZE", 10)} ${pad("DONE", 7)} ${pad("STATE", 12)} ${pad("DOWN/s", 10)} ${pad("UP/s", 10)} RATIO\n"
     for t in ts {
-        let r = (t.ratio * 100.0).to_u64()
-        o.push("${pad(t.hash[0..8].clone(), 9)}${pad(t.name, 40)} ${pad(human_bytes(t.size), 10)} ${pad(pct(t.progress), 7)} ${pad(t.state, 12)} ${pad(human_bytes(t.dlspeed), 10)} ${pad(human_bytes(t.upspeed), 10)} ${r / 100}.${r % 100}\n")
+        let rat = (t.ratio * 100.0).to_u64()
+        o.push("${pad(t.hash[0..8].clone(), 9)}${pad(t.name, 40)} ${pad(human_bytes(t.size), 10)} ${pad(pct(t.progress), 7)} ${pad(t.state, 12)} ${pad(human_bytes(t.dlspeed), 10)} ${pad(human_bytes(t.upspeed), 10)} ${rat / 100}.${rat % 100}\n")
     }
     print(o)
 }
 
-/// Expands 8+ character hash prefixes using the daemon's list.
-priv fn expand(a: Args, h: str) -> str needs { http.Client, std.sys.Env } fails { CliError } {
-    if h.len() == 40 || h == "all" { return h.clone() }
-    let body = call_text(a, "torrents/info", [])?
-    let ts = std.json.decode<Vec<engine.TorrentView>>(body) catch { _ => return h.clone() }
-    for t in ts { if t.hash.starts_with(h) { return t.hash.clone() } }
-    fail .Usage { msg: "no torrent matches $h" }
+/// Resolves a torrent hash or prefix against `known` full 40-character hashes.
+pub fn resolve_hash(h: str, known: [str]) -> str fails { CliError } {
+    if h.is_empty() { fail .Usage { msg: "empty torrent hash" } }
+    if h == "all" { return "all" }
+    let needle = std.text.ascii_lower_str(h)
+    if needle.len() == 40 { return move needle }
+    let matches: Vec<str> = []
+    for k in known {
+        if k.starts_with(needle) { matches.push(k.clone()) }
+    }
+    if matches.is_empty() { fail .Usage { msg: "no torrent matches `$h`" } }
+    if matches.len() > 1 { fail .Usage { msg: "ambiguous prefix `$h` matches ${matches.len()} torrents" } }
+    matches[0].clone()
 }
 
-priv fn hashes(a: Args) -> str needs { http.Client, std.sys.Env } fails { CliError } {
-    let _ = hashes_arg(a)?
+priv fn fetch_hashes(mut r: Remote) -> Vec<str> needs { http.Client } fails { CliError } {
+    let body = r.call_text("torrents/info", [])?
+    let ts = std.json.decode<Vec<engine.TorrentView>>(body) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply from torrents/info" } }
     let out: Vec<str> = []
-    for h in a.pos { out.push(expand(a, h)?) }
+    for t in ts { out.push(t.hash.clone()) }
+    move out
+}
+
+/// Expands a single hash prefix using the daemon's list.
+priv fn expand(mut r: Remote, h: str) -> str needs { http.Client } fails { CliError } {
+    if h == "all" || h.len() == 40 { return resolve_hash(h, [])? }
+    let known = fetch_hashes(mut r)?
+    resolve_hash(h, known)?
+}
+
+pub fn hashes(mut r: Remote, a: Args) -> str needs { http.Client } fails { CliError } {
+    if a.pos.is_empty() { fail .Usage { msg: "${a.cmd} needs a torrent hash (or `all`)" } }
+    let need_fetch = for h in a.pos {
+        if h != "all" && h.len() != 40 { break true }
+    } else { false }
+    let known: Vec<str> = if need_fetch { fetch_hashes(mut r)? } else { [] }
+    let out: Vec<str> = []
+    for h in a.pos { out.push(resolve_hash(h, known)?) }
     std.text.join(out, "|")
 }
 
-priv fn first_hash(a: Args) -> str needs { http.Client, std.sys.Env } fails { CliError } {
+priv fn first_hash(mut r: Remote, a: Args) -> str needs { http.Client } fails { CliError } {
     if a.pos.is_empty() { fail .Usage { msg: "${a.cmd} needs a torrent hash" } }
-    expand(a, a.pos[0])?
+    expand(mut r, a.pos[0])?
 }
 
-priv fn cmd_add(a: Args) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+/// Builds the JSON payload for `app/setPreferences` using `cur_json` (from `app/preferences`)
+/// to preserve each key's expected JSON type.
+pub fn build_prefs_json(cur_json: str, kvs: [str]) -> str fails { CliError } {
+    let cur = std.json.Value.parse(cur_json) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply from app/preferences" } }
+    if !cur.is_object() { fail .Remote { msg: "unexpected reply from app/preferences" } }
+    let parts: Vec<str> = []
+    for kv in kvs {
+        let eq = kv.find("=") catch { NotFound { .. } => fail .Usage { msg: "set-pref key=value" } }
+        let k = kv[0..eq].clone()
+        let v = kv[eq + 1..kv.len()].clone()
+        let .Some(existing) = cur.get_view(k) else { fail .Usage { msg: "unknown preference `$k`" } }
+        let val_json: str = if existing.is_str() {
+            std.json.encode(v)
+        } else if existing.is_bool() {
+            let b = std.num.parse_bool(v) catch { std.Malformed { .. } => fail .Usage { msg: "preference `$k` expects true or false, got `$v`" } }
+            if b { "true" } else { "false" }
+        } else if existing.is_number() {
+            let trimmed = v.trim()
+            let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => fail .Usage { msg: "preference `$k` expects a finite number, got `$v`" } }
+            if !parsed.is_number() { fail .Usage { msg: "preference `$k` expects a finite number, got `$v`" } }
+            let n = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => fail .Usage { msg: "preference `$k` expects a finite number, got `$v`" } }
+            if !std.f64.is_finite(n) { fail .Usage { msg: "preference `$k` expects a finite number, got `$v`" } }
+            move trimmed
+        } else {
+            fail .Usage { msg: "unsupported preference type for `$k`" }
+        }
+        parts.push("${std.json.encode(k)}:$val_json")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn cmd_add(mut r: Remote, a: Args) needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { CliError } {
     if a.pos.is_empty() { fail .Usage { msg: "add needs a magnet link, hash, URL or .torrent file" } }
     let opts: Vec<(str, str)> = []
     if a.opt("save-path") is .Some(p) { opts.push(("savepath", p)) }
@@ -150,104 +282,104 @@ priv fn cmd_add(a: Args) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.S
     if a.flag("first-last") { opts.push(("firstLastPiecePrio", "true")) }
     if a.flag("skip-check") { opts.push(("skip_checking", "true")) }
     for src in a.pos {
-        if src.starts_with("magnet:") || src.len() == 40 {
+        if src.starts_with("magnet:") || src.starts_with("http://") || src.starts_with("https://") || (src.len() == 40 && (try metainfo.unhex(src)).is_ok()) {
             let f = opts.clone()
             f.push(("urls", src.clone()))
-            let _ = call(a, "torrents/add", f)?
+            let _ = r.call("torrents/add", f)?
         } else {
-            let data: Vec<u8> = if src.starts_with("http://") || src.starts_with("https://") {
-                let resp = http.Client.execute(http.ClientRequest.get(src).with_max_response_bytes(32 * 1024 * 1024)) catch { e => fail .Usage { msg: "fetch $src: $e" } }
-                resp.body.clone()
-            } else { std.sys.Fs.read(src) catch { e => fail .Usage { msg: "read $src: ${e.kind}" } } }
+            let data = std.sys.Fs.read(src) catch { e => fail .Usage { msg: "read $src: ${e.kind}" } }
             // send the .torrent as the body; options go in the query string
-            let url = "${base_url(a)}/api/v2/torrents/add?${form_body(opts)}"
-            let req = http.ClientRequest.post(url).with_bytes_body(move data).with_header("content-type", "application/x-bittorrent") catch { _ => fail .Usage { msg: "bad header" } }
-            let resp = http.Client.execute(req) catch { e => fail .Remote { msg: "cannot reach the daemon: $e" } }
-            if resp.status != 200 { fail .Remote { msg: std.text.from_utf8_slice(resp.body) ?? "add failed" } }
+            let qs = form_body(opts)
+            let path = if qs.is_empty() { "torrents/add" } else { "torrents/add?$qs" }
+            let _ = r.post_raw(path, "application/x-bittorrent", data)?
         }
         print("added $src\n")
     }
 }
 
-priv fn simple(a: Args, path: str, extra: Vec<(str, str)>) needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
-    let f: Vec<(str, str)> = [("hashes", hashes(a)?)]
+priv fn simple(mut r: Remote, a: Args, path: str, extra: Vec<(str, str)>) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let f: Vec<(str, str)> = [("hashes", hashes(mut r, a)?)]
     for e in extra { f.push(e.clone()) }
-    let _ = call(a, path, f)?
+    let _ = r.call(path, f)?
     print("ok\n")
 }
 
-priv fn cmd_files(a: Args) needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
-    let body = call_text(a, "torrents/files", [("hash", first_hash(a)?)])?
-    let fs = std.json.decode<Vec<engine.FileView>>(body) catch { _ => fail .Remote { msg: "unexpected reply" } }
+priv fn cmd_files(mut r: Remote, a: Args) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let body = r.call_text("torrents/files", [("hash", first_hash(mut r, a)?)])?
+    let fs = std.json.decode<Vec<engine.FileView>>(body) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply" } }
     let o = "IDX  PRIO  DONE    SIZE       NAME\n"
     for f in fs { o.push("${pad("${f.index}", 5)}${pad("${f.priority}", 6)}${pad(pct(f.progress), 8)}${pad(human_bytes(f.size), 11)}${f.name}\n") }
     print(o)
 }
 
-priv fn cmd_trackers(a: Args) needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
-    let body = call_text(a, "torrents/trackers", [("hash", first_hash(a)?)])?
-    let ts = std.json.decode<Vec<engine.TrackerView>>(body) catch { _ => fail .Remote { msg: "unexpected reply" } }
+priv fn cmd_trackers(mut r: Remote, a: Args) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let body = r.call_text("torrents/trackers", [("hash", first_hash(mut r, a)?)])?
+    let ts = std.json.decode<Vec<engine.TrackerView>>(body) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply" } }
     let names: Vec<str> = ["disabled", "not contacted", "working", "updating", "not working"]
     let o = ""
     for t in ts { o.push("[${t.tier}] ${pad(names.get_cloned(t.status) ?? "?", 14)} seeds ${t.num_seeds} leechers ${t.num_leeches} peers ${t.num_peers}  ${t.url} ${t.msg}\n") }
     print(o)
 }
 
-priv fn cmd_peers(a: Args) needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
-    let body = call_text(a, "torrents/peers", [("hash", first_hash(a)?)])?
-    let ps = std.json.decode<Vec<engine.PeerView>>(body) catch { _ => fail .Remote { msg: "unexpected reply" } }
+priv fn cmd_peers(mut r: Remote, a: Args) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let body = r.call_text("torrents/peers", [("hash", first_hash(mut r, a)?)])?
+    let ps = std.json.decode<Vec<engine.PeerView>>(body) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply" } }
     let o = "${pad("ADDRESS", 22)}${pad("CLIENT", 24)}${pad("DONE", 8)}${pad("DOWN/s", 11)}${pad("UP/s", 11)}FLAGS\n"
     for p in ps { o.push("${pad("${p.ip}:${p.port}", 22)}${pad(p.client, 24)}${pad(pct(p.progress), 8)}${pad(human_bytes(p.dl_speed), 11)}${pad(human_bytes(p.up_speed), 11)}${p.flags}\n") }
     print(o)
 }
 
-priv fn cmd_status(a: Args) needs { http.Client, std.sys.Env, std.sys.Stdio } fails { CliError } {
-    let body = call_text(a, "transfer/info", [])?
-    let t = std.json.decode<engine.TransferView>(body) catch { _ => fail .Remote { msg: "unexpected reply" } }
+priv fn cmd_status(mut r: Remote) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let body = r.call_text("transfer/info", [])?
+    let t = std.json.decode<engine.TransferView>(body) catch { std.json.Bad { .. } => fail .Remote { msg: "unexpected reply" } }
     print("down ${human_bytes(t.dl_info_speed)}/s (${human_bytes(t.dl_info_data)} total)  up ${human_bytes(t.up_info_speed)}/s (${human_bytes(t.up_info_data)} total)\nlimits down ${t.dl_rate_limit} up ${t.up_rate_limit}  alt speed ${t.use_alt_speed_limits}  DHT nodes ${t.dht_nodes}  peers ${t.total_peers}  ${t.connection_status}\n")
 }
 
 pub fn cmd_remote(a: Args) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let r = Remote.from_args(a)
     let c = a.cmd
-    if c == "add" { return cmd_add(a)? }
-    if c == "list" || c == "ls" { return cmd_list(a)? }
-    if c == "status" || c == "stats" { return cmd_status(a)? }
-    if c == "log" { print(call_text(a, "log/main", [])?); print("\n"); return }
-    if c == "pause" || c == "stop" { return simple(a, "torrents/stop", [])? }
-    if c == "resume" || c == "start" { return simple(a, "torrents/start", [])? }
-    if c == "recheck" { return simple(a, "torrents/recheck", [])? }
-    if c == "reannounce" { return simple(a, "torrents/reannounce", [])? }
-    if c == "remove" || c == "rm" || c == "delete" { return simple(a, "torrents/delete", [("deleteFiles", if a.flag("delete-files") { "true" } else { "false" })])? }
-    if c == "sequential" { return simple(a, "torrents/toggleSequentialDownload", [])? }
-    if c == "first-last" { return simple(a, "torrents/toggleFirstLastPiecePrio", [])? }
-    if c == "force-start" { return simple(a, "torrents/setForceStart", [("value", if a.flag("off") { "false" } else { "true" })])? }
+    if c == "add" { return cmd_add(mut r, a)? }
+    if c == "list" || c == "ls" { return cmd_list(mut r, a)? }
+    if c == "status" || c == "stats" { return cmd_status(mut r)? }
+    if c == "log" { print(r.call_text("log/main", [])?); print("\n"); return }
+    if c == "pause" || c == "stop" { return simple(mut r, a, "torrents/stop", [])? }
+    if c == "resume" || c == "start" { return simple(mut r, a, "torrents/start", [])? }
+    if c == "recheck" { return simple(mut r, a, "torrents/recheck", [])? }
+    if c == "reannounce" { return simple(mut r, a, "torrents/reannounce", [])? }
+    if c == "remove" || c == "rm" || c == "delete" { return simple(mut r, a, "torrents/delete", [("deleteFiles", if a.flag("delete-files") { "true" } else { "false" })])? }
+    if c == "sequential" { return simple(mut r, a, "torrents/toggleSequentialDownload", [])? }
+    if c == "first-last" { return simple(mut r, a, "torrents/toggleFirstLastPiecePrio", [])? }
+    if c == "force-start" { return simple(mut r, a, "torrents/setForceStart", [("value", if a.flag("off") { "false" } else { "true" })])? }
     if c == "limit" {
-        if a.opt("dl") is .Some(d) { simple(a, "torrents/setDownloadLimit", [("limit", d)])? }
-        if a.opt("up") is .Some(u) { simple(a, "torrents/setUploadLimit", [("limit", u)])? }
-        return
-    }
-    if c == "share-limit" { return simple(a, "torrents/setShareLimits", [("ratioLimit", a.opt("ratio") ?? "-2"), ("seedingTimeLimit", a.opt("minutes") ?? "-2")])? }
-    if c == "global-limit" {
-        if a.opt("dl") is .Some(d) { let _ = call(a, "transfer/setDownloadLimit", [("limit", d)])? }
-        if a.opt("up") is .Some(u) { let _ = call(a, "transfer/setUploadLimit", [("limit", u)])? }
+        if a.opt("dl").is_none() && a.opt("up").is_none() { return }
+        let hs = hashes(mut r, a)?
+        if a.opt("dl") is .Some(d) { let _ = r.call("torrents/setDownloadLimit", [("hashes", hs.clone()), ("limit", d)])? }
+        if a.opt("up") is .Some(u) { let _ = r.call("torrents/setUploadLimit", [("hashes", hs.clone()), ("limit", u)])? }
         print("ok\n")
         return
     }
-    if c == "alt-speed" { let _ = call(a, "transfer/toggleSpeedLimitsMode", [])?; print("toggled\n"); return }
+    if c == "share-limit" { return simple(mut r, a, "torrents/setShareLimits", [("ratioLimit", a.opt("ratio") ?? "-2"), ("seedingTimeLimit", a.opt("minutes") ?? "-2")])? }
+    if c == "global-limit" {
+        if a.opt("dl") is .Some(d) { let _ = r.call("transfer/setDownloadLimit", [("limit", d)])? }
+        if a.opt("up") is .Some(u) { let _ = r.call("transfer/setUploadLimit", [("limit", u)])? }
+        print("ok\n")
+        return
+    }
+    if c == "alt-speed" { let _ = r.call("transfer/toggleSpeedLimitsMode", [])?; print("toggled\n"); return }
     if c == "queue" {
         if a.pos.len() < 2 { fail .Usage { msg: "queue <top|bottom|up|down> <hash>..." } }
         let how = a.pos[0]
         let path = if how == "top" { "torrents/topPrio" } else if how == "bottom" { "torrents/bottomPrio" } else if how == "up" { "torrents/increasePrio" } else { "torrents/decreasePrio" }
         let rest = Args { cmd: c.clone(), pos: a.pos.slice(1, a.pos.len()), opts: a.opts.clone(), flags: a.flags.clone() }
-        return simple(rest, path, [])?
+        return simple(mut r, rest, path, [])?
     }
-    if c == "files" { return cmd_files(a)? }
-    if c == "prio" { return simple(a, "torrents/filePrio", [("id", (a.opt("files") ?? "").replace(",", "|")), ("priority", a.opt("prio") ?? "1")])? }
-    if c == "trackers" { return cmd_trackers(a)? }
-    if c == "peers" { return cmd_peers(a)? }
+    if c == "files" { return cmd_files(mut r, a)? }
+    if c == "prio" { return simple(mut r, a, "torrents/filePrio", [("id", (a.opt("files") ?? "").replace(",", "|")), ("priority", a.opt("prio") ?? "1")])? }
+    if c == "trackers" { return cmd_trackers(mut r, a)? }
+    if c == "peers" { return cmd_peers(mut r, a)? }
     if c == "add-tracker" || c == "remove-tracker" || c == "add-peer" || c == "category" || c == "tag" || c == "untag" || c == "move" || c == "rename" {
         if a.pos.len() < 2 { fail .Usage { msg: "$c <hash> <value>..." } }
-        let h = expand(a, a.pos[0])?
+        let h = expand(mut r, a.pos[0])?
         let rest = a.pos.slice(1, a.pos.len())
         let pair: (str, str, str) = if c == "add-tracker" { ("torrents/addTrackers", "urls", std.text.join(rest, "\n")) }
             else if c == "remove-tracker" { ("torrents/removeTrackers", "urls", std.text.join(rest, "|")) }
@@ -257,32 +389,27 @@ pub fn cmd_remote(a: Args) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys
             else if c == "untag" { ("torrents/removeTags", "tags", rest[0].clone()) }
             else if c == "move" { ("torrents/setLocation", "location", rest[0].clone()) }
             else { ("torrents/rename", "name", std.text.join(rest, " ")) }
-        let _ = call(a, pair.0, [("hashes", h.clone()), ("hash", move h), (pair.1, pair.2)])?
+        let _ = r.call(pair.0, [("hashes", h.clone()), ("hash", move h), (pair.1, pair.2)])?
         print("ok\n")
         return
     }
-    if c == "categories" { print(call_text(a, "torrents/categories", [])?); print("\n"); return }
-    if c == "tags" { print(call_text(a, "torrents/tags", [])?); print("\n"); return }
+    if c == "categories" { print(r.call_text("torrents/categories", [])?); print("\n"); return }
+    if c == "tags" { print(r.call_text("torrents/tags", [])?); print("\n"); return }
     if c == "create-category" {
         if a.pos.is_empty() { fail .Usage { msg: "create-category <name>" } }
-        let _ = call(a, "torrents/createCategory", [("category", a.pos[0].clone()), ("savePath", a.opt("save-path") ?? "")])?
+        let _ = r.call("torrents/createCategory", [("category", a.pos[0].clone()), ("savePath", a.opt("save-path") ?? "")])?
         print("ok\n")
         return
     }
-    if c == "prefs" { print(std.json.format_pretty(call_text(a, "app/preferences", [])?) ?? ""); print("\n"); return }
+    if c == "prefs" { print(std.json.format_pretty(r.call_text("app/preferences", [])?) ?? ""); print("\n"); return }
     if c == "set-pref" {
-        let parts: Vec<str> = []
-        for kv in a.pos {
-            let eq = kv.find("=") catch { NotFound { .. } => fail .Usage { msg: "set-pref key=value" } }
-            let k = kv[0..eq].clone()
-            let v = kv[eq + 1..kv.len()].clone()
-            let is_lit = v == "true" || v == "false" || (try std.num.parse_f64(v)).is_ok()
-            parts.push(if is_lit { "${std.json.encode(k)}:$v" } else { "${std.json.encode(k)}:${std.json.encode(v)}" })
-        }
-        let _ = call(a, "app/setPreferences", [("json", "{${std.text.join(parts, ",")}}")])?
+        if a.pos.is_empty() { fail .Usage { msg: "set-pref key=value..." } }
+        let cur = r.call_text("app/preferences", [])?
+        let payload = build_prefs_json(cur, a.pos)?
+        let _ = r.call("app/setPreferences", [("json", move payload)])?
         print("ok\n")
         return
     }
-    if c == "shutdown" { let _ = call(a, "app/shutdown", [])?; print("daemon stopping\n"); return }
+    if c == "shutdown" { let _ = r.call("app/shutdown", [])?; print("daemon stopping\n"); return }
     fail .Usage { msg: "unknown command `$c` (try `plasmin help`)" }
 }

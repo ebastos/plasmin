@@ -79,12 +79,17 @@ priv fn reporter(move s: std.sync.Shared<std.sync.Mutex<engine.Session>>, quiet:
 }
 
 /// Loads a torrent source: magnet URI, local .torrent path, or http(s) URL.
-pub fn source_params(src: str) -> engine.AddParams needs { std.sys.Fs, http.Client } fails { CliError } {
+pub fn source_params(src: str) -> engine.AddParams needs { std.sys.Fs, http.Client, std.sys.Process } fails { CliError } {
     if src.starts_with("magnet:") { return engine.AddParams { magnet: src.clone() } }
     if src.len() == 40 && (try metainfo.unhex(src)).is_ok() { return engine.AddParams { magnet: "magnet:?xt=urn:btih:$src" } }
     if src.starts_with("http://") || src.starts_with("https://") {
-        let resp = http.Client.execute(http.ClientRequest.get(src).with_max_response_bytes(32 * 1024 * 1024)) catch { e => fail .Usage { msg: "fetch $src: $e" } }
-        return engine.AddParams { torrent: resp.body.clone() }
+        let native = try http.Client.execute(http.ClientRequest.get(src).with_max_response_bytes(32 * 1024 * 1024))
+        let data: Vec<u8> = match native {
+            .Ok(resp) if resp.status == 200 => resp.body.clone(),
+            .Ok(_) => tracker.curl_get(src) catch { e => fail .Usage { msg: "fetch $src: $e" } },
+            .Err(_) => tracker.curl_get(src) catch { e => fail .Usage { msg: "fetch $src: $e" } },
+        }
+        return engine.AddParams { torrent: move data }
     }
     let data = std.sys.Fs.read(src) catch { e => fail .Usage { msg: "read $src: ${e.kind}" } }
     engine.AddParams { torrent: move data }
