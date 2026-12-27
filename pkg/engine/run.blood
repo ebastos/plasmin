@@ -102,14 +102,113 @@ pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, n: u64) 
     let tx: u32 = (now_ns() % 1_000_000).to_u32() * 16 + n.to_u32()
     while !is_shutdown(s) {
         let now = now_ns()
-        let job = std.sync.Shared.with_mutex(s, { mut st => claim_announce(mut st, now) })
-        let .Some(j) = move job else { sleep_ms(500); continue }
+        let job = std.sync.Shared.with_mutex(s, { mut st => claim_announce(mut st, now, false) })
+        let .Some(j) = move job else { sleep_ms(250); continue }
         tx += 2
         let event = j.3.event
         let r = try tracker.announce(j.2, j.3, tx)
         let done = now_ns()
         std.sync.Shared.with_mutex(s, { mut st => finish_announce(mut st, j.0, j.1, done, event, move r) })
     }
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// UDP announces that may be in flight at once.
+pub const UDP_ANNOUNCES: u64 = 64
+/// A tracker's address is looked up again after ten minutes, or two if the lookup failed.
+priv const DNS_KEEP_NS: u64 = 600_000_000_000
+priv const DNS_RETRY_NS: u64 = 120_000_000_000
+
+priv struct UdpJob { tid: u64, k: u64, event: tracker.Event, x: tracker.UdpAnnounce }
+
+/// All UDP tracker announces, on one socket. Each is a short exchange of datagrams matched
+/// by transaction id, so they run side by side and a silent tracker costs only its own time.
+pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let bound = try std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 })
+    let fd = match move bound {
+        .Ok(f) => move f,
+        .Err(_) => {
+            std.sync.Shared.with_mutex(s, { mut st => st.push_log("trackers: cannot open a UDP socket; UDP trackers are off") })
+            std.sync.Shared.release_mutex(move s)
+            return
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let jobs: Vec<UdpJob> = []
+    // tracker address -> (connection id, when it was given)
+    let conns: Map<std.sys.SocketAddr, (u64, u64)> = Map.new()
+    // "host:port" -> (address if the lookup worked, when it was made)
+    let hosts: Map<str, (Option<std.sys.SocketAddr>, u64)> = Map.new()
+    let tx: u32 = (now_ns() % 1_000_000_007).to_u32()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while !is_shutdown(s) {
+        let now = now_ns()
+        let done: Vec<(u64, u64, tracker.Event, Result<tracker.Reply, tracker.Error>)> = []
+        // one new announce per turn: looking a name up can block, and the others must go on
+        let job: Option<(u64, u64, str, tracker.Announce)> = if jobs.len() < UDP_ANNOUNCES { std.sync.Shared.with_mutex(s, { mut st => claim_announce(mut st, now, true) }) } else { .None }
+        let took = job.is_some()
+        if job is .Some(j) {
+            let known = hosts.lookup(j.2)
+            let usable = if known is .Some(h) { now < h.1 + (if h.0.is_some() { DNS_KEEP_NS } else { DNS_RETRY_NS }) } else { false }
+            let addr: Option<std.sys.SocketAddr> = if usable { if known is .Some(h) { h.0 } else { .None } } else {
+                let found: Option<std.sys.SocketAddr> = try { let hp = tracker.host_port(j.2, 80)?; tracker.resolve(hp.0, hp.1)? }
+                hosts.insert(j.2.clone(), (found, now))
+                found
+            }
+            match addr {
+                .None => done.push((j.0, j.1, j.3.event, .Err(.Network { detail: "cannot resolve the tracker's address" }))),
+                .Some(to) => {
+                    let have: Option<u64> = if conns.lookup(to) is .Some(c) { if now < c.1 + tracker.UDP_CONN_TTL_NS { .Some(c.0) } else { .None } } else { .None }
+                    let x = tracker.UdpAnnounce { tag: j.0, to, a: j.3.clone() }
+                    tx = tx.wrapping_add(1)
+                    let pkt = x.start(have, tx, now)
+                    let _ = try std.sys.Net.send_to(fd, to, pkt)
+                    jobs.push(UdpJob { tid: j.0, k: j.1, event: j.3.event, x: move x })
+                }
+            }
+        }
+        // answers
+        let got: u64 = 0
+        while got < 64 {
+            buf.clear()
+            let r = try std.sys.Net.recv_from(fd, mut buf, 4096)
+            let .Ok(info) = r else { break }
+            if buf.len() == 0 { break }
+            got += 1
+            let .Some(id) = tracker.udp_tx_of(buf.view_of()) else { continue }
+            let .Some(ji) = jobs.find_index({ j => j.x.tx == id && j.x.to == info.addr }) else { continue }
+            tx = tx.wrapping_add(1)
+            let connecting = jobs[ji].x.stage == 0
+            let step = jobs[ji].x.on_packet(buf.view_of(), tx, now)
+            // a connection id just given can serve other announces to this tracker for a while
+            if connecting && jobs[ji].x.stage == 1 { conns.insert(info.addr, (jobs[ji].x.conn, now)) }
+            match move step {
+                .Wait => {}
+                .Send { pkt } => { let _ = try std.sys.Net.send_to(fd, info.addr, pkt) }
+                .Done { reply } => { done.push((jobs[ji].tid, jobs[ji].k, jobs[ji].event, .Ok(move reply))); let _ = try jobs.remove(ji) }
+                .Failed { why } => { done.push((jobs[ji].tid, jobs[ji].k, jobs[ji].event, .Err(move why))); let _ = try jobs.remove(ji) }
+            }
+        }
+        // silences: try again, or give up
+        let live: Vec<UdpJob> = []
+        for j in move jobs {
+            let job = move j
+            tx = tx.wrapping_add(1)
+            match job.x.tick(tx, now) {
+                .Wait => live.push(move job),
+                .Send { pkt } => { let _ = try std.sys.Net.send_to(fd, job.x.to, pkt); live.push(move job) }
+                .Done { .. } => {}
+                .Failed { why } => done.push((job.tid, job.k, job.event, .Err(move why))),
+            }
+        }
+        jobs = move live
+        if !done.is_empty() {
+            let at = now_ns()
+            std.sync.Shared.with_mutex(s, { mut st => for d in move done { finish_announce(mut st, d.0, d.1, at, d.2, d.3) } })
+        }
+        if got == 0 && !took { sleep_ms(if jobs.is_empty() { 250 } else { 20 }) }
+    }
+    std.sys.Net.close_quiet(move fd)
     std.sync.Shared.release_mutex(move s)
 }
 
@@ -259,6 +358,7 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs 
         tasks.push_linear(fork { url_worker(move s.share()) })
         tasks.push_linear(fork { dht_worker(move s.share()) })
         for i in 0..opts.tracker_workers { tasks.push_linear(fork { tracker_worker(move s.share(), i) }) }
+        tasks.push_linear(fork { udp_tracker_worker(move s.share()) })
         for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share(), move files.share(), move disk.share()) }) }
         for _ in 0..opts.incoming_workers { tasks.push_linear(fork { incoming_worker(move s.share(), move files.share(), move disk.share(), listener) }) }
         std.Vec.drain_with(move tasks, { move t => t.join_ok() })

@@ -36,3 +36,78 @@ test "distance" {
     let b: Vec<u8> = Vec.filled(20, 2)
     assert closer(t, a, b) == .Less
 }
+
+priv fn node(n: u8) -> Node {
+    Node { id: Vec.filled(20, n), addr: .V4 { ip: std.sys.Ipv4Addr { addr: 0x0a000000 + n.to_u32() }, port: 6881 }, seen_ns: 1 }
+}
+
+priv fn tx_of(pkt: [u8]) -> Vec<u8> {
+    let m = decode(pkt) ?? Msg.Error { t: [], code: 0 }
+    if m is .Query { t, .. } { t.clone() } else { [] }
+}
+
+test "a search hands over peers as they arrive and ends when nobody nearer is left" {
+    let d = Dht { id: Vec.filled(20, 200), secret: [1] }
+    for n in [10u8, 20, 30] { d.add_node(node(n)) }
+    let ih: Vec<u8> = Vec.filled(20, 0)
+    let s = Search.new(d, 7, ih, 100)
+    let qs = s.next_queries(mut d, 100)
+    assert qs.len() == 3
+    assert s.pending.len() == 3 && !s.done
+    // nearest first
+    assert qs[0].0 == node(10).addr
+    // asking again sends nothing new while the answers are out
+    assert s.next_queries(mut d, 200).is_empty()
+    let peer: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 5000 }
+    // the right transaction from the wrong address is not ours
+    assert !s.on_response(mut d, node(20).addr, tx_of(qs[0].1), node(10).id, [], [peer], [9], 300)
+    assert s.peers.is_empty()
+    // an answer with a peer and a nearer node
+    assert s.on_response(mut d, node(10).addr, tx_of(qs[0].1), node(10).id, [node(5)], [peer], [9], 300)
+    assert s.fresh.len() == 1 && s.peers.len() == 1 && s.tokens.len() == 1
+    let more = s.next_queries(mut d, 400)
+    assert more.len() == 1 && more[0].0 == node(5).addr
+    // the same peer again is not new
+    let taken = std.mem.take(mut s.fresh)
+    assert taken.len() == 1
+    assert s.on_response(mut d, node(5).addr, tx_of(more[0].1), node(5).id, [], [peer], [], 500)
+    assert s.fresh.is_empty()
+    assert s.on_response(mut d, node(20).addr, tx_of(qs[1].1), node(20).id, [], [], [], 500)
+    assert !s.done
+    // the last query is never answered: it times out and the search is over
+    assert s.next_queries(mut d, 600).is_empty()
+    assert !s.done
+    assert s.next_queries(mut d, 100 + QUERY_TIMEOUT_NS + 1).is_empty()
+    assert s.done
+    // announces go to the nodes that gave a token
+    let ann = s.announces(mut d, 6881)
+    assert ann.len() == 1 && ann[0].0 == node(10).addr
+    assert s.announces(mut d, 0).is_empty()
+}
+
+test "a search keeps to ALPHA queries at once and skips nodes that cannot be nearer" {
+    let d = Dht { id: Vec.filled(20, 200), secret: [1] }
+    for n in 1..20 { d.add_node(node(n.to_u8())) }
+    let ih: Vec<u8> = Vec.filled(20, 0)
+    let s = Search.new(d, 1, ih, 0)
+    let qs = s.next_queries(mut d, 0)
+    assert qs.len() == ALPHA
+    // the eight nearest answer, each naming a node that is farther away than all of them
+    for k in 0..ALPHA {
+        let n = node((k + 1).to_u8())
+        assert s.on_response(mut d, n.addr, tx_of(qs[k].1), n.id, [node((100 + k).to_u8())], [], [], 10)
+    }
+    // nothing nearer than the eighth answer is left, so the rest are not asked
+    assert s.next_queries(mut d, 20).is_empty()
+    assert s.done
+}
+
+test "a search stops at its time budget" {
+    let d = Dht { id: Vec.filled(20, 200), secret: [1] }
+    d.add_node(node(3))
+    let ih: Vec<u8> = Vec.filled(20, 0)
+    let s = Search.new(d, 1, ih, 50)
+    assert s.next_queries(mut d, 50).len() == 1
+    assert s.next_queries(mut d, 50 + SEARCH_BUDGET_NS).is_empty()
+    assert s.done
+}

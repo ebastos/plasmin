@@ -38,3 +38,80 @@ test "host port" {
     assert parse_ipv4("1.2.3.4") is .Some(_)
     assert parse_ipv4("1.2.3") is .None
 }
+
+priv fn be32(v: u32) -> Vec<u8> { [(v >> 24).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()] }
+
+priv fn udp_job() -> UdpAnnounce {
+    UdpAnnounce { tag: 1, to: .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020304 }, port: 1337 }, a: Announce { info_hash: Vec.filled(20, 1), peer_id: Vec.filled(20, 2), port: 6881 } }
+}
+
+priv fn connect_reply(tx: u32, conn: u8) -> Vec<u8> {
+    let d: Vec<u8> = be32(0)
+    d.append_cloned(be32(tx))
+    d.append_cloned(Vec.filled(8, conn))
+    move d
+}
+
+priv fn announce_reply(tx: u32) -> Vec<u8> {
+    let d: Vec<u8> = be32(1)
+    d.append_cloned(be32(tx))
+    d.append_cloned(be32(1800))
+    d.append_cloned(be32(3))
+    d.append_cloned(be32(5))
+    d.append_cloned([10, 0, 0, 1, 0x1a, 0xe1])
+    move d
+}
+
+test "udp announce: connect, then announce, then the peers" {
+    let u = udp_job()
+    let first = u.start(.None, 100, 1000)
+    assert first == udp_connect_packet(100)
+    assert udp_tx_of(connect_reply(100, 7)) == .Some(100)
+    assert udp_tx_of([1, 2, 3]) == .None
+    assert u.tick(101, 1000 + UDP_WAIT_NS - 1) is .Wait
+    let step = u.on_packet(connect_reply(100, 7), 102, 2000)
+    let .Send { pkt } = step else { assert false; return }
+    assert u.stage == 1 && u.tx == 102
+    assert pkt == udp_announce_packet(u.conn, 102, u.a)
+    let fin = u.on_packet(announce_reply(102), 103, 3000)
+    let .Done { reply } = fin else { assert false; return }
+    assert reply.seeders == 5 && reply.leechers == 3 && reply.peers.len() == 1
+}
+
+test "udp announce: a silent tracker is tried twice and then given up" {
+    let u = udp_job()
+    let _ = u.start(.None, 100, 0)
+    assert u.tick(101, UDP_WAIT_NS - 1) is .Wait
+    let again = u.tick(101, UDP_WAIT_NS)
+    let .Send { pkt } = again else { assert false; return }
+    assert pkt == udp_connect_packet(100)
+    // the second try waits twice as long
+    assert u.tick(102, UDP_WAIT_NS * 2) is .Wait
+    let last = u.tick(102, UDP_WAIT_NS * 3)
+    let .Failed { why } = last else { assert false; return }
+    assert why == .Timeout
+}
+
+test "udp announce: a kept connection id skips the connect step, and a stale one starts over" {
+    let u = udp_job()
+    let first = u.start(.Some(0x0707070707070707), 100, 0)
+    assert u.stage == 1 && u.reused
+    assert first == udp_announce_packet(0x0707070707070707, 100, u.a)
+    // no answer: do not wait out the tries on an id that may be dead, connect afresh
+    let step = u.tick(200, UDP_WAIT_NS)
+    let .Send { pkt } = step else { assert false; return }
+    assert pkt == udp_connect_packet(200)
+    assert u.stage == 0 && !u.reused && u.tries == 0
+}
+
+test "udp announce: a tracker error is reported with its text" {
+    let u = udp_job()
+    let _ = u.start(.None, 100, 0)
+    let _ = u.on_packet(connect_reply(100, 7), 101, 10)
+    let d: Vec<u8> = be32(3)
+    d.append_cloned(be32(101))
+    d.append_cloned(std.bytes.of_str("torrent not registered"))
+    let step = u.on_packet(d, 102, 20)
+    let .Failed { why } = step else { assert false; return }
+    assert why == .Failure { reason: "torrent not registered" }
+}

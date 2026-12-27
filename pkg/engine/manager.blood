@@ -115,7 +115,9 @@ priv fn queue(mut st: Session) {
 }
 
 /// Picks a tracker announce that is due. Returns (torrent id, url, announce, tier index).
-pub fn claim_announce(mut st: Session, now: u64) -> Option<(u64, u64, str, tracker.Announce)> {
+/// The next announce that is due: (torrent id, tracker index, URL, what to say). `udp` picks
+/// between UDP trackers, which share one socket, and the rest, which get a worker each.
+pub fn claim_announce(mut st: Session, now: u64, udp: bool) -> Option<(u64, u64, str, tracker.Announce)> {
     let port = st.settings.listen_port
     let pid = st.peer_id.clone()
     for t in mut st.torrents {
@@ -128,6 +130,7 @@ pub fn claim_announce(mut st: Session, now: u64) -> Option<(u64, u64, str, track
         let finished = t.is_finished()
         for k in 0..t.trackers.len() {
             if t.trackers[k].busy || t.trackers[k].next_ns > now { continue }
+            if t.trackers[k].url.starts_with("udp://") != udp { continue }
             let sent = t.trackers[k].started_sent
             if stopping && !sent { continue }
             let event: tracker.Event = if stopping { .Stopped } else if !sent { .Started } else { .None }

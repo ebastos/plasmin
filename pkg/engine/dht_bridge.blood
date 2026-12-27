@@ -12,22 +12,24 @@ priv fn due_lookup(mut st: Session, now: u64) -> Option<(u64, Vec<u8>)> {
     .None
 }
 
-priv fn deliver(mut st: Session, tid: u64, peers: Vec<std.sys.SocketAddr>, now: u64, nodes: u64) {
-    st.dht_nodes = nodes
+/// Hands newly found peers to their torrent. `done` closes the lookup: the next one is
+/// scheduled by how many peers it found in all (`total`).
+priv fn deliver(mut st: Session, tid: u64, peers: Vec<std.sys.SocketAddr>, done: bool, total: u64, now: u64) {
     let .Some(ti) = st.find_id(tid) else { return }
-    let fresh: u64 = 0
     for a in peers {
         if !st.torrents[ti].known.contains(a) {
             st.torrents[ti].known.insert(a)
             st.torrents[ti].candidates.push(a)
-            fresh += 1
         }
     }
+    if !done { return }
     // an empty answer usually means a thin routing table: retry soon
-    let wait: u64 = if peers.is_empty() { 20 } else if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
+    let wait: u64 = if total == 0 { 20 } else if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
     st.torrents[ti].dht_next_ns = now + wait * 1_000_000_000
-    let _ = fresh
 }
+
+/// Lookups that run side by side on the one DHT socket.
+pub const DHT_SEARCHES: u64 = 4
 
 pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     let cfg = std.sync.Shared.with_mutex(s, { st => (st.settings.listen_port, st.settings.dht) })
@@ -46,11 +48,12 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let last_boot: u64 = 0
     let started = std.sys.Clock.now()
+    let searches: Vec<dht.Search> = []
     loop {
         let flags = std.sync.Shared.with_mutex(s, { st => (st.shutdown, st.settings.dht) })
         if flags.0 { break }
         // switched off: stay quiet, but notice if the preference is turned back on
-        if !flags.1 { std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 }); continue }
+        if !flags.1 { searches.clear(); std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 }); continue }
         let now = std.sys.Clock.now()
         if d.nodes.len() < 30 && now - last_boot > 20_000_000_000 {
             dht.bootstrap(mut d, fd)
@@ -59,17 +62,25 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
         // wait for the routing table to warm up before looking anything up,
         // otherwise every startup lookup runs against zero nodes and finds nothing
         let warm = d.nodes.len() >= 16 || (d.nodes.len() >= 1 && now - started > 30_000_000_000)
-        let job: Option<(u64, Vec<u8>)> = if warm { std.sync.Shared.with_mutex(s, { mut st => due_lookup(mut st, now) }) } else { .None }
-        if job is .Some(j) {
-            let r = dht.lookup(mut d, fd, j.1, 12000, cfg.0)
-            let n = d.nodes.len()
-            let done = std.sys.Clock.now()
-            std.sync.Shared.with_mutex(s, { mut st => deliver(mut st, j.0, r.peers.clone(), done, n) })
-        } else {
-            dht.serve(mut d, fd, 1000)
-            let n = d.nodes.len()
-            std.sync.Shared.with_mutex(s, { mut st => st.dht_nodes = n })
+        if warm && searches.len() < DHT_SEARCHES {
+            let job: Option<(u64, Vec<u8>)> = std.sync.Shared.with_mutex(s, { mut st => due_lookup(mut st, now) })
+            if job is .Some(j) { searches.push(dht.Search.new(d, j.0, j.1, now)) }
         }
+        // short turns: found peers reach their torrent at once, and shutdown is noticed quickly
+        dht.pump(mut d, fd, mut searches, if searches.is_empty() { 250 } else { 100 })
+        let found: Vec<(u64, Vec<std.sys.SocketAddr>, bool, u64)> = []
+        for sr in mut searches {
+            if sr.fresh.is_empty() && !sr.done { continue }
+            if sr.done { for q in sr.announces(mut d, cfg.0) { let _ = try std.sys.Net.send_to(fd, q.0, q.1) } }
+            found.push((sr.tag, std.mem.take(mut sr.fresh), sr.done, sr.peers.len()))
+        }
+        searches.retain { sr => !sr.done }
+        let n = d.nodes.len()
+        let at = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(s, { mut st =>
+            st.dht_nodes = n
+            for f in found { deliver(mut st, f.0, f.1.clone(), f.2, f.3, at) }
+        })
     }
     std.sys.Net.close_quiet(move fd)
     std.sync.Shared.release_mutex(move s)

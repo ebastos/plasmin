@@ -115,102 +115,174 @@ pub fn bootstrap(mut d: Dht, fd: std.os.Fd) needs { std.sys.Net, std.sys.Dns, st
     }
 }
 
-pub struct Lookup {
+/// How many get_peers queries one search keeps in flight.
+pub const ALPHA: u64 = 8
+/// A query with no answer after this long is given up on.
+pub const QUERY_TIMEOUT_NS: u64 = 2_000_000_000
+/// A search stops after this long even if closer nodes are still turning up.
+pub const SEARCH_BUDGET_NS: u64 = 12_000_000_000
+
+pub struct Pending { pub tx: Vec<u8>, pub node: Node, pub sent_ns: u64 }
+
+/// One iterative get_peers lookup, advanced a step at a time so that several can share the
+/// socket and nothing waits for a whole lookup: peers are handed over as they arrive.
+pub struct Search {
+    /// The caller's name for this search (the torrent id).
+    pub tag: u64,
+    pub ih: Vec<u8>,
+    pub started_ns: u64,
+    pub queried: Set<std.sys.SocketAddr> = Set.new(),
+    pub pending: Vec<Pending> = [],
+    pub cands: Vec<Node> = [],
+    /// Ids of the closest nodes that answered, nearest first, at most K.
+    pub replied: Vec<Vec<u8>> = [],
+    /// Every peer found so far.
     pub peers: Vec<std.sys.SocketAddr> = [],
+    /// Peers found since the caller last took them.
+    pub fresh: Vec<std.sys.SocketAddr> = [],
     pub tokens: Vec<(Node, Vec<u8>)> = [],
+    pub done: bool = false,
 }
 
-/// Iterative get_peers for `ih`, also answering incoming queries while it runs.
-pub fn lookup(mut d: Dht, fd: std.os.Fd, ih: [u8], budget_ms: u64, announce_port: u16) -> Lookup needs { std.sys.Net, std.sys.Clock } {
-    let res = Lookup {}
-    let start = std.sys.Clock.now()
-    let queried: Set<std.sys.SocketAddr> = Set.new()
-    let pending: Map<Vec<u8>, Node> = Map.new()
-    let cands = d.closest(ih, 32)
-    let last_send: u64 = 0
-    while std.sys.Clock.now() - start < budget_ms * 1_000_000 {
-        let now = std.sys.Clock.now()
-        // keep up to 8 queries in flight
-        if pending.len() < 8 || now - last_send > 1_000_000_000 {
-            cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
-            let sent: u64 = 0
-            for c in cands {
-                if sent >= 4 { break }
-                if queried.contains(c.addr) { continue }
-                queried.insert(c.addr)
-                let t = d.next_tx()
-                send(fd, c.addr, get_peers(t, d.id, ih))
-                pending.insert(move t, c.clone())
-                sent += 1
-            }
-            last_send = now
-            if sent == 0 && pending.is_empty() { break }
-        }
-        let got = recv(fd)
-        let .Some(pkt) = move got else { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }); continue }
-        let .Some(m) = decode(pkt.1) else { continue }
-        if m is .Query { .. } {
-            if d.answer(pkt.0, move m, now) is .Some(reply) { send(fd, pkt.0, reply) }
-            continue
-        }
-        match move m {
-            .Query { .. } => {}
-            .Response { t, id, nodes, values, token } => {
-                let _ = pending.remove(t)
-                let n = Node { id: id.clone(), addr: pkt.0, seen_ns: now }
-                d.add_node(n.clone())
-                for v in values { if !res.peers.contains(v) { res.peers.push(v) } }
-                if !token.is_empty() && id.len() == 20 { res.tokens.push((move n, move token)) }
-                for x in move nodes {
-                    d.add_node(x.clone())
-                    if !queried.contains(x.addr) { cands.push(move x) }
-                }
-                if cands.len() > 200 {
-                    cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
-                    cands.truncate(100)
-                }
-            }
-            .Error { t, .. } => { let _ = pending.remove(t) }
-        }
-    }
-    // announce ourselves to the closest nodes that gave us tokens
-    if announce_port > 0 {
-        res.tokens.sort_by { (a: (Node, Vec<u8>), b: (Node, Vec<u8>)) -> Ordering => closer(ih, a.0.id, b.0.id) }
-        for k in 0..std.num.min(K, res.tokens.len()) {
+pub fn Search.new(d: Dht, tag: u64, ih: [u8], now: u64) -> Search {
+    Search { tag, ih: ih.to_vec(), started_ns: now, cands: d.closest(ih, 32) }
+}
+
+/// Worth asking: nearer to the target than the K-th nearest node that has answered.
+priv fn Search.useful(s: Search, id: [u8]) -> bool {
+    if s.replied.len() < K { return true }
+    closer(s.ih, id, s.replied[K - 1]) is .Less
+}
+
+/// The queries to send now, as (address, datagram). Gives up on queries that went
+/// unanswered, and marks the search done once nobody nearer is left to ask.
+pub fn Search.next_queries(mut s: Search, mut d: Dht, now: u64) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let out: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+    if s.done { return move out }
+    s.pending.retain { p => now < p.sent_ns + QUERY_TIMEOUT_NS }
+    if now >= s.started_ns + SEARCH_BUDGET_NS { s.done = true; return move out }
+    if s.pending.len() < ALPHA {
+        let ih = s.ih.clone()
+        s.cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
+        let keep: Vec<Node> = []
+        for c in s.cands {
+            if s.queried.contains(c.addr) { continue }
+            if s.pending.len() >= ALPHA { keep.push(c.clone()); continue }
+            if !s.useful(c.id) { continue }
+            s.queried.insert(c.addr)
             let t = d.next_tx()
-            send(fd, res.tokens[k].0.addr, announce_peer(t, d.id, ih, announce_port, res.tokens[k].1))
+            out.push((c.addr, get_peers(t, d.id, s.ih)))
+            s.pending.push(Pending { tx: move t, node: c.clone(), sent_ns: now })
+        }
+        s.cands = move keep
+    }
+    if s.pending.is_empty() { s.done = true }
+    move out
+}
+
+/// Takes a response if it answers one of this search's queries. Returns false otherwise.
+pub fn Search.on_response(mut s: Search, mut d: Dht, from: std.sys.SocketAddr, t: [u8], id: [u8], move nodes: Vec<Node>, values: [std.sys.SocketAddr], token: [u8], now: u64) -> bool {
+    // the address must match too, so a stray or forged packet cannot answer for a node
+    let .Some(pi) = s.pending.find_index({ p => p.tx == t && p.node.addr == from }) else { return false }
+    let _ = try s.pending.remove(pi)
+    let n = Node { id: id.to_vec(), addr: from, seen_ns: now }
+    d.add_node(n.clone())
+    if id.len() == 20 {
+        let ih = s.ih.clone()
+        s.replied.push(id.to_vec())
+        s.replied.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => closer(ih, a, b) }
+        if s.replied.len() > K { s.replied.truncate(K) }
+    }
+    for v in values {
+        if !s.peers.contains(v) { s.peers.push(v); s.fresh.push(v) }
+    }
+    if !token.is_empty() && id.len() == 20 { s.tokens.push((move n, token.to_vec())) }
+    for x in move nodes {
+        d.add_node(x.clone())
+        if !s.queried.contains(x.addr) && s.useful(x.id) { s.cands.push(move x) }
+    }
+    if s.cands.len() > 200 {
+        let ih = s.ih.clone()
+        s.cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
+        s.cands.truncate(100)
+    }
+    true
+}
+
+/// The announce_peer datagrams for a finished search: to the closest nodes that gave a token.
+pub fn Search.announces(mut s: Search, mut d: Dht, port: u16) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let out: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+    if port == 0 { return move out }
+    let ih = s.ih.clone()
+    s.tokens.sort_by { (a: (Node, Vec<u8>), b: (Node, Vec<u8>)) -> Ordering => closer(ih, a.0.id, b.0.id) }
+    for k in 0..std.num.min(K, s.tokens.len()) {
+        let t = d.next_tx()
+        out.push((s.tokens[k].0.addr, announce_peer(t, d.id, s.ih, port, s.tokens[k].1)))
+    }
+    move out
+}
+
+/// One datagram: answers queries, feeds responses to the search that asked, and otherwise
+/// uses them to fill the routing table.
+priv fn handle(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, from: std.sys.SocketAddr, data: [u8], now: u64) needs { std.sys.Net } {
+    let .Some(m) = decode(data) else { return }
+    if m is .Query { .. } {
+        if d.answer(from, move m, now) is .Some(reply) { send(fd, from, reply) }
+        return
+    }
+    match move m {
+        .Query { .. } => {}
+        .Response { t, id, nodes, values, token } => {
+            let mine = searches.find_index({ s => !s.done && s.pending.find_index({ p => p.tx == t && p.node.addr == from }).is_some() })
+            if mine is .Some(si) {
+                let _ = searches[si].on_response(mut d, from, t, id, move nodes, values, token, now)
+                return
+            }
+            d.add_node(Node { id: move id, addr: from, seen_ns: now })
+            // grow the table while it is small
+            let small = d.nodes.len() < 300
+            for x in move nodes {
+                if small {
+                    let tx = d.next_tx()
+                    send(fd, x.addr, find_node(tx, d.id, d.id))
+                }
+                d.add_node(move x)
+            }
+        }
+        .Error { t, .. } => {
+            for s in mut searches { s.pending.retain { p => !(p.tx == t && p.node.addr == from) } }
         }
     }
-    move res
+}
+
+/// Runs the node for up to `ms` milliseconds: sends what the searches want to ask and
+/// handles whatever arrives. Returns early when a search has new peers or has finished.
+pub fn pump(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        let news = false
+        for s in mut searches {
+            if s.done { continue }
+            for q in s.next_queries(mut d, now) { send(fd, q.0, q.1) }
+            if s.done { news = true }
+        }
+        // take what is waiting, but not without limit: other work must get a turn
+        let got: u64 = 0
+        while got < 64 {
+            let pkt = recv(fd)
+            let .Some(p) = move pkt else { break }
+            handle(mut d, fd, mut searches, p.0, p.1, now)
+            got += 1
+        }
+        for s in searches { if !s.fresh.is_empty() || s.done { news = true } }
+        if news || now - start >= ms * 1_000_000 { break }
+        if got == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+    }
 }
 
 /// Handles background traffic for up to `ms` milliseconds.
 pub fn serve(mut d: Dht, fd: std.os.Fd, ms: u64) needs { std.sys.Net, std.sys.Clock } {
-    let start = std.sys.Clock.now()
-    while std.sys.Clock.now() - start < ms * 1_000_000 {
-        let now = std.sys.Clock.now()
-        let got = recv(fd)
-        let .Some(pkt) = move got else { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }); continue }
-        let .Some(m) = decode(pkt.1) else { continue }
-        if m is .Query { .. } {
-            if d.answer(pkt.0, move m, now) is .Some(reply) { send(fd, pkt.0, reply) }
-            continue
-        }
-        match move m {
-            .Query { .. } => {}
-            .Response { id, nodes, .. } => {
-                d.add_node(Node { id: move id, addr: pkt.0, seen_ns: now })
-                // grow the table while it is small
-                let small = d.nodes.len() < 300
-                for x in move nodes {
-                    if small {
-                        let t = d.next_tx()
-                        send(fd, x.addr, find_node(t, d.id, d.id))
-                    }
-                    d.add_node(move x)
-                }
-            }
-            .Error { .. } => {}
-        }
-    }
+    let none: Vec<Search> = []
+    pump(mut d, fd, mut none, ms)
 }
