@@ -119,6 +119,7 @@ pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails {
             t.check_requested = false
             let n = t.have.len
             for k in 0..n { t.have.set(k) }
+            t.pick_dirty = true
         }
     }
     for tag in p.tags { if !st.tags.contains(tag) { st.tags.push(tag.clone()) } }
@@ -249,11 +250,11 @@ pub fn set_share_limits(mut st: Session, hashes: str, ratio: f64, minutes: i64) 
 }
 
 pub fn toggle_sequential(mut st: Session, hashes: str) {
-    for i in select(st, hashes) { st.torrents[i].sequential = !st.torrents[i].sequential; st.torrents[i].dirty = true }
+    for i in select(st, hashes) { st.torrents[i].sequential = !st.torrents[i].sequential; st.torrents[i].dirty = true; st.torrents[i].pick_dirty = true }
 }
 
 pub fn toggle_first_last(mut st: Session, hashes: str) {
-    for i in select(st, hashes) { st.torrents[i].first_last_first = !st.torrents[i].first_last_first; st.torrents[i].dirty = true }
+    for i in select(st, hashes) { st.torrents[i].first_last_first = !st.torrents[i].first_last_first; st.torrents[i].dirty = true; st.torrents[i].pick_dirty = true }
 }
 
 /// "top", "bottom", "increase", "decrease".

@@ -160,10 +160,13 @@ test "a bad piece with two senders is retried from one peer, senders go on parol
     assert !t.peers[0].kill && !t.peers[1].kill
     assert t.peers[0].parole && t.peers[1].parole && !t.peers[2].parole
     assert t.exclusive.contains(piece)
-    // peer 7 opens the piece alone
-    let c = t.pick(2, 1)
-    assert c.len() == 1 && c[0].index.to_u64() == piece
-    assert t.jobs[0].solo == 7
+    // peer 7 opens the piece alone (which of the two pieces it is offered first is not fixed)
+    let c = t.pick(2, 4)
+    let own: Vec<BlockReq> = []
+    for r in c { if r.index.to_u64() == piece { own.push(r) } }
+    assert own.len() == 2
+    let .Some(k) = t.jobs.find_index({ j => j.index == piece }) else { assert false; return }
+    assert t.jobs[k].solo == 7
     // peers on parole may not join it, and blocks from them are refused
     let other = t.pick(0, 4)
     for r in other { assert r.index.to_u64() != piece }
@@ -171,9 +174,6 @@ test "a bad piece with two senders is retried from one peer, senders go on parol
     assert deliver_blocks(mut t, 6, [stray], data, false).is_empty()
     assert t.jobs.find_index({ j => j.index == piece && j.blocks[1] == 2 }).is_none()
     // peer 7 finishes it cleanly
-    let rest = t.pick(2, 4)
-    let own: Vec<BlockReq> = [c[0]]
-    for r in rest { if r.index.to_u64() == piece { own.push(r) } }
     let good = deliver_blocks(mut t, 7, own, data, true)
     assert good.len() == 1 && good[0].1
     assert good[0].2 == [7]
@@ -289,4 +289,103 @@ test "a recheck waits for pieces that are on their way to disk" {
     st.torrents[i].writing.clear()
     assert claim_check(mut st).is_some()
     assert !st.torrents[i].check_requested
+}
+
+
+priv fn lcg(mut x: u64) -> u64 {
+    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    x >> 33
+}
+
+test "the picker's index follows every change" {
+    // 40 pieces of 32 KiB, two blocks each
+    let data: Vec<u8> = Vec.filled(40 * 32768, 7)
+    let t = swarm(data, [5, 6])?
+    let seed: u64 = 12345
+    // peer 5 has everything; peer 6 has only some pieces
+    t.peers[1].has_all = false
+    t.peers[1].have = wire.Bitfield.new(40)
+    for i in 0..40 { if i % 3 != 0 { t.peers[1].have.set(i) } }
+    t.rebuild_index()
+    assert t.index_consistent()
+    assert t.pick_count == 40
+    t.add_availability(t.peers[0].clone(), 1)
+    t.add_availability(t.peers[1].clone(), 1)
+    assert t.index_consistent()
+    let held: Vec<BlockReq> = []
+    for round in 0..400 {
+        let op = lcg(mut seed) % 6
+        if op == 0 || op == 1 {
+            let got = t.pick(op, 1 + lcg(mut seed) % 5)
+            for r in got { held.push(r) }
+        } else if op == 2 && !held.is_empty() {
+            // a block arrives; a finished piece passes or fails its hash
+            let r = held.remove(lcg(mut seed) % held.len()) ?? BlockReq { index: 0, begin: 0, length: 0 }
+            let blk: Vec<u8> = Vec.filled(r.length.to_u64(), 7)
+            if t.store_block(5, r.index, r.begin, blk) is .Some(fin) { t.piece_done(fin.0, lcg(mut seed) % 4 != 0) }
+        } else if op == 3 {
+            // peer 5 lets go of what it was asked for
+            t.release_peer(5)
+            held.retain { r => false }
+        } else if op == 4 {
+            // peer 6 gets a piece, or leaves and comes back
+            let i = lcg(mut seed) % 40
+            if !t.peers[1].have.has(i) { t.peers[1].have.set(i); t.availability[i] += 1; t.index_fix(i) }
+        } else if op == 5 && round % 7 == 0 {
+            t.add_availability(t.peers[1].clone(), -1)
+            assert t.index_consistent()
+            t.add_availability(t.peers[1].clone(), 1)
+        }
+        assert t.index_consistent()
+    }
+    // a wholesale change is picked up by a rebuild
+    t.first_last_first = true
+    t.pick_dirty = true
+    let _ = t.pick(0, 1)
+    assert t.index_consistent()
+}
+
+test "rarest pieces are picked first, and higher priority before that" {
+    let data: Vec<u8> = Vec.filled(8 * 32768, 7)
+    let t = swarm(data, [5, 6, 7])?
+    t.rebuild_index()
+    for p in 0..3 { t.add_availability(t.peers[p].clone(), 1) }
+    // piece 6 is held by one peer only
+    t.availability[6] = 1
+    t.index_fix(6)
+    let first = t.pick(0, 2)
+    assert first.len() == 2 && first[0].index == 6 && first[1].index == 6
+    // a high-priority piece beats a rare one
+    t.availability[2] = 1
+    t.index_fix(2)
+    t.piece_prio[4] = 7
+    t.index_fix(4)
+    let second = t.pick(1, 2)
+    assert second.len() == 2 && second[0].index == 4
+    let third = t.pick(2, 2)
+    assert third.len() == 2 && third[0].index == 2
+    assert t.index_consistent()
+}
+
+test "sequential mode takes pieces in order from the index" {
+    let data: Vec<u8> = Vec.filled(8 * 32768, 7)
+    let t = swarm(data, [5])?
+    t.sequential = true
+    t.have.set(0)
+    t.pick_dirty = true
+    let got = t.pick(0, 6)
+    assert got.len() == 6
+    assert got[0].index == 1 && got[2].index == 2 && got[4].index == 3
+    assert t.seq_hint == 1
+    assert t.index_consistent()
+}
+
+test "small pieces may have more jobs open at once" {
+    let data: Vec<u8> = Vec.filled(200 * 32768, 7)
+    let t = swarm(data, [5])?
+    t.peers[0].peer_choking = false
+    let got = t.pick(0, 400)
+    // 2 blocks a piece: the old limit of 56 pieces would stop at 112 blocks
+    assert got.len() == 400
+    assert t.jobs.len() == 200
 }

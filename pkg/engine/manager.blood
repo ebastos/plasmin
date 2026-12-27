@@ -34,6 +34,9 @@ pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
         }
         if t.paused { if t.state != .Error { t.state = .Paused } ; continue }
         if t.state == .Checking { continue }
+        // nothing under way on an unfinished download: have the picker look afresh, in case
+        // its index and the real state ever drift apart
+        if t.state == .Downloading && t.jobs.is_empty() && t.writing.is_empty() { t.pick_dirty = true }
         if t.meta.is_none() { t.state = .Metadata }
         else if t.is_finished() {
             if t.state != .Seeding {
@@ -187,12 +190,14 @@ pub fn claim_check(mut st: Session) -> Option<(u64, metainfo.Info, storage.Layou
             // pieces are still on their way to disk: stop the peers now, check once they have landed
             if !t.paused { t.state = .Checking }
             t.jobs.clear()
+            t.pick_dirty = true
             continue
         }
         t.check_requested = false
         t.state = .Checking
         t.jobs.clear()
         t.inflight = Vec.filled(t.piece_count(), false)
+        t.pick_dirty = true
         return .Some((t.id, m.clone(), l.clone()))
     }
     .None
@@ -205,6 +210,7 @@ pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
     for i in 0..n { if have[i] { bf.set(i) } }
     let t = st.torrents.items.slice_mut(ti, ti + 1)
     t[0].have = move bf
+    t[0].pick_dirty = true
     t[0].state = .Downloading
     t[0].dirty = true
     let name = t[0].name.clone()

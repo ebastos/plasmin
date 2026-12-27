@@ -615,7 +615,7 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
                 if !t.peers[pi].have.has(i) && i < t.piece_count() {
                     t.peers[pi].have.set(i)
                     t.peers[pi].have_ver += 1
-                    if t.availability.len() == t.piece_count() { t.availability[i] += 1 }
+                    if t.availability.len() == t.piece_count() { t.availability[i] += 1; t.index_fix(i) }
                 }
             } else {
                 let need = i / 8 + 1

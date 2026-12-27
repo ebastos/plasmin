@@ -146,6 +146,7 @@ priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) needs { std.
     let bits = metainfo.unhex(r.have) ?? []
     if !bits.is_empty() {
         t.have = wire.Bitfield.from_bytes(bits, t.piece_count())
+        t.pick_dirty = true
         t.check_requested = false
     }
     // finished in temp before the move ran: let the manager move it now

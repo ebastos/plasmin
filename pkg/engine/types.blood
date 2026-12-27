@@ -182,6 +182,21 @@ pub struct TorrentRec {
     pub banned: Set<std.sys.SocketAddr> = Set.new(),
     pub prio_ver: u64 = 0,
     pub availability: Vec<u32> = [],
+    /// The picker's index: pieces that can be opened, grouped by urgency and rarity, most
+    /// urgent and rarest group first. Kept up to date as pieces and peers change.
+    pub pick_buckets: Vec<Vec<u32>> = [],
+    /// For each piece, its place in its group plus one; 0 when it is in none.
+    pub pick_slot: Vec<u32> = [],
+    /// For each piece in a group, which group.
+    pub pick_home: Vec<u16> = [],
+    /// First and last pieces of wanted files, when those go first.
+    pub pick_edge: Vec<bool> = [],
+    pub pick_count: u64 = 0,
+    /// The index must be rebuilt before its next use.
+    pub pick_dirty: bool = true,
+    pub pick_salt: u64 = 0,
+    /// Sequential mode: every wanted piece below this one is already here.
+    pub seq_hint: u64 = 0,
     pub file_prio: Vec<u8> = [],
     pub select_only: Vec<u64> = [],
     pub sequential: bool = false,
