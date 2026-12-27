@@ -113,6 +113,23 @@ pub fn windows_segment_ok(seg: str) -> bool {
 @derive(Copy, Show, Eq)
 pub struct PathRules { pub windows: bool = false, pub fold_case: bool = false }
 
+/// Orders normalized paths byte-wise except `'/'` sorts before every other byte, so any
+/// descendant `"a/..."` immediately follows `"a"` even when punctuation like `'.'` or `'-'`
+/// (ASCII < `'/'`) appears in sibling names.
+priv fn cmp_path(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            if ba == '/' { return .Less }
+            if bb == '/' { return .Greater }
+            return if ba < bb { .Less } else { .Greater }
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
 /// Checks every file path. `rules.windows` adds the Windows naming rules; `rules.fold_case` also
 /// refuses two paths that differ only by letter case, which would share one file on a
 /// case-insensitive filesystem and overwrite each other.
@@ -129,8 +146,9 @@ pub fn check_paths(name: str, files: [FileEntry], rules: PathRules) fails { Erro
         let joined = std.text.join(f.path, "/")
         keys.push(if rules.fold_case { std.text.lower(joined) } else { move joined })
     }
-    // sorted neighbours instead of a hash set: the names are untrusted input
-    keys.sort()
+    // sorted neighbours instead of a hash set: the names are untrusted input.
+    // cmp_path orders '/' below every other byte so "a" stays adjacent to "a/...".
+    keys.sort_by({ a, b => cmp_path(a, b) })
     for i in 1..keys.len() { if keys[i] == keys[i - 1] { fail .Invalid { field: "duplicate path" } } }
     // a file may not also be used as a folder: "a" and "a/b"
     for i in 1..keys.len() {

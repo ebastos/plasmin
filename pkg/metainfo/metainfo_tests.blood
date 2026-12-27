@@ -131,6 +131,36 @@ test "duplicate and clashing paths are rejected" {
     assert check_rejected(info_of("t", 16384, [(["Dir", "x"], 10), (["dir", "X"], 10)]), folded)
 }
 
+test "file-vs-folder collisions are rejected across punctuation siblings" {
+    let posix = PathRules {}
+    let folded = PathRules { fold_case: true }
+    // ASCII '!' (33), '-' (45), '.' (46) all sort before '/' (47) in raw byte order
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a.txt"], 10), (["a", "b"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a-1"], 10), (["a", "b"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a!"], 10), (["a", "b"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["dir", "sub"], 10), (["dir", "sub.txt"], 10), (["dir", "sub", "file"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a.txt"], 10), (["a", "b"], 10), (["a", "c"], 10)]), posix)
+    let case_mix = info_of("t", 16384, [(["A"], 10), (["a.txt"], 10), (["a", "b"], 10)])
+    assert !check_rejected(case_mix, posix)
+    assert check_rejected(case_mix, folded)
+    assert !check_rejected(info_of("t", 16384, [(["a"], 10), (["a.txt"], 10), (["a.txt.bak"], 10), (["a0", "b"], 10)]), posix)
+    // padding files are never written, so they cannot cause a file-vs-folder collision
+    let with_pad: Vec<FileEntry> = [
+        FileEntry { path: ["a"], length: 10, offset: 0, pad: true },
+        FileEntry { path: ["a.txt"], length: 10, offset: 10 },
+        FileEntry { path: ["a", "b"], length: 10, offset: 20 },
+    ]
+    assert (try check_paths("t", with_pad, posix)).is_ok()
+    // non-padding file-vs-folder must fail with the exact Invalid error
+    let clashes: Vec<FileEntry> = [
+        FileEntry { path: ["a"], length: 10, offset: 0 },
+        FileEntry { path: ["a.txt"], length: 10, offset: 10 },
+        FileEntry { path: ["a", "b"], length: 10, offset: 20 },
+    ]
+    let r = try check_paths("t", clashes, posix)
+    assert r == .Err(.Invalid { field: "path used as file and folder" })
+}
+
 test "windows naming rules apply only on windows" {
     let posix = PathRules {}
     let win = PathRules { windows: true, fold_case: true }
