@@ -5,8 +5,6 @@ Package {
         Dep { name: "bencode" }
         Dep { name: "metainfo" }
         Dep { name: "wire" }
-        Dep { name: "dht", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "storage", caps: [.Fs, .Env] }
         Dep { name: "tracker", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

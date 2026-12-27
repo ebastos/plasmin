@@ -14,18 +14,19 @@ priv fn due_lookup(mut st: Session, now: u64) -> Option<(u64, Vec<u8>)> {
 /// Hands newly found peers to their torrent. `done` closes the lookup: the next one is
 /// scheduled by how many peers it found in all (`total`).
 priv fn deliver(mut st: Session, tid: u64, peers: [std.sys.SocketAddr], done: bool, total: u64, now: u64) {
-    let .Some(ti) = st.find_id(tid) else { return }
-    for a in peers { st.torrents[ti].add_candidate(a) }
-    if !done { return }
-    // an empty answer usually means a thin routing table: retry soon
-    let wait: u64 = if total == 0 { 20 } else if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
-    st.torrents[ti].dht_next_ns = now + wait * 1_000_000_000
+    let _ = st.with_torrent_id(tid, { mut t =>
+        for a in peers { t.add_candidate(a) }
+        if !done { return }
+        // an empty answer usually means a thin routing table: retry soon
+        let wait: u64 = if total == 0 { 20 } else if t.candidates.len() + t.peers.len() < 40 { 60 } else { 900 }
+        t.dht_next_ns = now + wait * 1_000_000_000
+    })
 }
 
 /// Lookups that run side by side on the one DHT socket.
 pub const DHT_SEARCHES: u64 = 4
 
-pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     let cfg = std.sync.Shared.with_mutex(s, { st => (st.settings.listen_port, st.settings.dht) })
     let id = std.sys.Random.bytes(20) ?? Vec.filled(20, 3)
     let secret = std.sys.Random.bytes(16) ?? Vec.filled(16, 5)
@@ -41,6 +42,15 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
     }
     let nb = try std.sys.Net.set_nonblocking(fd, true)
     let _ = nb
+    let slot = std.sync.IoSlot.new()
+    let src = std.sync.WaitSource.none()
+    let use_poll = false
+    if !(std.os.target() is .Windows) {
+        if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(ws) {
+            src = ws
+            use_poll = true
+        }
+    }
     let last_boot: u64 = 0
     let started = std.sys.Clock.now()
     let searches: Vec<dht.Search> = []
@@ -62,7 +72,7 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
             if job is .Some(j) { searches.push(dht.Search.new(d, j.0, j.1, now)) }
         }
         // short turns: found peers reach their torrent at once, and shutdown is noticed quickly
-        dht.pump(mut d, fd, mut searches, if searches.is_empty() { 250 } else { 100 })
+        dht.pump(mut d, fd, mut searches, if searches.is_empty() { 250 } else { 100 }, mut slot, src, use_poll)
         let found: Vec<(u64, Vec<std.sys.SocketAddr>, bool, u64)> = []
         for sr in mut searches {
             if sr.fresh.is_empty() && !sr.done { continue }
@@ -82,6 +92,12 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
             for f in found { deliver(mut st, f.0, f.1, f.2, f.3, at) }
         })
     }
+    if use_poll {
+        let rm = try slot.remove(src)
+        let _ = rm
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
     std.sys.Net.close_quiet(move fd)
     std.sync.Shared.release_mutex(move s)
 }

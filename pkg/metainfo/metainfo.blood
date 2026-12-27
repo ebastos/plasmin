@@ -19,6 +19,7 @@ pub struct Info {
     pub pieces: Vec<u8>,
     pub files: Vec<FileEntry>,
     pub total_length: u64,
+    pub single_file: bool = false,
     pub private: bool,
     pub info_hash: Vec<u8>,
     /// The bencoded info dictionary exactly as received (served via BEP 9).
@@ -55,6 +56,14 @@ pub fn Info.piece_hash(i: Info, index: u64) -> Vec<u8> { i.pieces.view_of()[inde
 pub fn Info.piece_size(i: Info, index: u64) -> u64 {
     let start = index * i.piece_length
     std.num.min(i.piece_length, i.total_length - start)
+}
+
+/// Constant-structure SHA-1 comparison against an expected 20-byte digest.
+pub fn sha1_eq(data: [u8], want: [u8]) -> bool {
+    if want.len() != 20 { return false }
+    let h = std.crypto.sha1(data)
+    for i in 0..20 { if h[i] != want[i] { return false } }
+    true
 }
 
 priv fn need<T>(move o: Option<T>, field: str) -> T fails { Error } {
@@ -148,6 +157,7 @@ pub fn parse_info_for(raw: [u8], rules: PathRules) -> Info fails { Error } {
     let private = (v.lookup("private") is .Some(p)) && (p.as_int() ?? 0) == 1
     let files: Vec<FileEntry> = []
     let total: u64 = 0
+    let single_file = false
     if v.lookup("files") is .Some(fl) {
         let .List(items) = fl else { fail .Invalid { field: "files" } }
         if items.len() > MAX_FILES { fail .Invalid { field: "files" } }
@@ -168,6 +178,7 @@ pub fn parse_info_for(raw: [u8], rules: PathRules) -> Info fails { Error } {
         if len < 0 || len.to_u64() > MAX_TOTAL_LENGTH { fail .Invalid { field: "length" } }
         files.push(FileEntry { path: [name.clone()], length: len.to_u64(), offset: 0 })
         total = len.to_u64()
+        single_file = true
     }
     if total == 0 || total > MAX_TOTAL_LENGTH { fail .Invalid { field: "length" } }
     check_paths(name, files, rules)?
@@ -177,7 +188,7 @@ pub fn parse_info_for(raw: [u8], rules: PathRules) -> Info fails { Error } {
     let h = std.crypto.sha1(raw)
     let ih: Vec<u8> = []
     for b in h { ih.push(b) }
-    Info { name, piece_length: pl, pieces: move pieces, files: move files, total_length: total, private, info_hash: move ih, raw: raw.to_vec() }
+    Info { name, piece_length: pl, pieces: move pieces, files: move files, total_length: total, single_file, private, info_hash: move ih, raw: raw.to_vec() }
 }
 
 priv fn opt_str(o: Option<view bencode.Value>) -> Option<str> {
@@ -187,12 +198,13 @@ priv fn opt_str(o: Option<view bencode.Value>) -> Option<str> {
 
 pub fn parse_torrent(data: [u8]) -> Torrent fails { Error } {
     if data.len() > MAX_TORRENT_BYTES { fail .Invalid { field: "size" } }
-    let span = bencode.dict_value_span(data, "info") catch {
+    let top = bencode.decode_dict_extract(data, "info") catch {
         NotFound { .. } => fail .Missing { field: "info" },
         e => fail .Bencode { inner: e },
     }
+    let v = move top.0
+    let span = top.1
     let info = parse_info(data[span.start..span.end])?
-    let v = bdecode(data)?
     let tiers: Vec<Vec<str>> = []
     if v.lookup("announce-list") is .Some(al) {
         if al is .List(ts) {
@@ -222,4 +234,34 @@ pub fn parse_torrent(data: [u8]) -> Torrent fails { Error } {
         created_by: opt_str(v.lookup("created by")) ?? "",
         creation_date: (if v.lookup("creation date") is .Some(d) { d.as_int() ?? 0 } else { 0 }),
     }
+}
+
+/// Encodes a canonical `.torrent` file wrapping an existing raw bencoded `info` dictionary
+/// plus BEP 12 tracker tiers, preserving the exact `info` bytes so the info-hash never changes.
+pub fn encode_torrent_with_raw_info(raw_info: [u8], tiers: [Vec<str>]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('d')
+    // canonical key order: "announce" < "announce-list" < "info"
+    let first = ""
+    let non_empty: Vec<bencode.Value> = []
+    for tier in tiers {
+        let urls: Vec<bencode.Value> = []
+        for u in tier {
+            if first.is_empty() { first = u.clone() }
+            urls.push(bencode.str_value(u))
+        }
+        if !urls.is_empty() { non_empty.push(.List(move urls)) }
+    }
+    if !first.is_empty() {
+        bencode.encode_into(bencode.str_value("announce"), mut b)
+        bencode.encode_into(bencode.str_value(first), mut b)
+    }
+    if non_empty.len() > 1 || (non_empty.len() == 1 && tiers[0].len() > 1) {
+        bencode.encode_into(bencode.str_value("announce-list"), mut b)
+        bencode.encode_into(.List(move non_empty), mut b)
+    }
+    bencode.encode_into(bencode.str_value("info"), mut b)
+    b.push_bytes(raw_info)
+    b.push_byte('e')
+    std.bytes.Bytes.into_vec(move b)
 }

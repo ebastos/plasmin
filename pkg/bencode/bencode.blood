@@ -110,7 +110,46 @@ priv fn read_bytes(data: [u8], pos: u64) -> (Vec<u8>, u64) fails { Error } {
     (move out, r.1 + n)
 }
 
-/// Finds the raw span of the value under `key` in a top-level dictionary.
+priv fn skip_bytes(data: [u8], pos: u64) -> u64 fails { Error } {
+    if pos >= data.len() || data[pos] < '0' || data[pos] > '9' { fail .Unexpected { at: pos } }
+    let r = read_int(data, pos, ':')?
+    let n = r.0.to_u64()
+    if r.1 > data.len() || n > data.len() - r.1 { fail .Truncated }
+    r.1 + n
+}
+
+/// Validates and skips one bencoded value without allocating a `Value` tree.
+priv fn skip_value(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    if pos >= data.len() { fail .Truncated }
+    let c = data[pos]
+    if c == 'i' {
+        let r = read_int(data, pos + 1, 'e')?
+        return r.1
+    }
+    if c >= '0' && c <= '9' { return skip_bytes(data, pos)? }
+    if c == 'l' {
+        let p = pos + 1
+        while true {
+            if p >= data.len() { fail .Truncated }
+            if data[p] == 'e' { return p + 1 }
+            p = skip_value(data, p, depth + 1)?
+        }
+    }
+    if c == 'd' {
+        let p = pos + 1
+        while true {
+            if p >= data.len() { fail .Truncated }
+            if data[p] == 'e' { return p + 1 }
+            let k_end = skip_bytes(data, p)?
+            p = skip_value(data, k_end, depth + 1)?
+        }
+    }
+    fail .Unexpected { at: pos }
+}
+
+/// Finds the raw span of the value under `key` in a top-level dictionary without allocating
+/// the dictionary's value tree.
 pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
     if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
     let want = std.bytes.of_str(key)
@@ -119,11 +158,40 @@ pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
         if p >= data.len() { fail .Truncated }
         if data[p] == 'e' { fail NotFound {} }
         let k = read_bytes(data, p)?
-        let v = decode_at(data, k.1, 1)?
-        if k.0 == want { return Span { start: k.1, end: v.1 } }
-        p = v.1
+        let end = skip_value(data, k.1, 1)?
+        if k.0 == want { return Span { start: k.1, end } }
+        p = end
     }
     fail NotFound {}
+}
+
+/// Decodes a top-level dictionary in one pass while skipping `raw_key` (returning its raw byte
+/// span instead of allocating its value tree twice).
+pub fn decode_dict_extract(data: [u8], raw_key: str) -> (Value, Span) fails { Error, NotFound } {
+    if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
+    let want = std.bytes.of_str(raw_key)
+    let entries: Vec<Entry> = []
+    let found: Option<Span> = .None
+    let p: u64 = 1
+    while true {
+        if p >= data.len() { fail .Truncated }
+        if data[p] == 'e' {
+            if p + 1 != data.len() { fail .Trailing { at: p + 1 } }
+            break
+        }
+        let k = read_bytes(data, p)?
+        if k.0 == want {
+            let end = skip_value(data, k.1, 1)?
+            found = .Some(Span { start: k.1, end })
+            p = end
+        } else {
+            let v = decode_at(data, k.1, 1)?
+            entries.push(Entry { key: move k.0, value: move v.0 })
+            p = v.1
+        }
+    }
+    let .Some(span) = found else { fail NotFound {} }
+    (.Dict(move entries), span)
 }
 
 // ---------- encoding ----------
@@ -147,7 +215,7 @@ pub fn encode_into(v: Value, mut b: std.bytes.Bytes) {
             // canonical: keys sorted as raw bytes
             let idx: Vec<u64> = []
             for i in 0..entries.len() { idx.push(i) }
-            idx.sort_by { (a: u64, c: u64) -> Ordering => cmp_bytes(entries[a].key, entries[c].key) }
+            idx.sort_by { (a: u64, c: u64) -> Ordering => std.bytes.cmp(entries[a].key, entries[c].key) }
             b.push_byte('d')
             for i in idx {
                 push_bytes(mut b, entries[i].key)
@@ -162,15 +230,6 @@ priv fn push_bytes(mut b: std.bytes.Bytes, s: [u8]) {
     b.push_u64(s.len())
     b.push_byte(':')
     b.push_bytes(s)
-}
-
-pub fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
-    let n = std.num.min(a.len(), b.len())
-    for i in 0..n {
-        if a[i] < b[i] { return .Less }
-        if a[i] > b[i] { return .Greater }
-    }
-    a.len().cmp(b.len())
 }
 
 // ---------- helpers for building / reading ----------

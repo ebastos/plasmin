@@ -145,6 +145,10 @@ test "ip_str and addr_str" {
     assert addr_str(v4b) == "192.168.1.10:51413"
     let v6: std.sys.SocketAddr = .V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port: 8080 }
     let p6 = ip_str(v6)
-    assert p6.0 == "ipv6" && p6.1 == 8080
-    assert addr_str(v6) == "ipv6:8080"
+    assert p6.0 == "::1" && p6.1 == 8080
+    assert addr_str(v6) == "[::1]:8080"
+    // zero-payload messages reject trailing bytes
+    assert (try decode([0, 99])).is_err()
+    assert (try decode([14, 0])).is_err()
+    assert (try decode([0])) is .Ok(.Choke)
 }

@@ -66,11 +66,20 @@ priv fn curl_args(url: str) -> Vec<str> {
     ["-sSfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "20", "-A", "Plasmin/0.1", "--", url.clone()]
 }
 
-priv fn should_fallback_to_curl(e: Error) -> bool {
-    if e is .Network { detail } {
-        detail.contains("tls") || detail.contains("TLS") || detail.contains("HTTP 30")
-    } else {
-        false
+/// Structured outcome of a native HTTP fetch so TLS 1.2 / 30x fallback never parses error text.
+priv enum NativeFetch {
+    Ok(Vec<u8>),
+    FallbackToCurl,
+    Fail(Error),
+}
+
+priv fn should_fallback_error(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Tls { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } | .Downgrade { .. } => true,
+            _ => false,
+        },
+        .Response { status, .. } => status >= 300 && status < 400,
     }
 }
 
@@ -84,24 +93,30 @@ pub fn curl_get(url: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Process } f
     move out.stdout
 }
 
-priv fn http_fetch_native(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+priv fn http_fetch_native(url: str, max_bytes: u64) -> NativeFetch needs { http.Client } {
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout { total_ms: 20_000 })
         .with_max_response_bytes(max_bytes)
-    let resp = http.Client.execute(req) catch { e => fail .Network { detail: "$e" } }
-    if resp.status != 200 { fail .Network { detail: "HTTP ${resp.status}" } }
-    move resp.body
+    let r = try http.Client.execute(req)
+    match move r {
+        .Ok(resp) => {
+            if resp.status == 200 { return .Ok(move resp.body) }
+            if resp.status >= 300 && resp.status < 400 { return .FallbackToCurl }
+            .Fail(.Network { detail: "HTTP ${resp.status}" })
+        }
+        .Err(e) => {
+            if should_fallback_error(e) { return .FallbackToCurl }
+            .Fail(.Network { detail: "$e" })
+        }
+    }
 }
 
 /// Fetches a URL over HTTP(S), falling back to `curl_get` on TLS or 30x redirect failures.
 pub fn http_fetch(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client, std.sys.Process } fails { Error } {
-    let r = try http_fetch_native(url, max_bytes)
-    match move r {
+    match http_fetch_native(url, max_bytes) {
         .Ok(body) => move body,
-        .Err(e) => {
-            if !should_fallback_to_curl(e) { fail e }
-            curl_get(url, max_bytes)?
-        }
+        .FallbackToCurl => curl_get(url, max_bytes)?,
+        .Fail(e) => fail e,
     }
 }
 

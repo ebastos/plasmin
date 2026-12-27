@@ -11,14 +11,16 @@ pub enum Msg {
 }
 
 /// XOR distance comparison: is `a` closer to `target` than `b`?
+/// Guards slice lengths defensively so malformed inputs never trap.
 pub fn closer(target: [u8], a: [u8], b: [u8]) -> Ordering {
-    for i in 0..20 {
+    let n = std.num.min(20, std.num.min(target.len(), std.num.min(a.len(), b.len())))
+    for i in 0..n {
         let x = a[i] ^ target[i]
         let y = b[i] ^ target[i]
         if x < y { return .Less }
         if x > y { return .Greater }
     }
-    .Equal
+    a.len().cmp(b.len())
 }
 
 pub fn parse_nodes(d: [u8]) -> Vec<Node> {
@@ -95,8 +97,6 @@ priv fn query(t: [u8], q: str, move args: Vec<bencode.Entry>) -> Vec<u8> {
     ]))
 }
 
-pub fn ping(t: [u8], id: [u8]) -> Vec<u8> { query(t, "ping", [bencode.entry("id", .Bytes(id.to_vec()))]) }
-
 pub fn find_node(t: [u8], id: [u8], target: [u8]) -> Vec<u8> {
     query(t, "find_node", [bencode.entry("id", .Bytes(id.to_vec())), bencode.entry("target", .Bytes(target.to_vec()))])
 }
@@ -110,7 +110,8 @@ pub fn announce_peer(t: [u8], id: [u8], ih: [u8], port: u16, token: [u8]) -> Vec
         bencode.entry("id", .Bytes(id.to_vec())),
         bencode.entry("info_hash", .Bytes(ih.to_vec())),
         bencode.entry("port", .Int(port.to_i64())),
-        bencode.entry("implied_port", .Int(1)),
+        // TCP-only client: advertise our explicit TCP listen_port, not the NAT-mapped UDP source port
+        bencode.entry("implied_port", .Int(0)),
         bencode.entry("token", .Bytes(token.to_vec())),
     ])
 }

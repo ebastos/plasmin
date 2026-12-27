@@ -30,7 +30,7 @@ test "spans cross files" {
     assert s.len() == 2
     assert s[0] == Span { file: 0, file_offset: 2, len: 1, buf_offset: 0 }
     assert s[1] == Span { file: 1, file_offset: 0, len: 3, buf_offset: 1 }
-    assert l.paths[1] == "/save/t/sub/b"
+    assert l.files[1].path == "/save/t/sub/b"
 }
 
 test "write read verify" {
@@ -104,7 +104,7 @@ test "writes refuse a symlink in place of a file, reads follow it" {
         let outside = std.path.join(dir.path(), "outside")
         std.sys.Fs.write(outside, std.bytes.of_str("XYZ"))?
         std.sys.Fs.make_dir_all(std.path.join(dir.path(), "t"))?
-        std.sys.Fs.symlink(outside, l.paths[0])?
+        std.sys.Fs.symlink(outside, l.files[0].path)?
         let r = try l.write(files, 0, data.view_of()[0..4])
         assert r.is_err()
         assert std.sys.Fs.read(outside)? == std.bytes.of_str("XYZ")
@@ -130,8 +130,8 @@ test "missing files read as zeros around the data that exists" {
         assert l.read(files, 0, 8)? == [0, 0, 0, 0, 'e', 'f', 'g', 'h']
         assert l.read(files, 2, 3)? == [0, 0, 'e']
         // only the first file exists (cached handles go first, as before any delete)
-        assert release_paths(files, l.paths) == 0
-        std.sys.Fs.remove(l.paths[1])?
+        assert release_paths(files, l.file_paths()) == 0
+        std.sys.Fs.remove(l.files[1].path)?
         l.write(files, 0, data.view_of()[0..3])?
         assert l.read(files, 0, 8)? == ['a', 'b', 'c', 0, 0, 0, 0, 0]
     }
@@ -196,18 +196,18 @@ test "move_to puts every file back when one cannot be moved" {
         let to = std.path.join(dir.path(), "to")
         let l = Layout.new(info, from)
         l.write(files, 0, data)?
-        assert release_paths(files, l.paths) == 0
+        assert release_paths(files, l.file_paths()) == 0
         // "to/t/sub" exists as a file, so "to/t/sub/b" cannot be created
         std.sys.Fs.make_dir_all(std.path.join(to, "t"))?
         std.sys.Fs.write(std.path.join(to, "t/sub"), std.bytes.of_str("x"))?
-        let before = l.paths.clone()
+        let before = l.file_paths()
         let r = try l.move_to(to)
         assert r.is_err()
-        assert l.root == from && l.paths == before
+        assert l.root == from && l.file_paths() == before
         assert l.read(files, 0, 8)? == data
         assert !(std.sys.Fs.exists(std.path.join(to, "t/a"))?)
         // with the obstacle gone the move goes through
-        assert release_paths(files, l.paths) == 0
+        assert release_paths(files, l.file_paths()) == 0
         std.sys.Fs.remove(std.path.join(to, "t/sub"))?
         l.move_to(to)?
         assert l.root == to
@@ -246,24 +246,24 @@ test "move_to rollback ignores pre-existing destination files for missing source
         let l = Layout.new(info, from)
         // only b and sub/c exist at `from`; a is missing
         std.sys.Fs.make_dir_all(std.path.join(from, "t/sub"))?
-        std.sys.Fs.write(l.paths[1], std.bytes.of_str("de"))?
-        std.sys.Fs.write(l.paths[2], std.bytes.of_str("fgh"))?
+        std.sys.Fs.write(l.files[1].path, std.bytes.of_str("de"))?
+        std.sys.Fs.write(l.files[2].path, std.bytes.of_str("fgh"))?
         // an unrelated file already lives at to/t/a, and to/t/sub blocks sub/c
         let keep = std.path.join(to, "t/a")
         std.sys.Fs.make_dir_all(std.path.join(to, "t"))?
         std.sys.Fs.write(keep, std.bytes.of_str("UNRELATED"))?
         std.sys.Fs.write(std.path.join(to, "t/sub"), std.bytes.of_str("blocker"))?
-        let before = l.paths.clone()
+        let before = l.file_paths()
         let r = try l.move_to(to)
         assert r.is_err()
-        assert l.root == from && l.paths == before
+        assert l.root == from && l.file_paths() == before
         // pre-existing file at to/t/a must stay untouched, and from/t/a must stay absent
         assert std.sys.Fs.read(keep)? == std.bytes.of_str("UNRELATED")
-        assert !(std.sys.Fs.exists(l.paths[0])?)
+        assert !(std.sys.Fs.exists(l.files[0].path)?)
         // file b was moved and then rolled back; sub/c never moved
-        assert std.sys.Fs.read(l.paths[1])? == std.bytes.of_str("de")
+        assert std.sys.Fs.read(l.files[1].path)? == std.bytes.of_str("de")
         assert !(std.sys.Fs.exists(std.path.join(to, "t/b"))?)
-        assert std.sys.Fs.read(l.paths[2])? == std.bytes.of_str("fgh")
+        assert std.sys.Fs.read(l.files[2].path)? == std.bytes.of_str("fgh")
     }
 }
 
@@ -317,16 +317,16 @@ test "copy_file and cross-fs move_to handle incomplete and empty files and clean
         let l = Layout.new(info, from)
         std.sys.Fs.make_dir_all(std.path.join(from, "t/sub"))?
         // a is declared 3 bytes, write only 1 byte; b is declared 5 bytes, write 0 bytes
-        std.sys.Fs.write(l.paths[0], std.bytes.of_str("a"))?
-        std.sys.Fs.write(l.paths[1], [])?
-        let old0 = l.paths[0].clone()
-        let old1 = l.paths[1].clone()
+        std.sys.Fs.write(l.files[0].path, std.bytes.of_str("a"))?
+        std.sys.Fs.write(l.files[1].path, [])?
+        let old0 = l.files[0].path.clone()
+        let old1 = l.files[1].path.clone()
         provide { std.sys.Fs = CrossFsRename } {
             l.move_to(to)?
         }
         assert l.root == to
-        assert std.sys.Fs.read(l.paths[0])? == std.bytes.of_str("a")
-        assert std.sys.Fs.read(l.paths[1])?.is_empty()
+        assert std.sys.Fs.read(l.files[0].path)? == std.bytes.of_str("a")
+        assert std.sys.Fs.read(l.files[1].path)?.is_empty()
         assert !(std.sys.Fs.exists(old0)?)
         assert !(std.sys.Fs.exists(old1)?)
     }
@@ -362,9 +362,9 @@ test "move_to ignores padding files on move and rollback" {
         // put a stray file at the padding path in `from`, a real file at `a`, and another at `sub/b`
         std.sys.Fs.make_dir_all(std.path.join(from, "t/.pad"))?
         std.sys.Fs.make_dir_all(std.path.join(from, "t/sub"))?
-        std.sys.Fs.write(l.paths[0], std.bytes.of_str("PAD_SRC"))?
-        std.sys.Fs.write(l.paths[1], std.bytes.of_str("abc"))?
-        std.sys.Fs.write(l.paths[2], std.bytes.of_str("efg"))?
+        std.sys.Fs.write(l.files[0].path, std.bytes.of_str("PAD_SRC"))?
+        std.sys.Fs.write(l.files[1].path, std.bytes.of_str("abc"))?
+        std.sys.Fs.write(l.files[2].path, std.bytes.of_str("efg"))?
         // pre-existing file at padding path in `to`, and block `sub/b` to trigger rollback
         let dst_pad = std.path.join(to, "t/.pad/1")
         std.sys.Fs.make_dir_all(std.path.join(to, "t/.pad"))?
@@ -372,18 +372,41 @@ test "move_to ignores padding files on move and rollback" {
         std.sys.Fs.write(std.path.join(to, "t/sub"), std.bytes.of_str("blocker"))?
         let r = try l.move_to(to)
         assert r.is_err()
-        assert std.sys.Fs.read(l.paths[0])? == std.bytes.of_str("PAD_SRC")
+        assert std.sys.Fs.read(l.files[0].path)? == std.bytes.of_str("PAD_SRC")
         assert std.sys.Fs.read(dst_pad)? == std.bytes.of_str("PAD_DST")
-        assert std.sys.Fs.read(l.paths[1])? == std.bytes.of_str("abc")
+        assert std.sys.Fs.read(l.files[1].path)? == std.bytes.of_str("abc")
         assert !(std.sys.Fs.exists(std.path.join(to, "t/a"))?)
         // remove blocker and succeed: padding file must still not be moved
         std.sys.Fs.remove(std.path.join(to, "t/sub"))?
-        let src_pad = l.paths[0].clone()
+        let src_pad = l.files[0].path.clone()
         l.move_to(to)?
         assert l.root == to
         assert std.sys.Fs.read(src_pad)? == std.bytes.of_str("PAD_SRC")
         assert std.sys.Fs.read(dst_pad)? == std.bytes.of_str("PAD_DST")
-        assert std.sys.Fs.read(l.paths[1])? == std.bytes.of_str("abc")
-        assert std.sys.Fs.read(l.paths[2])? == std.bytes.of_str("efg")
+        assert std.sys.Fs.read(l.files[1].path)? == std.bytes.of_str("abc")
+        assert std.sys.Fs.read(l.files[2].path)? == std.bytes.of_str("efg")
+        // delete_files must also skip padding files
+        l.delete_files()
+        assert std.sys.Fs.exists(dst_pad)?
+        assert !(std.sys.Fs.exists(l.files[1].path)?)
+        assert !(std.sys.Fs.exists(l.files[2].path)?)
     }
+}
+
+test "multi-file torrent with one file sharing root name stays nested" {
+    let data = std.bytes.of_str("abcd")
+    let pieces = std.bytes.Bytes.new()
+    pieces.push_bytes(std.crypto.sha1(data))
+    let info_val: bencode.Value = .Dict([
+        bencode.entry("files", .List([
+            .Dict([bencode.entry("length", .Int(4)), bencode.entry("path", .List([bencode.str_value("same")]))]),
+        ])),
+        bencode.entry("name", bencode.str_value("same")),
+        bencode.entry("piece length", .Int(4)),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ])
+    let info = metainfo.parse_info(bencode.encode(info_val))?
+    assert !info.single_file
+    let l = Layout.new(info, "/save")
+    assert l.files[0].path == "/save/same/same"
 }

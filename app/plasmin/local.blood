@@ -32,7 +32,8 @@ pub fn cmd_magnet(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { CliError 
     std.sys.Stdio.write_out(std.bytes.of_str("${t.magnet().to_uri()}\n")) ?? ()
 }
 
-priv fn walk(path: str, rel: Vec<str>, mut out: Vec<(Vec<str>, str, u64)>) needs { std.sys.Fs } fails { CliError } {
+priv fn walk(path: str, rel: Vec<str>, depth: u64, mut out: Vec<(Vec<str>, str, u64)>) needs { std.sys.Fs } fails { CliError } {
+    if depth > metainfo.MAX_PATH_DEPTH { fail .Usage { msg: "$path: directory nesting exceeds maximum depth (${metainfo.MAX_PATH_DEPTH})" } }
     let st = std.sys.Fs.stat(path) catch { e => fail .Usage { msg: "$path: ${e.kind}" } }
     if st.kind == .Dir {
         let entries = std.sys.Fs.list(path) catch { e => fail .Usage { msg: "$path: ${e.kind}" } }
@@ -42,7 +43,7 @@ priv fn walk(path: str, rel: Vec<str>, mut out: Vec<(Vec<str>, str, u64)>) needs
         for n in names {
             let r = rel.clone()
             r.push(n.clone())
-            walk(std.path.join(path, n), r, mut out)?
+            walk(std.path.join(path, n), r, depth + 1, mut out)?
         }
     } else {
         out.push((rel.clone(), path.clone(), st.len))
@@ -100,10 +101,11 @@ pub fn cmd_create(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     let root = std.path.normalize(a.pos[0])
     let out_path = a.opt("o") ?? a.opt("output") ?? "${(std.path.file_name_in(std.path.host_flavor(), root) ?? "torrent")}.torrent"
     let files: Vec<(Vec<str>, str, u64)> = []
-    walk(root, [], mut files)?
+    walk(root, [], 0, mut files)?
     if files.is_empty() { fail .Usage { msg: "nothing to add" } }
     let total: u64 = 0
     for f in files { total += f.2 }
+    if total == 0 { fail .Usage { msg: "cannot create a torrent with 0 total bytes" } }
     let plen: u64 = if a.opt("piece-size") is .Some(ps) {
         let n = std.num.parse_u64(ps) catch {
             std.Malformed { .. } => fail .Usage { msg: "invalid --piece-size `$ps`" }
@@ -134,8 +136,13 @@ pub fn cmd_create(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     }
     if a.flag("private") { info_entries.push(bencode.entry("private", .Int(1))) }
     if a.opt("source") is .Some(src) { info_entries.push(bencode.entry("source", bencode.str_value(src))) }
+    let info_val: bencode.Value = .Dict(move info_entries)
+    let raw_info = bencode.encode(info_val)
+    let ih = std.crypto.sha1(raw_info)
+    let info_hash: Vec<u8> = []
+    for b in ih { info_hash.push(b) }
     let top: Vec<bencode.Entry> = [
-        bencode.entry("info", .Dict(move info_entries)),
+        bencode.entry("info", move info_val),
         bencode.entry("created by", bencode.str_value(engine.CLIENT_NAME)),
         bencode.entry("creation date", .Int(std.sys.Clock.wall().ns / 1_000_000_000)),
     ]
@@ -157,6 +164,6 @@ pub fn cmd_create(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     if a.opt("comment") is .Some(c) { top.push(bencode.entry("comment", bencode.str_value(c))) }
     let bytes = bencode.encode(.Dict(move top))
     std.sys.Fs.write(out_path, bytes) catch { e => fail .Usage { msg: "$out_path: ${e.kind}" } }
-    let t = metainfo.parse_torrent(bytes) catch { e => fail .Usage { msg: "$e" } }
-    std.sys.Stdio.write_out(std.bytes.of_str("wrote $out_path\ninfo hash ${metainfo.hex(t.info.info_hash)}\n${t.magnet().to_uri()}\n")) ?? ()
+    let mag = metainfo.Magnet { info_hash: info_hash.clone(), name: name.clone(), trackers: move trs, web_seeds: move ws }.to_uri()
+    std.sys.Stdio.write_out(std.bytes.of_str("wrote $out_path\ninfo hash ${metainfo.hex(info_hash)}\n$mag\n")) ?? ()
 }

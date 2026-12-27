@@ -189,7 +189,8 @@ priv fn cmd_list(mut r: Remote, a: Args) needs { http.Client, std.sys.Stdio } fa
     let o = "${pad("HASH", 9)}${pad("NAME", 40)} ${pad("SIZE", 10)} ${pad("DONE", 7)} ${pad("STATE", 12)} ${pad("DOWN/s", 10)} ${pad("UP/s", 10)} RATIO\n"
     for t in ts {
         let rat = (t.ratio * 100.0).to_u64()
-        o.push("${pad(t.hash[0..8].clone(), 9)}${pad(t.name, 40)} ${pad(human_bytes(t.size), 10)} ${pad(pct(t.progress), 7)} ${pad(t.state, 12)} ${pad(human_bytes(t.dlspeed), 10)} ${pad(human_bytes(t.upspeed), 10)} ${rat / 100}.${rat % 100}\n")
+        let short_h = t.hash[0..std.num.min(8, t.hash.len())].clone()
+        o.push("${pad(short_h, 9)}${pad(t.name, 40)} ${pad(human_bytes(t.size), 10)} ${pad(pct(t.progress), 7)} ${pad(t.state, 12)} ${pad(human_bytes(t.dlspeed), 10)} ${pad(human_bytes(t.upspeed), 10)} ${rat / 100}.${rat % 100}\n")
     }
     print(o)
 }
@@ -374,22 +375,27 @@ pub fn cmd_remote(a: Args) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys
         return simple(mut r, rest, path, [])?
     }
     if c == "files" { return cmd_files(mut r, a)? }
-    if c == "prio" { return simple(mut r, a, "torrents/filePrio", [("id", (a.opt("files") ?? "").replace(",", "|")), ("priority", a.opt("prio") ?? "1")])? }
+    if c == "prio" {
+        let h = first_hash(mut r, a)?
+        let _ = r.call("torrents/filePrio", [("hash", move h), ("id", (a.opt("files") ?? "").replace(",", "|")), ("priority", a.opt("prio") ?? "1")])?
+        print("ok\n")
+        return
+    }
     if c == "trackers" { return cmd_trackers(mut r, a)? }
     if c == "peers" { return cmd_peers(mut r, a)? }
     if c == "add-tracker" || c == "remove-tracker" || c == "add-peer" || c == "category" || c == "tag" || c == "untag" || c == "move" || c == "rename" {
         if a.pos.len() < 2 { fail .Usage { msg: "$c <hash> <value>..." } }
         let h = expand(mut r, a.pos[0])?
         let rest = a.pos.slice(1, a.pos.len())
-        let pair: (str, str, str) = if c == "add-tracker" { ("torrents/addTrackers", "urls", std.text.join(rest, "\n")) }
-            else if c == "remove-tracker" { ("torrents/removeTrackers", "urls", std.text.join(rest, "|")) }
-            else if c == "add-peer" { ("torrents/addPeers", "peers", std.text.join(rest, "|")) }
-            else if c == "category" { ("torrents/setCategory", "category", rest[0].clone()) }
-            else if c == "tag" { ("torrents/addTags", "tags", rest[0].clone()) }
-            else if c == "untag" { ("torrents/removeTags", "tags", rest[0].clone()) }
-            else if c == "move" { ("torrents/setLocation", "location", rest[0].clone()) }
-            else { ("torrents/rename", "name", std.text.join(rest, " ")) }
-        let _ = r.call(pair.0, [("hashes", h.clone()), ("hash", move h), (pair.1, pair.2)])?
+        let spec: (str, str, str, str) = if c == "add-tracker" { ("torrents/addTrackers", "hash", "urls", std.text.join(rest, "\n")) }
+            else if c == "remove-tracker" { ("torrents/removeTrackers", "hash", "urls", std.text.join(rest, "|")) }
+            else if c == "add-peer" { ("torrents/addPeers", "hashes", "peers", std.text.join(rest, "|")) }
+            else if c == "category" { ("torrents/setCategory", "hashes", "category", rest[0].clone()) }
+            else if c == "tag" { ("torrents/addTags", "hashes", "tags", rest[0].clone()) }
+            else if c == "untag" { ("torrents/removeTags", "hashes", "tags", rest[0].clone()) }
+            else if c == "move" { ("torrents/setLocation", "hashes", "location", rest[0].clone()) }
+            else { ("torrents/rename", "hash", "name", std.text.join(rest, " ")) }
+        let _ = r.call(spec.0, [(spec.1, move h), (spec.2, spec.3)])?
         print("ok\n")
         return
     }

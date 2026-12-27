@@ -47,12 +47,11 @@ test "http failure" {
 test "curl args and fallback classification" {
     let args = curl_args("https://example.org/announce?a=1")
     assert args == ["-sSfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "20", "-A", "Plasmin/0.1", "--", "https://example.org/announce?a=1"]
-    assert should_fallback_to_curl(.Network { detail: "tls handshake failed" })
-    assert should_fallback_to_curl(.Network { detail: "TLS version mismatch" })
-    assert should_fallback_to_curl(.Network { detail: "HTTP 302" })
-    assert !should_fallback_to_curl(.Network { detail: "HTTP 404" })
-    assert !should_fallback_to_curl(.Timeout)
-    assert !should_fallback_to_curl(.Malformed)
+    assert should_fallback_error(.Request { method: .Get, url: "https://x", kind: .Tls { kind: .Handshake, detail: "v1.2" } })
+    assert should_fallback_error(.Request { method: .Get, url: "https://x", kind: .BadRedirect { detail: "loop" } })
+    assert should_fallback_error(.Request { method: .Get, url: "https://x", kind: .Downgrade { target: "http://x" } })
+    assert !should_fallback_error(.Request { method: .Get, url: "https://x", kind: .Connect { detail: "refused" } })
+    assert !should_fallback_error(.Request { method: .Get, url: "https://x", kind: .Cancelled })
 }
 
 test "udp packets" {
@@ -89,7 +88,7 @@ priv fn announce_reply(tx: u32) -> Vec<u8> {
 
 test "udp announce: connect, then announce, then the peers" {
     let u = udp_job()
-    assert u.stage == .Connecting && u.stage.is_connecting() && !u.stage.is_announcing()
+    assert u.stage == .Connecting
     let first = u.start(.None, 100, 1000)
     assert first == udp_connect_packet(100)
     assert udp_tx_of(connect_reply(100, 7)) == .Some(100)
@@ -97,7 +96,7 @@ test "udp announce: connect, then announce, then the peers" {
     assert u.tick(101, 1000 + UDP_WAIT_NS - 1) is .Wait
     let step = u.on_packet(connect_reply(100, 7), 102, 2000)
     let .Send { pkt } = step else { assert false; return }
-    assert u.stage == .Announcing && u.stage.is_announcing() && !u.stage.is_connecting() && u.tx == 102
+    assert u.stage == .Announcing && u.tx == 102
     assert pkt == udp_announce_packet(u.conn, 102, u.a)
     let fin = u.on_packet(announce_reply(102), 103, 3000)
     let .Done { reply } = fin else { assert false; return }
@@ -121,13 +120,13 @@ test "udp announce: a silent tracker is tried twice and then given up" {
 test "udp announce: a kept connection id skips the connect step, and a stale one starts over" {
     let u = udp_job()
     let first = u.start(.Some(0x0707070707070707), 100, 0)
-    assert u.stage == .Announcing && u.stage.is_announcing() && u.reused
+    assert u.stage == .Announcing && u.reused
     assert first == udp_announce_packet(0x0707070707070707, 100, u.a)
     // no answer: do not wait out the tries on an id that may be dead, connect afresh
     let step = u.tick(200, UDP_WAIT_NS)
     let .Send { pkt } = step else { assert false; return }
     assert pkt == udp_connect_packet(200)
-    assert u.stage == .Connecting && u.stage.is_connecting() && !u.reused && u.tries == 0
+    assert u.stage == .Connecting && !u.reused && u.tries == 0
 }
 
 test "udp announce: a tracker error is reported with its text" {

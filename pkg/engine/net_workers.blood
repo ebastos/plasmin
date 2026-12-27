@@ -1,0 +1,240 @@
+namespace engine
+
+/// A connection that has been started and is not yet through.
+priv struct Dial { raw: i32, src: std.sync.WaitSource, hello: Hello, until: u64 }
+
+/// A connected outgoing socket on its way to a peer worker.
+pub struct Dialed { pub raw: i32, pub hello: Hello }
+
+/// An accepted incoming socket on its way to an incoming peer worker.
+@derive(Copy)
+pub struct Accepted { pub raw: i32 }
+
+/// Connections under way at once, and how long one may take.
+const DIAL_MAX: u64 = 48
+const DIAL_NS: u64 = 6_000_000_000
+
+priv fn close_socket(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The next peer to connect to, if a worker is free to run the connection.
+pub fn claim_dial(mut st: Session, now: u64) -> Option<(Hello, std.sys.SocketAddr)> {
+    if st.dial_busy >= st.outgoing_slots { return .None }
+    let j = claim_outgoing(mut st, now)
+    if j.is_some() { st.dial_busy += 1 }
+    move j
+}
+
+/// An outgoing connection is over: forget the peer and free its place.
+priv fn end_dial(s: std.sync.Shared<std.sync.Mutex<Session>>, h: Hello) {
+    std.sync.Shared.with_mutex(s, { mut st =>
+        drop_peer(mut st, h.tid, h.pid)
+        if st.dial_busy > 0 { st.dial_busy -= 1 }
+    })
+}
+
+priv fn hand_over(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, raw: i32, h: Hello) needs { std.sys.Net } {
+    let sent = out.send(Dialed { raw, hello: h.clone() })
+    if sent.is_err() {
+        close_socket(raw)
+        end_dial(s, h)
+    }
+}
+
+/// Starts outgoing connections without waiting on any one of them and passes each to a peer
+/// worker once it is through. One thread and one readiness queue serve them all, so a peer
+/// that never answers costs neither a worker nor, at shutdown, its full timeout.
+pub fn dialer_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Dialed>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let slot = std.sync.IoSlot.new()
+    let pending: Vec<Dial> = []
+    dial_loop(s, out, mut slot, mut pending)
+    // stopping: whatever is still under way is given up
+    for d in pending {
+        let rm = try slot.remove(d.src)
+        let _ = rm
+        close_socket(d.raw)
+        end_dial(s, d.hello)
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
+    std.sync.Shared.release_mutex(move s)
+    std.sync.Sink.release(move out)
+}
+
+priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, mut slot: std.sync.IoSlot, mut pending: Vec<Dial>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    while !is_shutdown(s) {
+        while pending.len() < DIAL_MAX {
+            let now = now_ns()
+            let job = std.sync.Shared.with_mutex(s, { mut st => claim_dial(mut st, now) })
+            let .Some(j) = move job else { break }
+            let started = try std.sys.Net.connect_start(j.1)
+            match move started {
+                .Ok(.Connected { fd }) => hand_over(s, out, std.os.into_raw(move fd), j.0),
+                .Ok(.InProgress { fd }) => {
+                    let made = try slot.io(fd.borrow(), std.sys.Interest.of(.Writable))
+                    let raw = std.os.into_raw(move fd)
+                    match made {
+                        .Ok(src) => pending.push(Dial { raw, src, hello: j.0.clone(), until: now + DIAL_NS }),
+                        .Err(_) => { close_socket(raw); end_dial(s, j.0) }
+                    }
+                }
+                .Err(_) => end_dial(s, j.0),
+            }
+        }
+        if pending.is_empty() { sleep_ms(100); continue }
+        let srcs: Vec<std.sync.WaitSource> = []
+        for d in pending { srcs.push(d.src) }
+        let ready_opt: Option<Option<u32>> = try std.sync.wait_any(mut slot, srcs, .Some(std.sync.wait_clock_ns() + 100_000_000))
+        let .Some(ready) = ready_opt else { break }
+        if ready is .Some(i) {
+            let d = pending.swap_remove(i.to_u64()) catch { NotFound { .. } => continue }
+            let rm = try slot.remove(d.src)
+            let _ = rm
+            let fd = std.os.from_raw(d.raw)
+            let done = try std.sys.Net.connect_finish(fd)
+            let raw = std.os.into_raw(move fd)
+            if done.is_ok() { hand_over(s, out, raw, d.hello) } else { close_socket(raw); end_dial(s, d.hello) }
+        }
+        // no answer in time
+        let now = now_ns()
+        let k: u64 = 0
+        while k < pending.len() {
+            if pending[k].until > now { k += 1; continue }
+            let d = pending.swap_remove(k) catch { NotFound { .. } => break }
+            let rm = try slot.remove(d.src)
+            let _ = rm
+            close_socket(d.raw)
+            end_dial(s, d.hello)
+        }
+    }
+}
+
+/// Runs outgoing peer connections. With `shared` the sockets arrive already connected from
+/// `dialer_worker`; without it (Windows, where the readiness queue is not used) each worker
+/// connects for itself and waits for the answer.
+pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, dials: std.sync.Channel<Dialed>, shared: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    while !is_shutdown(s) {
+        if shared {
+            let next = try dials.recv()
+            let .Ok(d) = move next else { break }
+            let fd = std.os.from_raw(d.raw)
+            let ran = try run_peer(s, files, disk, fd, d.hello, false, [])
+            let _ = ran
+            std.sys.Net.close_quiet(move fd)
+            end_dial(s, d.hello)
+            continue
+        }
+        let now = now_ns()
+        let job = std.sync.Shared.with_mutex(s, { mut st => claim_outgoing(mut st, now) })
+        let .Some(j) = move job else { sleep_ms(300); continue }
+        let fd_r = try std.sys.Net.connect(j.1, .Some(std.os.Timespec { sec: 6, nsec: 0 }))
+        match move fd_r {
+            .Ok(fd) => {
+                let ran = try run_peer(s, files, disk, fd, j.0, false, [])
+                let _ = ran
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => {}
+        }
+        std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, j.0.tid, j.0.pid) })
+    }
+    std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
+    std.sync.Sink.release(move disk)
+}
+
+priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.SocketAddr) -> Option<Hello> {
+    if banned(st, addr) { return .None }
+    let pid = st.next_peer
+    let limit = st.settings.max_connec_per_torrent
+    for t in mut st.torrents {
+        if t.info_hash != info_hash { continue }
+        if !t.is_active() || t.peers.len() >= limit { return .None }
+        t.peers.push(PeerRec { id: pid, addr, incoming: true })
+        st.next_peer += 1
+        return .Some(Hello { tid: t.id, pid, info_hash: t.info_hash.clone() })
+    }
+    .None
+}
+
+/// Single acceptor waiting on `IoSlot(.Readable)` over `listener` (short sleep on Windows)
+/// and pushing accepted raw sockets into a bounded channel for `incoming_worker`s.
+pub fn acceptor_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Accepted>, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    let use_poll = !(std.os.target() is .Windows)
+    let slot = std.sync.IoSlot.new()
+    let src = std.sync.WaitSource.none()
+    let registered = false
+    if use_poll {
+        let made = try slot.io(listener.borrow(), std.sys.Interest.of(.Readable))
+        if made is .Ok(ws) { src = ws; registered = true }
+    }
+    while !is_shutdown(s) {
+        let accepted_any = false
+        loop {
+            let r = try std.sys.Net.accept_nonblocking(listener)
+            let fd = match move r {
+                .Ok(f) => move f,
+                .Err(_) => break,
+            }
+            accepted_any = true
+            let raw = std.os.into_raw(move fd)
+            let sent = out.send(Accepted { raw })
+            if sent.is_err() {
+                close_socket(raw)
+                break
+            }
+        }
+        if is_shutdown(s) { break }
+        if !accepted_any {
+            if registered {
+                let until = std.sync.wait_clock_ns() + 200_000_000
+                let w: Option<Option<u32>> = try std.sync.wait_any(mut slot, [src], .Some(until))
+                if w.is_none() { break }
+            } else {
+                sleep_ms(100)
+            }
+        }
+    }
+    if registered {
+        let rm = try slot.remove(src)
+        let _ = rm
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
+    std.sync.Shared.release_mutex(move s)
+    std.sync.Sink.release(move out)
+}
+
+pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, accepts: std.sync.Channel<Accepted>) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    // One reusable IoSlot per incoming worker (instead of allocating/closing per connection)
+    let slot = std.sync.IoSlot.new()
+    while !is_shutdown(s) {
+        let next = try accepts.recv()
+        let .Ok(acc) = move next else { break }
+        let fd = std.os.from_raw(acc.raw)
+        let w = Waiter { src: std.sync.WaitSource.none(), on: false }
+        let buf = std.bytes.Bytes.new()
+        let ok = try read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 8000, mut slot, mut w, { => is_shutdown(s) })
+        if ok.is_ok() {
+            if (try wire.decode_handshake(buf.view_of())) is .Ok(hs) {
+                let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 }
+                let hello = std.sync.Shared.with_mutex(s, { mut st => register_incoming(mut st, hs.info_hash, addr) })
+                if hello is .Some(h) {
+                    let tid = h.tid
+                    let pid = h.pid
+                    let ran = try run_peer(s, files, disk, fd, h.clone(), true, buf.view_of())
+                    let _ = ran
+                    std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, tid, pid) })
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
+    std.sync.Shared.release_mutex(move s)
+    std.sync.Shared.release_mutex(move files)
+    std.sync.Sink.release(move disk)
+}

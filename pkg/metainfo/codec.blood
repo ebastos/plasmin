@@ -3,90 +3,27 @@ namespace metainfo
 @derive(Copy, Show, Eq)
 pub enum CodecError { BadHex, BadBase32, BadPercent }
 
-const HEX: str = "0123456789abcdef"
-const HEX_UPPER: str = "0123456789ABCDEF"
-
-pub fn hex(b: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
-    for x in b {
-        out.push_byte(HEX.byte((x >> 4).to_u64()))
-        out.push_byte(HEX.byte((x & 15).to_u64()))
-    }
-    out.to_str() ?? ""
-}
-
-priv fn hex_digit(c: u8) -> u8 fails { CodecError } {
-    if c >= '0' && c <= '9' { return c - '0' }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
-    fail .BadHex
-}
+pub fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
 
 pub fn unhex(s: str) -> Vec<u8> fails { CodecError } {
-    if s.len() % 2 != 0 { fail .BadHex }
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < s.len() {
-        out.push(hex_digit(s.byte(i))? * 16 + hex_digit(s.byte(i + 1))?)
-        i += 2
-    }
-    move out
+    std.enc.hex_decode_vec(s) catch { _ => fail .BadHex }
 }
 
-/// RFC 4648 base32 (no padding), as used by 32-character btih magnets.
+/// RFC 4648 base32 (padded or unpadded, case-insensitive), as used by 32-character btih magnets.
 pub fn unbase32(s: str) -> Vec<u8> fails { CodecError } {
-    let out: Vec<u8> = []
-    let acc: u64 = 0
-    let bits: u64 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == '=' { break }
-        let v: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() } else if c >= '2' && c <= '7' { (c - '2').to_u64() + 26 } else { fail .BadBase32 }
-        acc = ((acc << 5) | v) & 0xffff
-        bits += 5
-        if bits >= 8 {
-            bits -= 8
-            out.push(((acc >> bits) & 255).to_u8())
-        }
-    }
-    move out
+    let up = std.text.ascii_upper_str(s)
+    let alpha: std.enc.Base32 = if up.contains("=") { .Standard } else { .StandardNoPad }
+    std.enc.base32_decode_vec(std.bytes.of_str(up), alpha) catch { _ => fail .BadBase32 }
 }
 
-priv fn unreserved(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
-}
-
-/// Percent-encodes raw bytes for URL query strings.
+/// Percent-encodes raw bytes for URL query strings (RFC 3986 unreserved kept, uppercase hex).
 pub fn url_encode(b: [u8]) -> str {
-    let out = std.bytes.Bytes.new()
-    for c in b {
-        if unreserved(c) { out.push_byte(c) } else {
-            out.push_byte('%')
-            out.push_byte(HEX_UPPER.byte((c >> 4).to_u64()))
-            out.push_byte(HEX_UPPER.byte((c & 15).to_u64()))
-        }
-    }
-    out.to_str() ?? ""
+    let out = ""
+    std.enc.push_percent_bytes(mut out, b, .Component)
+    move out
 }
 
+/// Decodes percent-encoded bytes, treating `+` as space (magnet & form query parameters).
 pub fn url_decode(s: str) -> Vec<u8> fails { CodecError } {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == '%' {
-            if i + 2 >= s.len() { fail .BadPercent }
-            let h = hex_digit(s.byte(i + 1)) catch { CodecError.BadHex => fail .BadPercent, _ => ? }
-            let l = hex_digit(s.byte(i + 2)) catch { CodecError.BadHex => fail .BadPercent, _ => ? }
-            out.push(h * 16 + l)
-            i += 3
-        } else if c == '+' {
-            out.push(' ')
-            i += 1
-        } else {
-            out.push(c)
-            i += 1
-        }
-    }
-    move out
+    std.enc.percent_decode_form_bytes(std.bytes.of_str(s)) catch { _ => fail .BadPercent }
 }

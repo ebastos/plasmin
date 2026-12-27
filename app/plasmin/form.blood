@@ -38,69 +38,67 @@ pub fn parse_urlencoded(mut f: Form, b: [u8]) {
     }
 }
 
-priv fn find_bytes(h: [u8], n: [u8], from: u64) -> Option<u64> {
-    if n.is_empty() || h.len() < n.len() { return .None }
-    let i = from
-    while i + n.len() <= h.len() {
-        let ok = for k in 0..n.len() { if h[i + k] != n[k] { break false } } else { true }
-        if ok { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-/// Minimal multipart/form-data parser: text fields and file parts.
+/// Minimal multipart/form-data parser using SIMD `std.bytes.find`.
+/// Rejects truncated parts lacking a closing boundary and only strips an actual `\r\n` delimiter.
 pub fn parse_multipart(mut f: Form, body: [u8], boundary: str) {
     if boundary.is_empty() { return }
     let delim = std.bytes.of_str("--$boundary")
     let crlf2 = std.bytes.of_str("\r\n\r\n")
-    let pos = find_bytes(body, delim, 0) ?? body.len()
-    while pos < body.len() {
+    let n = body.len()
+    let pos = std.bytes.find(body, 0, n, delim)
+    while pos < n {
         let start = pos + delim.len()
-        if start + 2 > body.len() || (body[start] == '-' && body[start + 1] == '-') { break }
-        let .Some(hend) = find_bytes(body, crlf2, start) else { break }
+        if start + 2 > n || (body[start] == '-' && body[start + 1] == '-') { break }
+        let hend = std.bytes.find(body, start, n, crlf2)
+        if hend >= n { break }
         let head = std.text.from_utf8_slice(body[start..hend]) ?? ""
         let data_start = hend + 4
-        let next = find_bytes(body, delim, data_start) ?? body.len()
-        let data_end = if next >= 2 { next - 2 } else { next }
-        let data = body[data_start..std.num.max(data_end, data_start)].to_vec()
-        let name = header_param(head, "name")
-        if head.contains("filename=") { f.files.push(move data) }
+        let next = std.bytes.find(body, data_start, n, delim)
+        // missing closing boundary: truncated upload, do not accept partial data
+        if next >= n { break }
+        let data_end = if next >= data_start + 2 && body[next - 2] == '\r' && body[next - 1] == '\n' {
+            next - 2
+        } else {
+            next
+        }
+        let data = body[data_start..data_end].to_vec()
+        let disp = content_disposition(head)
+        let name = header_param(disp, "name") ?? ""
+        if header_param(disp, "filename").is_some() { f.files.push(move data) }
         else { f.fields.push((move name, std.text.from_utf8(data) ?? "")) }
         pos = next
     }
 }
 
-priv fn header_param(head: str, key: str) -> str {
-    let pat = " $key=\""
-    let .Ok(i) = try head.find(pat) else {
-        let pat2 = ";$key=\""
-        let .Ok(j) = try head.find(pat2) else { return "" }
-        let rest = head[j + pat2.len()..head.len()].clone()
-        return rest[0..(rest.find("\"") ?? rest.len())].clone()
-    }
-    let rest = head[i + pat.len()..head.len()].clone()
-    rest[0..(rest.find("\"") ?? rest.len())].clone()
-}
-
-priv fn extract_boundary(ct: str) -> str {
-    let lower = std.text.ascii_lower_str(ct)
-    let pos: u64 = 0
-    while pos < lower.len() {
-        let .Ok(i) = try lower.find_from("boundary=", pos) else { return "" }
-        let ok_prev = i == 0 || lower.byte(i - 1) == ';' || lower.byte(i - 1) == ' ' || lower.byte(i - 1) == '\t'
-        if !ok_prev { pos = i + 9; continue }
-        let rest = ct[i + 9..ct.len()].trim()
-        if rest.starts_with("\"") {
-            let after = rest[1..rest.len()]
-            let end = after.find("\"") ?? after.len()
-            return after[0..end].clone()
-        }
-        let end = rest.find(";") ?? rest.len()
-        return rest[0..end].trim()
+priv fn content_disposition(head: str) -> str {
+    for line in head.lines() {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.starts_with("content-disposition:") { return line.trim() }
     }
     ""
 }
+
+priv fn header_param(line: str, key: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line)
+    let pat = "$key="
+    let pos: u64 = 0
+    while pos < low.len() {
+        let .Ok(i) = try low.find_from(pat, pos) else { return .None }
+        let ok_prev = i == 0 || low.byte(i - 1) == ';' || low.byte(i - 1) == ' ' || low.byte(i - 1) == '\t'
+        if !ok_prev { pos = i + pat.len(); continue }
+        let rest = line[i + pat.len()..line.len()].trim()
+        if rest.starts_with("\"") {
+            let after = rest[1..rest.len()]
+            let end = after.find("\"") ?? after.len()
+            return .Some(after[0..end].clone())
+        }
+        let end = rest.find(";") ?? rest.len()
+        return .Some(rest[0..end].trim())
+    }
+    .None
+}
+
+priv fn extract_boundary(ct: str) -> str { header_param(ct, "boundary") ?? "" }
 
 pub fn read_form(req: http.Request) -> Form {
     let f = Form {}

@@ -1,9 +1,5 @@
 namespace engine
 
-/// Metadata pieces asked of one peer at a time.
-pub const META_PIPELINE: u64 = 4
-/// A metadata piece with no answer after this long is asked of another peer.
-pub const META_RETRY_NS: u64 = 4_000_000_000
 /// Bounded read window for serving uploads (256 KiB): avoids reading 64-256 MiB pieces for one 16 KiB block.
 pub const UPLOAD_WINDOW: u64 = 262144
 /// Maximum accepted pre-metadata Bitfield size in bytes.
@@ -75,14 +71,13 @@ pub fn claim_outgoing(mut s: Session, now: u64) -> Option<(Hello, std.sys.Socket
 }
 
 pub fn drop_peer(mut s: Session, tid: u64, pid: u64) {
-    let .Some(ti) = s.find_id(tid) else { return }
-    drop_peer_t(mut s.torrents[ti], pid)
+    let _ = s.with_torrent_id(tid, { mut t => drop_peer_t(mut t, pid) })
 }
 
 priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
     let .Some(pi) = t.find_peer(pid) else { return }
     let addr = t.peers[pi].addr
-    let key = PeerAddr { addr }
+    let key = wire.AddrKey { addr }
     if !t.peers[pi].incoming {
         let prev = t.failures.get_cloned(key) ?? 0
         let fails = prev + (if t.peers[pi].downloaded > 0 { 0 } else { 1 })
@@ -94,20 +89,16 @@ priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
             let _ = inserted
         }
     }
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            if t.peers[pi].avail_added {
-                rt.picker.add_availability(t.peers[pi].has_all, t.peers[pi].have, -1)
-                t.peers[pi].avail_added = false
-            }
-            rt.picker.release_peer(pid)
-            t.body = .Ready(move rt)
+    if t.with_ready({ mut t, mut rt =>
+        if t.peers[pi].avail_added {
+            rt.picker.add_availability(t.peers[pi].has_all, t.peers[pi].have, -1)
+            t.peers[pi].avail_added = false
         }
-        .Pending(mf) => {
+        rt.picker.release_peer(pid)
+    }).is_none() {
+        let _ = t.with_pending { _, mut mf =>
             mf.refused.retain { r => r != pid }
             for a in mut mf.asked { if a.0 == pid { a = (0, 0) } }
-            t.body = .Pending(move mf)
         }
     }
     t.peers.retain { q => q.id != pid }
@@ -115,22 +106,18 @@ priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
 
 priv fn count_upload(mut st: Session, tid: u64, pid: u64, n: u64) {
     st.ul_total += n
-    let .Some(ti) = st.find_id(tid) else { return }
-    count_upload_t(mut st.torrents[ti], pid, n)
-}
-
-priv fn count_upload_t(mut t: TorrentRec, pid: u64, n: u64) {
-    t.uploaded += n
-    t.uploaded_session += n
-    t.ul_window += n
-    if t.find_peer(pid) is .Some(pi) { t.peers[pi].uploaded += n; t.peers[pi].ul_window += n }
+    let _ = st.with_torrent_id(tid, { mut t =>
+        t.uploaded += n
+        t.uploaded_session += n
+        t.ul_window += n
+        if t.find_peer(pid) is .Some(pi) { t.peers[pi].uploaded += n; t.peers[pi].ul_window += n }
+    })
 }
 
 priv fn greet_peer(mut st: Session, tid: u64, pid: u64, ext: bool, fast: bool) -> Vec<Vec<u8>> {
     let port = st.settings.listen_port
     let pex_on = st.settings.pex
-    let .Some(ti) = st.find_id(tid) else { return [] }
-    greet_peer_t(mut st.torrents[ti], pid, ext, fast, port, pex_on)
+    st.with_torrent_id(tid, { mut t => greet_peer_t(mut t, pid, ext, fast, port, pex_on) }) ?? []
 }
 
 priv fn greet_peer_t(mut t: TorrentRec, pid: u64, ext: bool, fast: bool, port: u16, pex_on: bool) -> Vec<Vec<u8>> {
@@ -191,65 +178,45 @@ priv fn materialize_peer_bitfield(mut pk: PiecePicker, mut p: PeerRec) {
     set_peer_pieces(mut pk, mut p, has_all, move bf)
 }
 
+/// Sends a BEP 11 PEX update at most once per minute (never on private torrents).
+priv fn maybe_send_pex(mut t: TorrentRec, pi: u64, pid: u64, now: u64, pex_on: bool, private: bool, mut out: TickOut) {
+    if !pex_on || private || t.peers[pi].ext_pex == 0 { return }
+    if now <= t.peers[pi].last_pex_ns || now - t.peers[pi].last_pex_ns <= 60_000_000_000 { return }
+    t.peers[pi].last_pex_ns = now
+    let added: Vec<std.sys.SocketAddr> = []
+    for q in t.peers { if q.connected && q.id != pid && !q.incoming && added.len() < 50 { added.push(q.addr) } }
+    if !added.is_empty() { out.msgs.push(ext_msg(t.peers[pi].ext_pex, wire.encode_pex(added, []))) }
+}
+
 pub fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, config: TickConfig, mut ul_global: Bucket, move out: TickOut) -> TickOut {
     let .Some(pi) = t.find_peer(pid) else { out.stop = true; return move out }
     out.fast = t.peers[pi].fast
     if t.paused || t.is_removing() || t.peers[pi].kill || t.state == .Checking || t.state == .Error { out.stop = true; return move out }
     // files are being moved: wait, and start no disk work
     if t.is_moving() { out.throttle_dl = true; return move out }
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            let res = tick_peer_ready(mut t, mut rt, pi, pid, now, config, mut ul_global, move out)
-            t.body = .Ready(move rt)
-            move res
-        }
-        .Pending(mf) => {
-            let res = tick_peer_pending(mut t, mut mf, pi, pid, now, config, move out)
-            t.body = .Pending(move mf)
-            move res
-        }
-    }
-}
-
-priv fn tick_peer_pending(mut t: TorrentRec, mut mf: MetaFetch, pi: u64, pid: u64, now: u64, config: TickConfig, move out: TickOut) -> TickOut {
-    let p_out = std.mem.take(mut t.peers[pi].outbox)
-    for m in move p_out { out.msgs.push(move m) }
-    if t.peers[pi].connected_ns == 0 { t.peers[pi].connected_ns = now }
-    // metadata exchange
-    if t.peers[pi].ext_metadata > 0 && mf.size > 0 && !mf.refused.contains(pid) {
-        let n = (mf.size + wire.METADATA_PIECE - 1) / wire.METADATA_PIECE
-        if mf.pieces.len() != n { mf.pieces = Vec.filled(n, []) }
-        if mf.asked.len() != n { mf.asked = Vec.filled(n, (0, 0)) }
-        let mine: u64 = 0
-        for k in 0..n { if mf.asked[k].0 == pid && mf.pieces[k].is_empty() { mine += 1 } }
-        for k in 0..n {
-            if mine >= META_PIPELINE { break }
-            if !mf.pieces[k].is_empty() { continue }
-            let a = mf.asked[k]
-            if a.0 == pid || (a.0 != 0 && now < a.1 + META_RETRY_NS) { continue }
-            out.msgs.push(ext_msg(t.peers[pi].ext_metadata, wire.encode_meta_request(k)))
-            mf.asked[k] = (pid, now)
-            mine += 1
-        }
-    }
-    // PEX while waiting for metadata (privacy is unknown until metadata arrives)
-    if config.pex_on && t.peers[pi].ext_pex > 0 && now > t.peers[pi].last_pex_ns && now - t.peers[pi].last_pex_ns > 60_000_000_000 {
-        t.peers[pi].last_pex_ns = now
-        let added: Vec<std.sys.SocketAddr> = []
-        for q in t.peers { if q.connected && q.id != pid && !q.incoming && added.len() < 50 { added.push(q.addr) } }
-        if !added.is_empty() { out.msgs.push(ext_msg(t.peers[pi].ext_pex, wire.encode_pex(added, []))) }
+    if t.is_ready() {
+        let _ = t.with_ready { mut t, mut rt => tick_peer_ready(mut t, mut rt, pi, pid, now, config, mut ul_global, mut out) }
+    } else {
+        let _ = t.with_pending { mut t, mut mf => tick_peer_pending(mut t, mut mf, pi, pid, now, config, mut out) }
     }
     move out
 }
 
-priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u64, now: u64, config: TickConfig, mut ul_global: Bucket, move out: TickOut) -> TickOut {
+priv fn tick_peer_pending(mut t: TorrentRec, mut mf: MetaFetch, pi: u64, pid: u64, now: u64, config: TickConfig, mut out: TickOut) {
+    let p_out = std.mem.take(mut t.peers[pi].outbox)
+    for m in move p_out { out.msgs.push(move m) }
+    if t.peers[pi].connected_ns == 0 { t.peers[pi].connected_ns = now }
+    tick_meta(mut mf, t.peers[pi].ext_metadata, pid, now, mut out)
+    maybe_send_pex(mut t, pi, pid, now, config.pex_on, false, mut out)
+}
+
+priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u64, now: u64, config: TickConfig, mut ul_global: Bucket, mut out: TickOut) {
     // seed-to-seed connections are useless: both sides have everything
     if t.state == .Seeding && t.peers[pi].connected && (t.peers[pi].has_all || (t.peers[pi].have.len > 0 && t.peers[pi].have.is_complete())) {
-        let key = PeerAddr { addr: t.peers[pi].addr }
+        let key = wire.AddrKey { addr: t.peers[pi].addr }
         if t.failures.len() < MAX_KNOWN_PEERS || t.failures.contains(key) { t.failures.insert(key, 99) }
         out.stop = true
-        return move out
+        return
     }
     // late bitfield materialization, once metadata exists
     if t.peers[pi].have.len != rt.picker.piece_count {
@@ -297,7 +264,7 @@ priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u
     // useless peers: choking us for 90s while we want data, and others are waiting
     if t.peers[pi].peer_choking && t.state == .Downloading {
         if t.peers[pi].choked_since_ns == 0 { t.peers[pi].choked_since_ns = now }
-        if now > t.peers[pi].choked_since_ns && now - t.peers[pi].choked_since_ns > 90_000_000_000 && !t.candidates.is_empty() { out.stop = true; return move out }
+        if now > t.peers[pi].choked_since_ns && now - t.peers[pi].choked_since_ns > 90_000_000_000 && !t.candidates.is_empty() { out.stop = true; return }
     } else { t.peers[pi].choked_since_ns = 0 }
     // download limit
     let dl_ok = config.dl_global_ok && t.dl_bucket.take(now, 0)
@@ -329,13 +296,7 @@ priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u
             }
         }
     }
-    // PEX every minute (strictly disabled on private torrents)
-    if config.pex_on && !rt.meta.private && t.peers[pi].ext_pex > 0 && now > t.peers[pi].last_pex_ns && now - t.peers[pi].last_pex_ns > 60_000_000_000 {
-        t.peers[pi].last_pex_ns = now
-        let added: Vec<std.sys.SocketAddr> = []
-        for q in t.peers { if q.connected && q.id != pid && !q.incoming && added.len() < 50 { added.push(q.addr) } }
-        if !added.is_empty() { out.msgs.push(ext_msg(t.peers[pi].ext_pex, wire.encode_pex(added, []))) }
-    }
+    maybe_send_pex(mut t, pi, pid, now, config.pex_on, rt.meta.private, mut out)
     // uploads: enforce BOTH global and per-torrent upload buckets per block
     if !t.peers[pi].am_choking && !t.peers[pi].uploads.is_empty() {
         let n: u64 = 0
@@ -369,7 +330,6 @@ priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u
             out.plans.push(ReadPlan { index: idx, offset: off, len, parts: rt.layout.parts(rt.layout.piece_offset(idx) + off, len) })
         }
     }
-    move out
 }
 
 /// Forgets a request we sent. Returns its length, or 0 when we had no such request open.
@@ -412,41 +372,32 @@ priv fn count_download(mut st: Session, ti: u64, n: u64, now: u64) {
 priv fn take_block(mut t: TorrentRec, pi: u64, pid: u64, index: u32, begin: u32, block: [u8], now: u64) -> (Option<Finished>, u64) {
     let n = block.len()
     let asked = remove_outstanding(mut t.peers[pi], index, begin)
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            if t.is_moving() {
-                rt.picker.release_block(pid, index, begin)
-                t.body = .Ready(move rt)
-                return (.None, n)
-            }
-            if asked != 0 && asked.to_u64() != n {
-                t.peers[pi].kill = true
-                rt.picker.release_block(pid, index, begin)
-                t.body = .Ready(move rt)
-                return (.None, n)
-            }
-            t.peers[pi].last_piece_ns = 0
-            t.peers[pi].downloaded += n
-            t.peers[pi].dl_window += n
-            t.downloaded += n
-            t.downloaded_session += n
-            t.dl_window += n
-            t.dl_bucket.charge(now, n)
-            if t.peers[pi].max_outstanding < 256 && t.peers[pi].outstanding.len() < 2 { t.peers[pi].max_outstanding += 4 }
-            let fin: Option<Finished> = if rt.picker.store_block(pid, index, begin, block) is .Some(done) {
-                let hash = rt.meta.piece_hash(done.index)
-                let parts = rt.layout.parts(rt.layout.piece_offset(done.index), done.len)
-                .Some(Finished { tid: t.id, index: done.index, len: done.len, blocks: move done.blocks, hash: move hash, parts: move parts, senders: move done.senders })
-            } else { .None }
-            t.body = .Ready(move rt)
-            (move fin, n)
+    let fin = t.with_ready({ mut t, mut rt =>
+        if t.is_moving() {
+            rt.picker.release_block(pid, index, begin)
+            return Option.None
         }
-        .Pending(mf) => {
-            t.body = .Pending(move mf)
-            (.None, n)
+        if asked != 0 && asked.to_u64() != n {
+            t.peers[pi].kill = true
+            rt.picker.release_block(pid, index, begin)
+            return Option.None
         }
-    }
+        t.peers[pi].last_piece_ns = 0
+        t.peers[pi].downloaded += n
+        t.peers[pi].dl_window += n
+        t.downloaded += n
+        t.downloaded_session += n
+        t.dl_window += n
+        t.dl_bucket.charge(now, n)
+        if t.peers[pi].max_outstanding < 256 && t.peers[pi].outstanding.len() < 2 { t.peers[pi].max_outstanding += 4 }
+        if rt.picker.store_block(pid, index, begin, block) is .Some(done) {
+            let hash = rt.meta.piece_hash(done.index)
+            let parts = rt.layout.parts(rt.layout.piece_offset(done.index), done.len)
+            return Option.Some(Finished { tid: t.id, index: done.index, len: done.len, blocks: move done.blocks, hash: move hash, parts: move parts, senders: move done.senders })
+        }
+        Option.None
+    }) ?? .None
+    (move fin, n)
 }
 
 pub fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message, now: u64 = 0, pex_on: bool = true) -> (Option<Finished>, u64) {
@@ -477,11 +428,7 @@ pub fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message, now: u64 
         .Cancel { index, begin, length } => t.peers[pi].uploads.retain { u => !(u.index == index && u.begin == begin && u.length == length) },
         .Reject { index, begin, .. } => {
             let _ = remove_outstanding(mut t.peers[pi], index, begin)
-            let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-            match move body {
-                .Ready(rt) => { rt.picker.release_block(pid, index, begin); t.body = .Ready(move rt) }
-                .Pending(mf) => { t.body = .Pending(move mf) }
-            }
+            let _ = t.with_ready { _, mut rt => rt.picker.release_block(pid, index, begin) }
         }
         .Piece { index, begin, block } => return take_block(mut t, pi, pid, index, begin, block, now),
         .Port { .. } => {}
@@ -495,14 +442,7 @@ pub fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message, now: u64 
                     t.peers[pi].client = h.client.clone()
                     if h.reqq > 0 { t.peers[pi].max_outstanding = std.num.clamp(h.reqq, 4, 256) }
                     if h.metadata_size > 0 && h.metadata_size <= metainfo.MAX_TORRENT_BYTES {
-                        let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-                        match move body {
-                            .Pending(mf) => {
-                                if mf.size == 0 { mf.size = h.metadata_size }
-                                t.body = .Pending(move mf)
-                            }
-                            .Ready(rt) => { t.body = .Ready(move rt) }
-                        }
+                        let _ = t.with_pending { _, mut mf => if mf.size == 0 { mf.size = h.metadata_size } }
                     }
                 }
             } else if id == wire.UT_METADATA {
@@ -521,89 +461,65 @@ pub fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message, now: u64 
 
 priv fn handle_have(mut t: TorrentRec, pi: u64, index: u32) {
     let i = index.to_u64()
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            if t.peers[pi].have.len != rt.picker.piece_count {
-                materialize_peer_bitfield(mut rt.picker, mut t.peers[pi])
-            }
-            if i < rt.picker.piece_count && !t.peers[pi].has_all && !t.peers[pi].have.has(i) {
-                t.peers[pi].have.set(i)
-                t.peers[pi].have_ver += 1
-                if t.peers[pi].avail_added {
-                    rt.picker.add_have(i)
-                } else {
-                    rt.picker.add_availability(false, t.peers[pi].have, 1)
-                    t.peers[pi].avail_added = true
-                }
-            }
-            t.body = .Ready(move rt)
+    if t.with_ready({ mut t, mut rt =>
+        if t.peers[pi].have.len != rt.picker.piece_count {
+            materialize_peer_bitfield(mut rt.picker, mut t.peers[pi])
         }
-        .Pending(mf) => {
-            // reject out-of-range Have before metadata to prevent memory exhaustion
-            if i >= metainfo.MAX_PIECES {
-                t.peers[pi].kill = true
-            } else if t.peers[pi].raw_haves.len() < MAX_RAW_HAVES {
-                t.peers[pi].raw_haves.push(index)
+        if i < rt.picker.piece_count && !t.peers[pi].has_all && !t.peers[pi].have.has(i) {
+            t.peers[pi].have.set(i)
+            t.peers[pi].have_ver += 1
+            if t.peers[pi].avail_added {
+                rt.picker.add_have(i)
+            } else {
+                rt.picker.add_availability(false, t.peers[pi].have, 1)
+                t.peers[pi].avail_added = true
             }
-            t.body = .Pending(move mf)
+        }
+    }).is_none() {
+        // reject out-of-range Have before metadata to prevent memory exhaustion
+        if i >= metainfo.MAX_PIECES {
+            t.peers[pi].kill = true
+        } else if t.peers[pi].raw_haves.len() < MAX_RAW_HAVES {
+            t.peers[pi].raw_haves.push(index)
         }
     }
 }
 
 priv fn handle_bitfield(mut t: TorrentRec, pi: u64, move bits: Vec<u8>) {
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
+    if t.is_ready() {
+        let _ = t.with_ready { mut t, mut rt =>
             let bf = wire.Bitfield.from_bytes(bits, rt.picker.piece_count)
             set_peer_pieces(mut rt.picker, mut t.peers[pi], false, move bf)
-            t.body = .Ready(move rt)
         }
-        .Pending(mf) => {
-            if bits.len() <= MAX_BITFIELD_BYTES {
-                t.peers[pi].raw_bitfield = move bits
-                t.peers[pi].has_all = false
-            } else {
-                t.peers[pi].kill = true
-            }
-            t.body = .Pending(move mf)
-        }
+    } else if bits.len() <= MAX_BITFIELD_BYTES {
+        t.peers[pi].raw_bitfield = move bits
+        t.peers[pi].has_all = false
+    } else {
+        t.peers[pi].kill = true
     }
 }
 
 priv fn handle_have_all(mut t: TorrentRec, pi: u64) {
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            let bf = wire.Bitfield.new(rt.picker.piece_count)
-            set_peer_pieces(mut rt.picker, mut t.peers[pi], true, move bf)
-            t.body = .Ready(move rt)
-        }
-        .Pending(mf) => {
-            t.peers[pi].has_all = true
-            t.peers[pi].raw_bitfield.clear()
-            t.peers[pi].raw_haves.clear()
-            t.peers[pi].have_ver += 1
-            t.body = .Pending(move mf)
-        }
+    if t.with_ready({ mut t, mut rt =>
+        let bf = wire.Bitfield.new(rt.picker.piece_count)
+        set_peer_pieces(mut rt.picker, mut t.peers[pi], true, move bf)
+    }).is_none() {
+        t.peers[pi].has_all = true
+        t.peers[pi].raw_bitfield.clear()
+        t.peers[pi].raw_haves.clear()
+        t.peers[pi].have_ver += 1
     }
 }
 
 priv fn handle_have_none(mut t: TorrentRec, pi: u64) {
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            let bf = wire.Bitfield.new(rt.picker.piece_count)
-            set_peer_pieces(mut rt.picker, mut t.peers[pi], false, move bf)
-            t.body = .Ready(move rt)
-        }
-        .Pending(mf) => {
-            t.peers[pi].has_all = false
-            t.peers[pi].raw_bitfield.clear()
-            t.peers[pi].raw_haves.clear()
-            t.peers[pi].have_ver += 1
-            t.body = .Pending(move mf)
-        }
+    if t.with_ready({ mut t, mut rt =>
+        let bf = wire.Bitfield.new(rt.picker.piece_count)
+        set_peer_pieces(mut rt.picker, mut t.peers[pi], false, move bf)
+    }).is_none() {
+        t.peers[pi].has_all = false
+        t.peers[pi].raw_bitfield.clear()
+        t.peers[pi].raw_haves.clear()
+        t.peers[pi].have_ver += 1
     }
 }
 
@@ -617,98 +533,4 @@ priv fn handle_request(mut t: TorrentRec, pi: u64, index: u32, begin: u32, lengt
     } else { false }
     if ok { t.peers[pi].uploads.push(BlockReq { index, begin, length }) }
     else if t.peers[pi].fast { t.peers[pi].outbox.push(wire.encode(.Reject { index, begin, length })) }
-}
-
-priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg) {
-    match mm.kind {
-        .Request => {
-            let ext = t.peers[pi].ext_metadata
-            if ext == 0 { return }
-            if t.body is .Ready(rt) {
-                let start = mm.piece * wire.METADATA_PIECE
-                if start < rt.meta.raw.len() {
-                    let end = std.num.min(start + wire.METADATA_PIECE, rt.meta.raw.len())
-                    let data = rt.meta.raw.view_of()[start..end].to_vec()
-                    t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_data(mm.piece, rt.meta.raw.len(), data)))
-                    return
-                }
-            }
-            t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_reject(mm.piece)))
-        }
-        .Reject => {
-            let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-            match move body {
-                .Pending(mf) => {
-                    if !mf.refused.contains(pid) { mf.refused.push(pid) }
-                    for a in mut mf.asked { if a.0 == pid { a = (0, 0) } }
-                    t.body = .Pending(move mf)
-                }
-                .Ready(rt) => { t.body = .Ready(move rt) }
-            }
-        }
-        .Data => {
-            let parsed: Option<Result<metainfo.Info, metainfo.Error>> = .None
-            let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-            match move body {
-                .Pending(mf) => {
-                    if mm.piece < mf.pieces.len() && !mm.data.is_empty() {
-                        mf.pieces[mm.piece] = move mm.data
-                        let complete = for p in mf.pieces { if p.is_empty() { break false } } else { true }
-                        if complete {
-                            let raw: Vec<u8> = []
-                            for p in mf.pieces { for b in p { raw.push(b) } }
-                            if !sha1_eq(raw, t.info_hash) {
-                                mf.pieces = Vec.filled(mf.pieces.len(), [])
-                                mf.asked = Vec.filled(mf.pieces.len(), (0, 0))
-                            } else {
-                                parsed = .Some(try metainfo.parse_info(raw))
-                            }
-                        }
-                    }
-                    t.body = .Pending(move mf)
-                }
-                .Ready(rt) => { t.body = .Ready(move rt) }
-            }
-            if parsed is .Some(res) {
-                match move res {
-                    .Ok(info) => attach_meta(mut t, move info),
-                    .Err(e) => {
-                        // the hash matched, so every peer would send the same refused metadata
-                        t.state = .Error
-                        t.error_msg = "torrent refused: $e"
-                        t.paused = true
-                        t.dirty = true
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Installs metadata and prepares `ReadyTorrent`; drops all `MetaFetch` buffers automatically.
-pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
-    let root = if t.in_temp && !t.temp_dir.is_empty() { t.temp_dir.clone() } else { t.save_path.clone() }
-    let layout = storage.Layout.new(info, root)
-    let file_prio: Vec<u8> = Vec.filled(layout.paths.len(), 1)
-    let prev = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move prev {
-        .Pending(mf) => {
-            if mf.file_prio.len() == layout.paths.len() {
-                file_prio = move mf.file_prio
-            } else if !mf.select_only.is_empty() {
-                for i in 0..layout.paths.len() { file_prio[i] = if mf.select_only.contains(i) { 1 } else { 0 } }
-            }
-        }
-        .Ready(old) => {
-            if old.picker.file_prio.len() == layout.paths.len() { file_prio = move old.picker.file_prio }
-        }
-    }
-    if !t.custom_name { t.name = info.name.clone() }
-    let picker = PiecePicker.new(info, layout, move file_prio, t.first_last_first)
-    picker.prio_ver += 1
-    t.body = .Ready(ReadyTorrent { meta: move info, layout: move layout, picker: move picker })
-    // known at once, not at the manager's next round
-    if t.state == .Metadata { t.state = if t.paused { .Paused } else { .Downloading } }
-    t.check_requested = true
-    t.dirty = true
 }

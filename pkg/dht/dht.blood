@@ -3,35 +3,9 @@ namespace dht
 pub const K: u64 = 8
 pub const MAX_NODES: u64 = 2000
 pub const MAX_STORE_HASHES: u64 = 2000
+priv const MAX_PROBES: u64 = 128
 
 pub const BOOTSTRAP: [str; 4] = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"]
-
-/// SipHash-capable key wrapper around `std.sys.SocketAddr` for `std.SecureMap`.
-@derive(Copy, Eq)
-pub struct AddrKey { pub addr: std.sys.SocketAddr }
-
-impl std.SipHash for AddrKey {
-    fn sip_hash(x: AddrKey, key: std.crypto.SipKey) -> u64 {
-        match x.addr {
-            .V4 { ip, port } => {
-                let v = (ip.addr.to_u64() << 16) | port.to_u64()
-                key.hash13_le(v, 6)
-            }
-            .V6 { ip, port, scope_id } => {
-                let buf: [u8; 23] = [
-                    6,
-                    (ip.hi >> 56).to_u8(), ((ip.hi >> 48) & 255).to_u8(), ((ip.hi >> 40) & 255).to_u8(), ((ip.hi >> 32) & 255).to_u8(),
-                    ((ip.hi >> 24) & 255).to_u8(), ((ip.hi >> 16) & 255).to_u8(), ((ip.hi >> 8) & 255).to_u8(), (ip.hi & 255).to_u8(),
-                    (ip.lo >> 56).to_u8(), ((ip.lo >> 48) & 255).to_u8(), ((ip.lo >> 40) & 255).to_u8(), ((ip.lo >> 32) & 255).to_u8(),
-                    ((ip.lo >> 24) & 255).to_u8(), ((ip.lo >> 16) & 255).to_u8(), ((ip.lo >> 8) & 255).to_u8(), (ip.lo & 255).to_u8(),
-                    (port >> 8).to_u8(), (port & 255).to_u8(),
-                    (scope_id >> 24).to_u8(), ((scope_id >> 16) & 255).to_u8(), ((scope_id >> 8) & 255).to_u8(), (scope_id & 255).to_u8(),
-                ]
-                key.hash13(buf)
-            }
-        }
-    }
-}
 
 priv fn make_sip_key(secret: [u8], tag: str) -> std.crypto.SipKey {
     let b = std.bytes.Bytes.new()
@@ -57,25 +31,38 @@ priv fn search_sip_key(secret: [u8], ih: [u8], now: u64) -> std.crypto.SipKey {
     ])
 }
 
-priv fn zero_sip_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-}
+/// An outstanding bootstrap/table-discovery `find_node` probe.
+priv struct Probe { tx: Vec<u8>, addr: std.sys.SocketAddr }
 
 /// A small DHT node: a flat routing table plus a peer store for announces we receive.
+/// Always construct with `Dht.new` so `store` has a keyed SipHash seed.
 pub struct Dht {
     pub id: Vec<u8>,
     pub nodes: Vec<Node> = [],
-    pub store: std.SecureMap<Vec<u8>, Vec<std.sys.SocketAddr>> = std.SecureMap.with_key(zero_sip_key()),
+    pub store: std.SecureMap<Vec<u8>, Vec<std.sys.SocketAddr>>,
     pub secret: Vec<u8>,
     pub tx: u64 = 0,
-    priv store_seeded: bool = false,
+    priv probes: Vec<Probe> = [],
     priv evict_cursor: u64 = 0,
 }
 
 /// Constructs a DHT node with its peer store keyed from `secret`.
 pub fn Dht.new(move id: Vec<u8>, move secret: Vec<u8>) -> Dht {
     let store: std.SecureMap<Vec<u8>, Vec<std.sys.SocketAddr>> = std.SecureMap.with_key(make_sip_key(secret, "dht-store"))
-    Dht { id: move id, store: move store, secret: move secret, store_seeded: true }
+    Dht { id: move id, store: move store, secret: move secret }
+}
+
+priv fn Dht.record_probe(mut d: Dht, move tx: Vec<u8>, addr: std.sys.SocketAddr) {
+    if d.probes.len() >= MAX_PROBES {
+        let _ = d.probes.try_remove(0)
+    }
+    d.probes.push(Probe { tx: move tx, addr })
+}
+
+priv fn Dht.take_probe(mut d: Dht, t: [u8], from: std.sys.SocketAddr) -> bool {
+    let .Some(i) = d.probes.find_index({ p => p.tx == t && p.addr == from }) else { return false }
+    let _ = d.probes.try_remove(i)
+    true
 }
 
 pub fn Dht.add_node(mut d: Dht, move n: Node) {
@@ -107,6 +94,7 @@ priv fn Dht.note_fail(mut d: Dht, n: Node) {
 }
 
 pub fn Dht.closest(d: Dht, target: [u8], n: u64) -> Vec<Node> {
+    if target.len() != 20 { return [] }
     let idx: Vec<u64> = []
     for i in 0..d.nodes.len() { if d.nodes[i].fails < 3 { idx.push(i) } }
     idx.sort_by { (a: u64, b: u64) -> Ordering => closer(target, d.nodes[a].id, d.nodes[b].id) }
@@ -131,14 +119,21 @@ priv fn Dht.token_for(d: Dht, a: std.sys.SocketAddr) -> Vec<u8> {
 /// Answers a query from another node; returns the reply datagram, if any.
 pub fn Dht.answer(mut d: Dht, from: std.sys.SocketAddr, move m: Msg, now: u64) -> Option<Vec<u8>> {
     let .Query { t, q, id, target, info_hash, port, token, implied_port } = move m else { return .None }
-    d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
+    if id.len() != 20 { return .None }
     let me = bencode.entry("id", .Bytes(d.id.clone()))
-    if q == "ping" { return .Some(response(t, [me])) }
+    if q == "ping" {
+        d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
+        return .Some(response(t, [me]))
+    }
     if q == "find_node" {
+        if target.len() != 20 { return .None }
+        d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
         let nodes = compact_nodes(d.closest(target, K))
         return .Some(response(t, [me, bencode.entry("nodes", .Bytes(move nodes))]))
     }
     if q == "get_peers" {
+        if info_hash.len() != 20 { return .None }
+        d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
         let tok = d.token_for(from)
         let fields: Vec<bencode.Entry> = [me, bencode.entry("token", .Bytes(move tok))]
         if d.store.get_view(info_hash) is .Some(ps) {
@@ -152,10 +147,7 @@ pub fn Dht.answer(mut d: Dht, from: std.sys.SocketAddr, move m: Msg, now: u64) -
     }
     if q == "announce_peer" {
         if token != d.token_for(from) || info_hash.len() != 20 { return .None }
-        if !d.store_seeded && d.store.is_empty() {
-            d.store = std.SecureMap.with_key(make_sip_key(d.secret, "dht-store"))
-            d.store_seeded = true
-        }
+        d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
         let p: std.sys.SocketAddr = match from { .V4 { ip, port: src } => .V4 { ip, port: if implied_port { src } else { port } }, other => other }
         let existing = d.store.get_cloned(info_hash)
         let is_new = existing.is_none()
@@ -191,10 +183,9 @@ pub fn recv(fd: std.os.Fd) -> Option<(std.sys.SocketAddr, Vec<u8>)> needs { std.
 
 priv fn resolve_v4(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
     if wire.parse_ipv4(host) is .Some(ip) { return .Some(.V4 { ip, port }) }
-    let .Ok(addrs) = try std.sys.Dns.resolve(host) else { return .None }
-    for a in addrs {
-        if wire.parse_ipv4(a) is .Some(ip) { return .Some(.V4 { ip, port }) }
-    }
+    let .Ok(hosts) = try std.sys.Dns.resolve(host) else { return .None }
+    let .Ok(addrs) = try std.sys.SocketAddr.from_dns(hosts, port) else { return .None }
+    for a in addrs { if a.is_v4() { return .Some(a) } }
     .None
 }
 
@@ -204,7 +195,9 @@ pub fn bootstrap(mut d: Dht, fd: std.os.Fd) needs { std.sys.Net, std.sys.Dns } {
         let .Some(hp) = wire.host_port(b, 6881) else { continue }
         let .Some(a) = resolve_v4(hp.0, hp.1) else { continue }
         let t = d.next_tx()
-        send(fd, a, find_node(t, d.id, d.id))
+        let pkt = find_node(t, d.id, d.id)
+        d.record_probe(move t, a)
+        send(fd, a, pkt)
     }
 }
 
@@ -224,7 +217,7 @@ pub struct Search {
     pub tag: u64,
     pub ih: Vec<u8>,
     pub started_ns: u64,
-    pub queried: std.SecureMap<AddrKey, bool> = std.SecureMap.with_key(zero_sip_key()),
+    pub queried: std.SecureMap<wire.AddrKey, bool>,
     pub pending: Vec<Pending> = [],
     pub cands: Vec<Node> = [],
     /// Ids of the closest nodes that answered, nearest first, at most K.
@@ -238,7 +231,7 @@ pub struct Search {
 }
 
 pub fn Search.new(d: Dht, tag: u64, ih: [u8], now: u64) -> Search {
-    let queried: std.SecureMap<AddrKey, bool> = std.SecureMap.with_key(search_sip_key(d.secret, ih, now))
+    let queried: std.SecureMap<wire.AddrKey, bool> = std.SecureMap.with_key(search_sip_key(d.secret, ih, now))
     Search { tag, ih: ih.to_vec(), started_ns: now, queried: move queried, cands: d.closest(ih, 32) }
 }
 
@@ -263,10 +256,10 @@ pub fn Search.next_queries(mut s: Search, mut d: Dht, now: u64) -> Vec<(std.sys.
         s.cands.sort_by { (a: Node, b: Node) -> Ordering => closer(ih, a.id, b.id) }
         let keep: Vec<Node> = []
         for c in s.cands {
-            if s.queried.contains(AddrKey { addr: c.addr }) { continue }
+            if s.queried.contains(wire.AddrKey { addr: c.addr }) { continue }
             if s.pending.len() >= ALPHA { keep.push(c.clone()); continue }
             if !s.useful(c.id) { continue }
-            s.queried.insert(AddrKey { addr: c.addr }, true)
+            s.queried.insert(wire.AddrKey { addr: c.addr }, true)
             let t = d.next_tx()
             out.push((c.addr, get_peers(t, d.id, s.ih)))
             s.pending.push(Pending { tx: move t, node: c.clone(), sent_ns: now })
@@ -296,7 +289,7 @@ pub fn Search.on_response(mut s: Search, mut d: Dht, from: std.sys.SocketAddr, t
     if !token.is_empty() && id.len() == 20 { s.tokens.push((move n, token.to_vec())) }
     for x in move nodes {
         d.add_node(x.clone())
-        if !s.queried.contains(AddrKey { addr: x.addr }) && s.useful(x.id) { s.cands.push(move x) }
+        if !s.queried.contains(wire.AddrKey { addr: x.addr }) && s.useful(x.id) { s.cands.push(move x) }
     }
     if s.cands.len() > 200 {
         let ih = s.ih.clone()
@@ -319,13 +312,13 @@ pub fn Search.announces(mut s: Search, mut d: Dht, port: u16) -> Vec<(std.sys.So
     move out
 }
 
-/// One datagram: answers queries, feeds responses to the search that asked, and otherwise
-/// uses them to fill the routing table.
-priv fn handle(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, from: std.sys.SocketAddr, data: [u8], now: u64) needs { std.sys.Net } {
-    let .Some(m) = decode(data) else { return }
+/// Processes one decoded message (pure state + outbound datagrams, testable without sockets).
+pub fn on_datagram(mut d: Dht, mut searches: Vec<Search>, from: std.sys.SocketAddr, data: [u8], now: u64) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let out: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+    let .Some(m) = decode(data) else { return move out }
     if m is .Query { .. } {
-        if d.answer(from, move m, now) is .Some(reply) { send(fd, from, reply) }
-        return
+        if d.answer(from, move m, now) is .Some(reply) { out.push((from, move reply)) }
+        return move out
     }
     match move m {
         .Query { .. } => {}
@@ -333,15 +326,21 @@ priv fn handle(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, from: std.s
             let mine = searches.find_index({ s => !s.done && s.pending.find_index({ p => p.tx == t && p.node.addr == from }).is_some() })
             if mine is .Some(si) {
                 let _ = searches[si].on_response(mut d, from, t, id, move nodes, values, token, now)
-                return
+                return move out
             }
+            // only accept unsolicited non-search responses that answer a probe we actually sent
+            // (prevents UDP reflection/amplification from forged responses)
+            if !d.take_probe(t, from) { return move out }
             d.add_node(Node { id: move id, addr: from, seen_ns: now })
-            // grow the table while it is small
             let small = d.nodes.len() < 300
+            let sent_probes: u64 = 0
             for x in move nodes {
-                if small {
+                if small && sent_probes < K {
                     let tx = d.next_tx()
-                    send(fd, x.addr, find_node(tx, d.id, d.id))
+                    let pkt = find_node(tx, d.id, d.id)
+                    d.record_probe(move tx, x.addr)
+                    out.push((x.addr, move pkt))
+                    sent_probes += 1
                 }
                 d.add_node(move x)
             }
@@ -350,12 +349,15 @@ priv fn handle(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, from: std.s
             for s in mut searches { s.pending.retain { p => !(p.tx == t && p.node.addr == from) } }
         }
     }
+    move out
 }
 
 /// Runs the node for up to `ms` milliseconds: sends what the searches want to ask and
-/// handles whatever arrives. Returns early when a search has new peers or has finished.
-pub fn pump(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, ms: u64) needs { std.sys.Net, std.sys.Clock } {
+/// handles whatever arrives, waiting on `slot` when `use_poll` is true. Returns early when a
+/// search has new peers or has finished.
+pub fn pump(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, ms: u64, mut slot: std.sync.IoSlot, src: std.sync.WaitSource, use_poll: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let start = std.sys.Clock.now()
+    let budget = ms * 1_000_000
     loop {
         let now = std.sys.Clock.now()
         let news = false
@@ -369,17 +371,21 @@ pub fn pump(mut d: Dht, fd: std.os.Fd, mut searches: Vec<Search>, ms: u64) needs
         while got < 64 {
             let pkt = recv(fd)
             let .Some(p) = move pkt else { break }
-            handle(mut d, fd, mut searches, p.0, p.1, now)
+            for q in on_datagram(mut d, mut searches, p.0, p.1, now) { send(fd, q.0, q.1) }
             got += 1
         }
         for s in searches { if !s.fresh.is_empty() || s.done { news = true } }
-        if news || now - start >= ms * 1_000_000 { break }
-        if got == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+        let elapsed = now - start
+        if news || elapsed >= budget { break }
+        if got == 0 {
+            let rem = budget - elapsed
+            if use_poll {
+                let until = std.sync.wait_clock_ns() + std.num.min(rem, 50_000_000)
+                let w: Option<Option<u32>> = try std.sync.wait_any(mut slot, [src], .Some(until))
+                let _ = w
+            } else {
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(rem, 10_000_000).to_i64() })
+            }
+        }
     }
-}
-
-/// Handles background traffic for up to `ms` milliseconds.
-pub fn serve(mut d: Dht, fd: std.os.Fd, ms: u64) needs { std.sys.Net, std.sys.Clock } {
-    let none: Vec<Search> = []
-    pump(mut d, fd, mut none, ms)
 }

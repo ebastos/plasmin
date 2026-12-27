@@ -32,85 +32,67 @@ pub fn disk_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files:
 
 priv fn store_piece(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move f: Finished) needs { std.sys.Fs, std.sys.Clock } {
     let data = assemble_blocks(f.len, f.blocks)
-    let ok = sha1_eq(data, f.hash)
+    let ok = metainfo.sha1_eq(data, f.hash)
     if ok {
         let w = try storage.write_parts(files, f.parts, data)
         if w is .Err(e) {
             // the data was good but is not on disk: the piece stays wanted and nobody is blamed
             std.sync.Shared.with_mutex(s, { mut st =>
                 set_error(mut st, f.tid, "write failed: ${e.kind.message()} ${e.path}")
-                if st.find_id(f.tid) is .Some(ti) { st.torrents[ti].piece_done(f.index, false) }
+                let _ = st.with_torrent_id(f.tid, { mut t => t.piece_done(f.index, false) })
             })
             return
         }
     }
     let done_ns = now_ns()
-    std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, f.tid, f.index, ok, data.len(), f.senders, done_ns) })
-}
-
-pub fn sha1_eq(data: [u8], want: [u8]) -> bool {
-    let h = std.crypto.sha1(data)
-    if want.len() != 20 { return false }
-    for i in 0..20 { if h[i] != want[i] { return false } }
-    true
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let note = st.with_torrent_id(f.tid, { mut t =>
+            if ok { t.last_verified_ns = done_ns }
+            finish_piece_t(mut t, f.index, ok, data.len(), f.senders)
+        }) ?? ""
+        if !note.is_empty() { st.push_log(note) }
+    })
 }
 
 pub fn set_error(mut st: Session, tid: u64, msg: str) {
-    let .Some(ti) = st.find_id(tid) else { return }
-    st.torrents[ti].state = .Error
-    st.torrents[ti].error_msg = msg.clone()
-    st.torrents[ti].paused = true
-    st.torrents[ti].dirty = true
+    let _ = st.with_torrent_id(tid, { mut t =>
+        t.state = .Error
+        t.error_msg = msg.clone()
+        t.paused = true
+        t.dirty = true
+    })
     st.push_log("error: $msg")
-}
-
-priv fn finish_piece(mut st: Session, tid: u64, index: u64, ok: bool, len: u64, senders: Vec<u64>, now: u64) {
-    let .Some(ti) = st.find_id(tid) else { return }
-    if ok { st.torrents[ti].last_verified_ns = now }
-    let note = finish_piece_t(mut st.torrents[ti], index, ok, len, senders)
-    if !note.is_empty() { st.push_log(note) }
 }
 
 /// Records a verified or failed piece and holds its senders to account. Returns a log line, or "".
 pub fn finish_piece_t(mut t: TorrentRec, index: u64, ok: bool, len: u64, senders: Vec<u64>) -> str {
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    let note = match move body {
-        .Ready(rt) => {
-            rt.picker.piece_done(index, ok)
-            let msg = if ok {
-                t.dirty = true
-                rt.picker.exclusive.remove(index)
-                // a clean piece sent alone ends a peer's parole
-                if senders.len() == 1 { if t.find_peer(senders[0]) is .Some(pi) { t.peers[pi].parole = false } }
-                ""
-            } else {
-                t.wasted += len
-                if senders.len() == 1 {
-                    // every byte came from one peer, so the bad data is certainly its own
-                    if t.find_peer(senders[0]) is .Some(pi) {
-                        let addr = t.peers[pi].addr
-                        t.peers[pi].hash_fails += 1
-                        t.peers[pi].kill = true
-                        if !t.peers[pi].incoming { t.ban_addr(addr) }
-                        "banned ${addr_str(addr)}: sent a corrupt piece $index of ${t.name}"
-                    } else { "" }
-                } else {
-                    // several senders and no way to tell which one lied: fetch the piece again from a single
-                    // peer, and keep every sender to pieces of its own until it proves itself
-                    rt.picker.exclusive.insert(index)
-                    for pid in senders {
-                        if t.find_peer(pid) is .Some(pi) { t.peers[pi].hash_fails += 1; t.peers[pi].parole = true }
-                    }
-                    "piece $index of ${t.name} failed its hash with ${senders.len()} senders; retrying from one peer"
-                }
+    t.with_ready({ mut t, mut rt =>
+        rt.picker.piece_done(index, ok)
+        if ok {
+            t.dirty = true
+            rt.picker.exclusive.remove(index)
+            // a clean piece sent alone ends a peer's parole
+            if senders.len() == 1 { if t.find_peer(senders[0]) is .Some(pi) { t.peers[pi].parole = false } }
+            return ""
+        }
+        t.wasted += len
+        if senders.len() == 1 {
+            // every byte came from one peer, so the bad data is certainly its own
+            if t.find_peer(senders[0]) is .Some(pi) {
+                let addr = t.peers[pi].addr
+                t.peers[pi].hash_fails += 1
+                t.peers[pi].kill = true
+                if !t.peers[pi].incoming { t.ban_addr(addr) }
+                return "banned ${wire.addr_str(addr)}: sent a corrupt piece $index of ${t.name}"
             }
-            t.body = .Ready(move rt)
-            move msg
+            return ""
         }
-        .Pending(mf) => {
-            t.body = .Pending(move mf)
-            ""
+        // several senders and no way to tell which one lied: fetch the piece again from a single
+        // peer, and keep every sender to pieces of its own until it proves itself
+        rt.picker.exclusive.insert(index)
+        for pid in senders {
+            if t.find_peer(pid) is .Some(pi) { t.peers[pi].hash_fails += 1; t.peers[pi].parole = true }
         }
-    }
-    move note
+        "piece $index of ${t.name} failed its hash with ${senders.len()} senders; retrying from one peer"
+    }) ?? ""
 }

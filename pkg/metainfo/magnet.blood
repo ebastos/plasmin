@@ -37,9 +37,11 @@ priv fn parse_select(v: str) -> Vec<u64> {
         if part.contains("-") {
             let ab = part.split("-")
             if ab.len() == 2 {
-                let a = std.num.parse_u64(ab[0]) ?? 0
-                let b = std.num.parse_u64(ab[1]) ?? 0
-                if b >= a && b - a < 100000 { for i in a..=b { out.push(i) } }
+                let a: Option<u64> = try std.num.parse_u64(ab[0])
+                let b: Option<u64> = try std.num.parse_u64(ab[1])
+                if a is .Some(lo) && b is .Some(hi) && hi >= lo && hi - lo < 100000 {
+                    for i in lo..=hi { out.push(i) }
+                }
             }
         } else {
             let n: Option<u64> = try std.num.parse_u64(part)

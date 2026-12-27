@@ -97,7 +97,7 @@ dialog::backdrop{background:#0006}dialog label{display:block;margin:8px 0 3px;co
 
 <script>
 const $=s=>document.querySelector(s);
-let T=[],sel=new Set(),cur=null,filter='all',cat=null,tag=null,sortKey='priority',sortRev=false,tab='general',S={},RID=0;
+let T=[],sel=new Set(),cur=null,filter='all',cat=null,tag=null,sortKey='priority',sortRev=false,tab='general',S={},RID=0,refreshing=false,loggingIn=false;
 const cols=[['priority','#'],['name','Name'],['size','Size'],['progress','Progress'],['state','Status'],['num_seeds','Seeds'],['num_leechs','Peers'],['dlspeed','Down'],['upspeed','Up'],['eta','ETA'],['ratio','Ratio'],['category','Category'],['added_on','Added']];
 const fl=[['all','All'],['downloading','Downloading'],['seeding','Seeding'],['completed','Completed'],['running','Running'],['stopped','Paused'],['active','Active'],['inactive','Inactive'],['stalled','Stalled'],['checking','Checking'],['errored','Errored']];
 const prioNames={0:'Skip',1:'Normal',6:'High',7:'Maximum'};
@@ -106,7 +106,8 @@ function eta(s){if(s>=8640000)return '∞';if(!s)return '';const d=Math.floor(s/
 function dt(t){return t>0?new Date(t*1000).toLocaleString():''}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(p,data){const o={method:'POST'};if(data instanceof FormData)o.body=data;else if(data)o.body=new URLSearchParams(data);const r=await fetch('/api/v2/'+p,o);if(r.status==403){login();throw 'auth'}const t=await r.text();try{return JSON.parse(t)}catch(e){return t}}
-async function login(){const u=prompt('Username','admin');const p=prompt('Password');if(p!=null){await fetch('/api/v2/auth/login',{method:'POST',body:new URLSearchParams({username:u,password:p})});refresh()}}
+async function login(){if(loggingIn)return;loggingIn=true;try{const u=prompt('Username','admin');const p=prompt('Password');if(p!=null){await fetch('/api/v2/auth/login',{method:'POST',body:new URLSearchParams({username:u,password:p})});refresh()}}finally{loggingIn=false}}
+async function ensureCategory(c){if(c&&!(S.categories&&Object.prototype.hasOwnProperty.call(S.categories,c)))await api('torrents/createCategory',{category:c}).catch(()=>0)}
 function matchesFilter(t,f){
   if(cat!==null&&t.category!==cat)return false;if(tag!==null&&!t.tags.split(', ').includes(tag))return false;
   const q=$('#q').value.toLowerCase();if(q&&!t.name.toLowerCase().includes(q))return false;
@@ -114,20 +115,27 @@ function matchesFilter(t,f){
 function matches(t){return matchesFilter(t,filter)}
 function stateLabel(s){return {downloading:'Downloading',uploading:'Seeding',stalledDL:'Stalled',stalledUP:'Seeding',pausedDL:'Paused',pausedUP:'Completed',queuedDL:'Queued',queuedUP:'Queued',checkingDL:'Checking',checkingUP:'Checking',metaDL:'Metadata',forcedMetaDL:'[F] Metadata',forcedDL:'[F] Downloading',forcedUP:'[F] Seeding',error:'Error'}[s]||s}
 function render(){
-  $('#head').innerHTML=cols.map(c=>`<th onclick="sortBy('${c[0]}')">${c[1]}${sortKey==c[0]?(sortRev?' ▼':' ▲'):''}</th>`).join('');
+  $('#head').innerHTML=cols.map(c=>`<th data-col="${c[0]}">${c[1]}${sortKey==c[0]?(sortRev?' ▼':' ▲'):''}</th>`).join('');
   let rows=T.filter(matches).sort((a,b)=>{const x=a[sortKey],y=b[sortKey];const r=typeof x=='string'?x.localeCompare(y):x-y;return sortRev?-r:r});
-  $('#rows').innerHTML=rows.map(t=>`<tr data-h="${t.hash}" class="${sel.has(t.hash)?'sel':''}" onclick="pick(event,'${t.hash}')" ondblclick="toggle('${t.hash}')" oncontextmenu="ctx(event,'${t.hash}')">
+  $('#rows').innerHTML=rows.map(t=>`<tr data-h="${esc(t.hash)}" class="${sel.has(t.hash)?'sel':''}">
    <td>${t.priority}</td><td class="name" title="${esc(t.name)}">${esc(t.name)}</td><td>${sz(t.size)}</td>
    <td><div class="bar ${t.progress>=1?'done':''}"><i style="width:${(t.progress*100).toFixed(1)}%"></i><span>${(t.progress*100).toFixed(1)}%</span></div></td>
-   <td><span class="state s-${t.state}">${stateLabel(t.state)}</span></td><td>${t.num_seeds} (${t.num_complete})</td><td>${t.num_leechs} (${t.num_incomplete})</td>
+   <td><span class="state s-${esc(t.state)}">${stateLabel(t.state)}</span></td><td>${t.num_seeds} (${t.num_complete})</td><td>${t.num_leechs} (${t.num_incomplete})</td>
    <td>${t.dlspeed?sz(t.dlspeed)+'/s':''}</td><td>${t.upspeed?sz(t.upspeed)+'/s':''}</td><td>${eta(t.eta)}</td><td>${t.ratio.toFixed(2)}</td><td>${esc(t.category)}</td><td>${dt(t.added_on)}</td></tr>`).join('');
   const count=f=>T.filter(t=>matchesFilter(t,f)).length;
-  $('#filters').innerHTML=fl.map(f=>`<li class="${filter==f[0]?'on':''}" onclick="filter='${f[0]}';render()"><span>${f[1]}</span><span>${count(f[0])}</span></li>`).join('');
+  $('#filters').innerHTML=fl.map(f=>`<li data-filter="${f[0]}" class="${filter==f[0]?'on':''}"><span>${f[1]}</span><span>${count(f[0])}</span></li>`).join('');
   const cats=Object.keys(S.categories||{});
-  $('#cats').innerHTML=`<li class="${cat===null?'on':''}" onclick="cat=null;render()">All</li><li class="${cat===''?'on':''}" onclick="cat='';render()">Uncategorized</li>`+cats.map(c=>`<li class="${cat===c?'on':''}" onclick="cat=${esc(JSON.stringify(c))};render()">${esc(c)}</li>`).join('');
+  $('#cats').innerHTML=`<li data-cat-all="1" class="${cat===null?'on':''}">All</li><li data-cat="" class="${cat===''?'on':''}">Uncategorized</li>`+cats.map(c=>`<li data-cat="${esc(c)}" class="${cat===c?'on':''}">${esc(c)}</li>`).join('');
   $('#catlist').innerHTML=cats.map(c=>`<option value="${esc(c)}">`).join('');
-  $('#tags').innerHTML=`<li class="${tag===null?'on':''}" onclick="tag=null;render()">All</li>`+(S.tags||[]).map(g=>`<li class="${tag===g?'on':''}" onclick="tag=${esc(JSON.stringify(g))};render()">${esc(g)}</li>`).join('');
+  $('#tags').innerHTML=`<li data-tag-all="1" class="${tag===null?'on':''}">All</li>`+(S.tags||[]).map(g=>`<li data-tag="${esc(g)}" class="${tag===g?'on':''}">${esc(g)}</li>`).join('');
 }
+$('#head').addEventListener('click',e=>{const th=e.target.closest('th[data-col]');if(th)sortBy(th.dataset.col)});
+$('#rows').addEventListener('click',e=>{const tr=e.target.closest('tr[data-h]');if(tr)pick(e,tr.dataset.h)});
+$('#rows').addEventListener('dblclick',e=>{const tr=e.target.closest('tr[data-h]');if(tr)toggle(tr.dataset.h)});
+$('#rows').addEventListener('contextmenu',e=>{const tr=e.target.closest('tr[data-h]');if(tr)ctx(e,tr.dataset.h)});
+$('#filters').addEventListener('click',e=>{const li=e.target.closest('li[data-filter]');if(li){filter=li.dataset.filter;render()}});
+$('#cats').addEventListener('click',e=>{const li=e.target.closest('li');if(!li)return;cat=li.dataset.catAll?null:li.dataset.cat;render()});
+$('#tags').addEventListener('click',e=>{const li=e.target.closest('li');if(!li)return;tag=li.dataset.tagAll?null:li.dataset.tag;render()});
 function sortBy(k){if(sortKey==k)sortRev=!sortRev;else{sortKey=k;sortRev=false}render()}
 function pick(e,h){if(!(e.ctrlKey||e.metaKey))sel.clear();sel.has(h)&&(e.ctrlKey||e.metaKey)?sel.delete(h):sel.add(h);cur=h;render();details()}
 function toggle(h){const t=T.find(x=>x.hash==h);api(/^paused/.test(t.state)?'torrents/start':'torrents/stop',{hashes:h}).then(refresh)}
@@ -138,7 +146,7 @@ function ctx(e,h){e.preventDefault();if(!sel.has(h)){sel.clear();sel.add(h);cur=
   const t=T.find(x=>x.hash==h);const m=$('#menu');
   const items=[['Start',()=>act('start')],['Pause',()=>act('stop')],['Force start',()=>act('setForceStart',{value:true})],'-',['Remove…',removeSel],'-',
     ['Set location…',()=>{const p=prompt('New location',t.save_path);p&&act('setLocation',{location:p})}],['Rename…',()=>{const n=prompt('New name',t.name);n&&api('torrents/rename',{hash:h,name:n}).then(refresh)}],
-    ['Category…',()=>{const c=prompt('Category',t.category);c!=null&&api('torrents/createCategory',{category:c}).catch(()=>0).then(()=>act('setCategory',{category:c}))}],
+    ['Category…',()=>{const c=prompt('Category',t.category);c!=null&&ensureCategory(c).then(()=>act('setCategory',{category:c}))}],
     ['Add tags…',()=>{const g=prompt('Tags (comma separated)');g&&act('addTags',{tags:g})}],
     ['Limit download…',()=>{const v=prompt('Download limit KiB/s (0 = none)',t.dl_limit/1024);v!=null&&act('setDownloadLimit',{limit:Math.round(v*1024)})}],
     ['Limit upload…',()=>{const v=prompt('Upload limit KiB/s (0 = none)',t.up_limit/1024);v!=null&&act('setUploadLimit',{limit:Math.round(v*1024)})}],
@@ -146,12 +154,23 @@ function ctx(e,h){e.preventDefault();if(!sel.has(h)){sel.clear();sel.add(h);cur=
     [(t.seq_dl?'✓ ':'')+'Sequential download',()=>act('toggleSequentialDownload')],[(t.f_l_piece_prio?'✓ ':'')+'First and last pieces first',()=>act('toggleFirstLastPiecePrio')],'-',
     ['Force recheck',()=>act('recheck')],['Force reannounce',()=>act('reannounce')],'-',
     ['Queue: top',()=>act('topPrio')],['Queue: up',()=>act('increasePrio')],['Queue: down',()=>act('decreasePrio')],['Queue: bottom',()=>act('bottomPrio')],'-',
-    ['Copy magnet link',()=>navigator.clipboard.writeText(t.magnet_uri)],['Copy info hash',()=>navigator.clipboard.writeText(t.hash)],['Export .torrent',()=>{location.href='/api/v2/torrents/export?hash='+h}]];
+    ['Copy magnet link',()=>navigator.clipboard.writeText(t.magnet_uri)],['Copy info hash',()=>navigator.clipboard.writeText(t.hash)],['Export .torrent',()=>{location.href='/api/v2/torrents/export?hash='+encodeURIComponent(h)}]];
   m.innerHTML='';items.forEach(it=>{if(it=='-'){m.appendChild(document.createElement('hr'));return}const d=document.createElement('div');d.textContent=it[0];d.onclick=()=>{m.style.display='none';it[1]()};m.appendChild(d)});
   m.style.display='block';m.style.left=Math.min(e.clientX,innerWidth-230)+'px';m.style.top=Math.min(e.clientY,innerHeight-m.offsetHeight-8)+'px'}
 document.addEventListener('click',()=>$('#menu').style.display='none');
 const tabs=[['general','General'],['trackers','Trackers'],['peers','Peers'],['files','Content'],['log','Log']];
-function drawTabs(){$('#tabs').innerHTML=tabs.map(t=>`<button class="${tab==t[0]?'on':''}" onclick="tab='${t[0]}';drawTabs();details()">${t[1]}</button>`).join('')}
+function drawTabs(){$('#tabs').innerHTML=tabs.map(t=>`<button data-tab="${t[0]}" class="${tab==t[0]?'on':''}">${t[1]}</button>`).join('')}
+$('#tabs').addEventListener('click',e=>{const b=e.target.closest('button[data-tab]');if(b){tab=b.dataset.tab;drawTabs();details()}});
+$('#tab').addEventListener('click',e=>{
+  const rm=e.target.closest('button[data-rm-tracker]');
+  if(rm&&cur){api('torrents/removeTrackers',{hash:cur,urls:rm.dataset.rmTracker}).then(details);return}
+  if(e.target.closest('button[data-add-trackers]')&&cur){const u=prompt('Tracker URLs, one per line');if(u)api('torrents/addTrackers',{hash:cur,urls:u}).then(details);return}
+  if(e.target.closest('button[data-add-peers]')&&cur){const u=prompt('Peers (ip:port), separated by |');if(u)api('torrents/addPeers',{hashes:cur,peers:u});return}
+});
+$('#tab').addEventListener('change',e=>{
+  const selEl=e.target.closest('select[data-file-idx]');
+  if(selEl&&cur)api('torrents/filePrio',{hash:cur,id:selEl.dataset.fileIdx,priority:selEl.value});
+});
 async function details(){
   if(tab=='log'){const l=await api('log/main');$('#tab').innerHTML='<pre style="margin:0;white-space:pre-wrap">'+l.slice(-300).map(x=>esc(x.message)).join('\n')+'</pre>';return}
   if(!cur){$('#tab').innerHTML='<p style="color:var(--muted)">Select a torrent to see details.</p>';return}
@@ -161,17 +180,17 @@ async function details(){
     const kv=[['Name',p.name],['Info hash',p.hash],['Save path',p.save_path],['Total size',sz(p.total_size)],['Pieces',`${p.pieces_have} / ${p.pieces_num} × ${sz(p.piece_size)}`],['Downloaded',`${sz(p.total_downloaded)} (${sz(p.total_downloaded_session)} this session)`],['Uploaded',`${sz(p.total_uploaded)} (${sz(p.total_uploaded_session)} this session)`],['Share ratio',p.share_ratio.toFixed(3)],['Wasted',sz(p.total_wasted)],['Down speed',sz(p.dl_speed)+'/s (avg '+sz(p.dl_speed_avg)+'/s)'],['Up speed',sz(p.up_speed)+'/s (avg '+sz(p.up_speed_avg)+'/s)'],['Connections',`${p.nb_connections} (limit ${p.nb_connections_limit})`],['Seeds',`${p.seeds} (${p.seeds_total} total)`],['Peers',`${p.peers} (${p.peers_total} total)`],['ETA',eta(p.eta)],['Time active',eta(p.time_elapsed)],['Seeding time',eta(p.seeding_time)],['Added',dt(p.addition_date)],['Completed',dt(p.completion_date)],['Private',p.isPrivate?'yes':'no'],['Download limit',p.dl_limit?sz(p.dl_limit)+'/s':'∞'],['Upload limit',p.up_limit?sz(p.up_limit)+'/s':'∞']];
     $('#tab').innerHTML=`<div id="pieces">${bars}</div><div class="kv">${kv.map(x=>`<div><b>${x[0]}</b><span>${esc(x[1])}</span></div>`).join('')}</div><p><input style="width:100%" readonly value="${esc(p.magnet_uri)}" onclick="this.select()"></p>`}
   if(tab=='trackers'){const tr=await api('torrents/trackers',{hash:h});if(h!=cur)return;const st=['Disabled','Not contacted','Working','Updating','Not working'];
-    $('#tab').innerHTML=`<table><tr><th>Tier</th><th>URL</th><th>Status</th><th>Seeds</th><th>Leechers</th><th>Peers</th><th>Message</th><th></th></tr>${tr.map(t=>`<tr><td>${t.tier}</td><td>${esc(t.url)}</td><td>${st[t.status]}</td><td>${t.num_seeds}</td><td>${t.num_leeches}</td><td>${t.num_peers}</td><td>${esc(t.msg)}</td><td><button onclick='api("torrents/removeTrackers",{hash:"${h}",urls:${esc(JSON.stringify(t.url))}}).then(details)'>Remove</button></td></tr>`).join('')}</table><p><button onclick="const u=prompt('Tracker URLs, one per line');u&&api('torrents/addTrackers',{hash:'${h}',urls:u}).then(details)">Add trackers</button></p>`}
+    $('#tab').innerHTML=`<table><tr><th>Tier</th><th>URL</th><th>Status</th><th>Seeds</th><th>Leechers</th><th>Peers</th><th>Message</th><th></th></tr>${tr.map(t=>`<tr><td>${t.tier}</td><td>${esc(t.url)}</td><td>${st[t.status]}</td><td>${t.num_seeds}</td><td>${t.num_leeches}</td><td>${t.num_peers}</td><td>${esc(t.msg)}</td><td><button data-rm-tracker="${esc(t.url)}">Remove</button></td></tr>`).join('')}</table><p><button data-add-trackers="1">Add trackers</button></p>`}
   if(tab=='peers'){const ps=await api('torrents/peers',{hash:h});if(h!=cur)return;
-    $('#tab').innerHTML=`<table><tr><th>Address</th><th>Client</th><th>Flags</th><th>Progress</th><th>Down</th><th>Up</th><th>Downloaded</th><th>Uploaded</th></tr>${ps.map(p=>`<tr><td>${p.ip}:${p.port}</td><td>${esc(p.client)}</td><td>${p.flags}</td><td>${(p.progress*100).toFixed(1)}%</td><td>${sz(p.dl_speed)}/s</td><td>${sz(p.up_speed)}/s</td><td>${sz(p.downloaded)}</td><td>${sz(p.uploaded)}</td></tr>`).join('')}</table><p><button onclick="const u=prompt('Peers (ip:port), separated by |');u&&api('torrents/addPeers',{hashes:'${h}',peers:u})">Add peers</button></p>`}
+    $('#tab').innerHTML=`<table><tr><th>Address</th><th>Client</th><th>Flags</th><th>Progress</th><th>Down</th><th>Up</th><th>Downloaded</th><th>Uploaded</th></tr>${ps.map(p=>`<tr><td>${esc(p.ip)}:${p.port}</td><td>${esc(p.client)}</td><td>${esc(p.flags)}</td><td>${(p.progress*100).toFixed(1)}%</td><td>${sz(p.dl_speed)}/s</td><td>${sz(p.up_speed)}/s</td><td>${sz(p.downloaded)}</td><td>${sz(p.uploaded)}</td></tr>`).join('')}</table><p><button data-add-peers="1">Add peers</button></p>`}
   if(tab=='files'){const fs=await api('torrents/files',{hash:h});if(h!=cur)return;
-    $('#tab').innerHTML=`<table><tr><th>Name</th><th>Size</th><th>Progress</th><th>Priority</th></tr>${fs.map(f=>`<tr><td>${esc(f.name)}</td><td>${sz(f.size)}</td><td><div class="bar ${f.progress>=1?'done':''}"><i style="width:${(f.progress*100).toFixed(1)}%"></i><span>${(f.progress*100).toFixed(1)}%</span></div></td><td><select onchange="api('torrents/filePrio',{hash:'${h}',id:${f.index},priority:this.value})">${[0,1,6,7].map(p=>`<option value="${p}" ${f.priority==p?'selected':''}>${prioNames[p]}</option>`).join('')}</select></td></tr>`).join('')}</table>`}
+    $('#tab').innerHTML=`<table><tr><th>Name</th><th>Size</th><th>Progress</th><th>Priority</th></tr>${fs.map(f=>`<tr><td>${esc(f.name)}</td><td>${sz(f.size)}</td><td><div class="bar ${f.progress>=1?'done':''}"><i style="width:${(f.progress*100).toFixed(1)}%"></i><span>${(f.progress*100).toFixed(1)}%</span></div></td><td><select data-file-idx="${f.index}">${[0,1,6,7].map(p=>`<option value="${p}" ${f.priority==p?'selected':''}>${prioNames[p]}</option>`).join('')}</select></td></tr>`).join('')}</table>`}
 }
 function openAdd(){['a-urls','a-path','a-tags'].forEach(i=>$('#'+i).value='');$('#a-files').value='';add.showModal()}
 async function doAdd(){const fd=new FormData();fd.append('urls',$('#a-urls').value);for(const f of $('#a-files').files)fd.append('torrents',f,f.name);
   fd.append('savepath',$('#a-path').value);fd.append('category',$('#a-cat').value);fd.append('tags',$('#a-tags').value);
   fd.append('paused',$('#a-paused').checked);fd.append('sequentialDownload',$('#a-seq').checked);fd.append('firstLastPiecePrio',$('#a-fl').checked);fd.append('skip_checking',$('#a-skip').checked);
-  if($('#a-cat').value)await api('torrents/createCategory',{category:$('#a-cat').value});
+  await ensureCategory($('#a-cat').value);
   const r=await api('torrents/add',fd);if(r!=='Ok.')alert(r);add.close();refresh()}
 const prefKeys=[['save_path','Default save path','text'],['temp_path_enabled','Use incomplete downloads folder','bool'],['temp_path','Incomplete downloads folder','text'],['listen_port','Listening port','number'],['max_connec','Global max connections','number'],['max_connec_per_torrent','Max connections per torrent','number'],['max_uploads_per_torrent','Upload slots per torrent','number'],['max_inflight_bytes','Max in-flight piece buffer per torrent (bytes)','number'],['dl_limit','Global download limit (bytes/s)','number'],['up_limit','Global upload limit (bytes/s)','number'],['alt_dl_limit','Alt download limit (bytes/s)','number'],['alt_up_limit','Alt upload limit (bytes/s)','number'],['dht','Enable DHT','bool'],['pex','Enable peer exchange','bool'],['queueing_enabled','Torrent queueing','bool'],['max_active_downloads','Max active downloads','number'],['max_active_uploads','Max active uploads','number'],['max_active_torrents','Max active torrents','number'],['max_ratio_enabled','Stop at share ratio','bool'],['max_ratio','Share ratio limit','number'],['max_seeding_time_enabled','Stop after seeding time','bool'],['max_seeding_time','Seeding time limit (minutes)','number'],['max_ratio_act','When reached: 0 pause, 1 remove, 2 remove with files','number'],['start_paused_enabled','Add torrents paused','bool'],['add_trackers_enabled','Append extra trackers','bool'],['add_trackers','Extra trackers (one per line)','area'],['banned_ips','Banned IPs (one per line)','area'],['web_ui_username','Web UI username','text'],['web_ui_password','Web UI password (empty = no login)','password'],['web_ui_host_header_validation_enabled','Validate Host header','bool'],['web_ui_csrf_protection_enabled','Enable CSRF protection','bool'],['web_ui_domain_list','Allowed Web UI domains (; separated)','text']];
 async function openPrefs(){const p=await api('app/preferences');$('#p-body').innerHTML=prefKeys.map(k=>`<div><label>${k[1]}</label>${k[2]=='bool'?`<input type="checkbox" data-k="${k[0]}" data-t="bool" ${p[k[0]]?'checked':''}>`:k[2]=='area'?`<textarea data-k="${k[0]}" rows="3">${esc(p[k[0]])}</textarea>`:`<input data-k="${k[0]}" data-t="${k[2]}" type="${k[2]}" value="${esc(p[k[0]])}">`}</div>`).join('');prefs.showModal()}
@@ -181,10 +200,10 @@ function merge(d){if(d.full_update||!S.torrents)S={torrents:{},categories:{},tag
   for(const[k,c]of Object.entries(d.categories||{}))S.categories[k]=c;for(const k of d.categories_removed||[])delete S.categories[k];
   const gone=d.tags_removed||[];S.tags=S.tags.filter(x=>!gone.includes(x));for(const x of d.tags||[])if(!S.tags.includes(x))S.tags.push(x);
   Object.assign(S.server_state,d.server_state||{})}
-async function refresh(){try{merge(await api('sync/maindata',{rid:RID}));T=Object.values(S.torrents);const s=S.server_state;
+async function refresh(){if(refreshing)return;refreshing=true;try{merge(await api('sync/maindata',{rid:RID}));T=Object.values(S.torrents);const s=S.server_state;
   $('#f-dl').textContent='↓ '+sz(s.dl_info_speed)+'/s ('+sz(s.dl_info_data)+')'+(s.dl_rate_limit?' ['+sz(s.dl_rate_limit)+'/s]':'');$('#f-ul').textContent='↑ '+sz(s.up_info_speed)+'/s ('+sz(s.up_info_data)+')'+(s.up_rate_limit?' ['+sz(s.up_rate_limit)+'/s]':'');
-  $('#f-dht').textContent='DHT: '+s.dht_nodes+' nodes';$('#f-peers').textContent='Peers: '+s.total_peers;$('#f-conn').textContent=s.connection_status;$('#alt').classList.toggle('primary',s.use_alt_speed_limits);
-  for(const h of [...sel])if(!S.torrents[h])sel.delete(h);if(cur&&!S.torrents[cur])cur=null;render()}catch(e){}}
+  $('#f-dht').textContent='DHT: '+s.dht_nodes+' nodes';$('#f-peers').textContent='Peers: '+s.total_peers;$('#f-conn').textContent=s.connection_status;$('#f-conn').style.color='';$('#alt').classList.toggle('primary',s.use_alt_speed_limits);
+  for(const h of [...sel])if(!S.torrents[h])sel.delete(h);if(cur&&!S.torrents[cur])cur=null;render()}catch(e){if(e!=='auth'){$('#f-conn').textContent='disconnected';$('#f-conn').style.color='var(--bad)'}}finally{refreshing=false}}
 document.addEventListener('keydown',e=>{if(e.target.tagName=='INPUT'||e.target.tagName=='TEXTAREA')return;if(e.key=='Delete')removeSel();if((e.ctrlKey||e.metaKey)&&e.key=='a'){e.preventDefault();T.filter(matches).forEach(t=>sel.add(t.hash));render()}});
 document.addEventListener('dragover',e=>e.preventDefault());
 document.addEventListener('drop',async e=>{e.preventDefault();const fd=new FormData();for(const f of e.dataTransfer.files)fd.append('torrents',f,f.name);const txt=e.dataTransfer.getData('text');if(txt)fd.append('urls',txt);await api('torrents/add',fd);refresh()});

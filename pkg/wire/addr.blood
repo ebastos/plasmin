@@ -1,5 +1,33 @@
 namespace wire
 
+/// SipHash-capable key wrapper around `std.sys.SocketAddr` for `std.SecureMap`, shared by
+/// `dht`, `tracker`, and `engine`.
+@derive(Copy, Show, Eq)
+pub struct AddrKey { pub addr: std.sys.SocketAddr }
+
+impl std.SipHash for AddrKey {
+    fn sip_hash(x: AddrKey, key: std.crypto.SipKey) -> u64 {
+        match x.addr {
+            .V4 { ip, port } => {
+                let v = (ip.addr.to_u64() << 16) | port.to_u64()
+                key.hash13_le(v, 6)
+            }
+            .V6 { ip, port, scope_id } => {
+                let buf: [u8; 23] = [
+                    6,
+                    (ip.hi >> 56).to_u8(), ((ip.hi >> 48) & 255).to_u8(), ((ip.hi >> 40) & 255).to_u8(), ((ip.hi >> 32) & 255).to_u8(),
+                    ((ip.hi >> 24) & 255).to_u8(), ((ip.hi >> 16) & 255).to_u8(), ((ip.hi >> 8) & 255).to_u8(), (ip.hi & 255).to_u8(),
+                    (ip.lo >> 56).to_u8(), ((ip.lo >> 48) & 255).to_u8(), ((ip.lo >> 40) & 255).to_u8(), ((ip.lo >> 32) & 255).to_u8(),
+                    ((ip.lo >> 24) & 255).to_u8(), ((ip.lo >> 16) & 255).to_u8(), ((ip.lo >> 8) & 255).to_u8(), (ip.lo & 255).to_u8(),
+                    (port >> 8).to_u8(), (port & 255).to_u8(),
+                    (scope_id >> 24).to_u8(), ((scope_id >> 16) & 255).to_u8(), ((scope_id >> 8) & 255).to_u8(), (scope_id & 255).to_u8(),
+                ]
+                key.hash13(buf)
+            }
+        }
+    }
+}
+
 priv fn parse_ascii_u64(s: str) -> Option<u64> {
     if s.is_empty() { return .None }
     for i in 0..s.len() {
@@ -10,17 +38,17 @@ priv fn parse_ascii_u64(s: str) -> Option<u64> {
     r
 }
 
-/// Parses a dotted-quad IPv4 address.
+/// Parses a dotted-quad IPv4 address via `std.sys.Ipv4Addr.parse`.
 pub fn parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> {
-    let parts = s.split(".")
-    if parts.len() != 4 { return .None }
-    let addr: u32 = 0
-    for p in parts {
-        let .Some(x) = parse_ascii_u64(p) else { return .None }
-        if x > 255 { return .None }
-        addr = (addr << 8) | x.to_u32()
-    }
-    .Some(std.sys.Ipv4Addr { addr })
+    let r: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(s)
+    r
+}
+
+/// Parses an IPv4 peer address `"ip:port"` (or `"ip"` with `default_port`).
+pub fn parse_peer_v4(s: str, default_port: u16 = 6881) -> Option<std.sys.SocketAddr> {
+    let .Some(hp) = host_port(s.trim(), default_port) else { return .None }
+    let .Some(ip) = parse_ipv4(hp.0) else { return .None }
+    .Some(.V4 { ip, port: hp.1 })
 }
 
 /// Splits "scheme://host:port/path" or "host:port" into host and port.
@@ -57,16 +85,10 @@ pub fn host_port(url: str, default_port: u16) -> Option<(str, u16)> {
 /// Formats a socket address into its IP string and port.
 pub fn ip_str(a: std.sys.SocketAddr) -> (str, u64) {
     match a {
-        .V4 { ip, port } => {
-            let x = ip.addr
-            ("${(x >> 24) & 255}.${(x >> 16) & 255}.${(x >> 8) & 255}.${x & 255}", port.to_u64())
-        }
-        .V6 { port, .. } => ("ipv6", port.to_u64()),
+        .V4 { ip, port } => (ip.text(), port.to_u64()),
+        .V6 { ip, port, .. } => (ip.text(), port.to_u64()),
     }
 }
 
-/// Formats a socket address as "ip:port".
-pub fn addr_str(a: std.sys.SocketAddr) -> str {
-    let p = ip_str(a)
-    "${p.0}:${p.1}"
-}
+/// Formats a socket address as "ip:port" (or "[ip]:port" for IPv6).
+pub fn addr_str(a: std.sys.SocketAddr) -> str { a.text() }

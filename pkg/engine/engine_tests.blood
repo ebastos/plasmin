@@ -70,21 +70,46 @@ priv fn multifile_torrent(file_lens: [u64], plen: u64) -> Vec<u8> {
 }
 
 priv fn with_picker<R>(mut t: TorrentRec, f: (mut PiecePicker, storage.Layout) -> R) -> R {
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            let res = f(mut rt.picker, rt.layout)
-            t.body = .Ready(move rt)
-            move res
-        }
-        .Pending(mf) => {
-            t.body = .Pending(move mf)
-            assert false
-            let dummy_layout = storage.Layout { root: "", paths: [], lengths: [], offsets: [], pads: [], total: 0, piece_length: 1 }
-            let dummy_pk = PiecePicker { have: wire.Bitfield.new(0) }
-            f(mut dummy_pk, dummy_layout)
-        }
+    let r = t.with_ready { _, mut rt => f(mut rt.picker, rt.layout) }
+    let .Some(v) = move r else {
+        assert false
+        let dummy_layout = storage.Layout { root: "", files: [], total: 0, piece_length: 1 }
+        let dummy_pk = PiecePicker { have: wire.Bitfield.new(0) }
+        return f(mut dummy_pk, dummy_layout)
     }
+    move v
+}
+
+priv fn pick_t(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
+    t.with_ready({ mut t, mut rt =>
+        let senders: u64 = 0
+        for p in t.peers { if !p.peer_choking { senders += 1 } }
+        let ctx = PickContext {
+            pid: t.peers[pi].id,
+            has_all: t.peers[pi].has_all,
+            parole: t.peers[pi].parole,
+            outstanding_empty: t.peers[pi].outstanding.is_empty(),
+            senders,
+            inflight_budget: t.inflight_budget,
+            sequential: t.sequential,
+            first_last: t.first_last_first,
+        }
+        rt.picker.pick(ctx, t.peers[pi].have, rt.layout, want)
+    }) ?? []
+}
+
+priv fn store_block_t(mut t: TorrentRec, pid: u64, index: u32, begin: u32, block: [u8]) -> Option<(u64, Vec<u8>, Vec<u64>)> {
+    t.with_ready({ _, mut rt =>
+        if rt.picker.store_block(pid, index, begin, block) is .Some(c) {
+            return Option.Some((c.index, assemble_blocks(c.len, c.blocks), move c.senders))
+        }
+        Option.None
+    }) ?? .None
+}
+
+priv fn index_ok(t: TorrentRec) -> bool {
+    if t.body is .Ready(rt) { return rt.picker.index_consistent() }
+    true
 }
 
 test "pieces complete and jobs are removed" {
@@ -95,15 +120,15 @@ test "pieces complete and jobs are removed" {
     let t = st.torrents[i].clone()
     t.check_requested = false
     t.peers.push(PeerRec { id: 9, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 1 }, port: 1 }, incoming: false, has_all: true, connected: true })
-    let reqs = t.pick(0, 100)
+    let reqs = pick_t(mut t, 0, 100)
     // 32768 + 7232 bytes: 2 + 1 blocks
     assert reqs.len() == 3
     assert t.job_count() == 2
     let done: u64 = 0
     for r in reqs {
         let blk = data.view_of()[r.index.to_u64() * 32768 + r.begin.to_u64()..r.index.to_u64() * 32768 + r.begin.to_u64() + r.length.to_u64()]
-        if t.store_block(9, r.index, r.begin, blk) is .Some(fin) {
-            if t.body is .Ready(rt) { assert sha1_eq(fin.1, rt.meta.piece_hash(fin.0)) }
+        if store_block_t(mut t, 9, r.index, r.begin, blk) is .Some(fin) {
+            if t.body is .Ready(rt) { assert metainfo.sha1_eq(fin.1, rt.meta.piece_hash(fin.0)) }
             t.piece_done(fin.0, true)
             done += 1
         }
@@ -175,7 +200,7 @@ test "open jobs are capped by bytes" {
     let t = st.torrents[i].clone()
     t.inflight_budget = 65536
     t.peers.push(PeerRec { id: 9, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 1 }, port: 1 }, incoming: false, has_all: true, connected: true })
-    let _ = t.pick(0, 1000)
+    let _ = pick_t(mut t, 0, 1000)
     assert t.job_count() == 2
 }
 
@@ -224,8 +249,8 @@ priv fn deliver_blocks(mut t: TorrentRec, pid: u64, reqs: [BlockReq], data: [u8]
     for r in reqs {
         let at = r.index.to_u64() * 32768 + r.begin.to_u64()
         let blk: Vec<u8> = if good { data[at..at + r.length.to_u64()].to_vec() } else { Vec.filled(r.length.to_u64(), 0) }
-        if t.store_block(pid, r.index, r.begin, blk) is .Some(fin) {
-            let ok = if t.body is .Ready(rt) { sha1_eq(fin.1, rt.meta.piece_hash(fin.0)) } else { false }
+        if store_block_t(mut t, pid, r.index, r.begin, blk) is .Some(fin) {
+            let ok = if t.body is .Ready(rt) { metainfo.sha1_eq(fin.1, rt.meta.piece_hash(fin.0)) } else { false }
             out.push((fin.0, ok, fin.2.clone()))
         }
     }
@@ -235,7 +260,7 @@ priv fn deliver_blocks(mut t: TorrentRec, pid: u64, reqs: [BlockReq], data: [u8]
 test "a peer that sends a whole bad piece is banned" {
     let data: Vec<u8> = Vec.filled(65536, 7)
     let t = swarm(data, [5])?
-    let reqs = t.pick(0, 2)
+    let reqs = pick_t(mut t, 0, 2)
     assert reqs.len() == 2
     let fin = deliver_blocks(mut t, 5, reqs, data, false)
     assert fin.len() == 1
@@ -254,8 +279,8 @@ test "a bad piece with two senders is retried from one peer, senders go on parol
     let data: Vec<u8> = Vec.filled(65536, 7)
     let t = swarm(data, [5, 6, 7])?
     // peer 5 takes the first block of a piece, peer 6 the second
-    let a = t.pick(0, 1)
-    let b = t.pick(1, 1)
+    let a = pick_t(mut t, 0, 1)
+    let b = pick_t(mut t, 1, 1)
     assert a.len() == 1 && b.len() == 1
     assert a[0].index == b[0].index
     let piece = a[0].index.to_u64()
@@ -268,7 +293,7 @@ test "a bad piece with two senders is retried from one peer, senders go on parol
     assert !t.peers[0].kill && !t.peers[1].kill
     assert t.peers[0].parole && t.peers[1].parole && !t.peers[2].parole
     if t.body is .Ready(rt) { assert rt.picker.exclusive.contains(piece) } else { assert false }
-    let c = t.pick(2, 4)
+    let c = pick_t(mut t, 2, 4)
     let own: Vec<BlockReq> = []
     for r in c { if r.index.to_u64() == piece { own.push(r) } }
     assert own.len() == 2
@@ -276,7 +301,7 @@ test "a bad piece with two senders is retried from one peer, senders go on parol
         let .Some(k) = rt.picker.jobs.find_index({ j => j.index == piece }) else { assert false; return }
         assert rt.picker.jobs[k].solo == 7
     } else { assert false }
-    let other = t.pick(0, 4)
+    let other = pick_t(mut t, 0, 4)
     for r in other { assert r.index.to_u64() != piece }
     let stray = BlockReq { index: piece.to_u32(), begin: 16384, length: 16384 }
     assert deliver_blocks(mut t, 6, [stray], data, false).is_empty()
@@ -295,10 +320,10 @@ test "a peer on parole gets pieces of its own and is cleared by a clean one" {
     let data: Vec<u8> = Vec.filled(65536, 7)
     let t = swarm(data, [5, 6])?
     t.peers[0].parole = true
-    let a = t.pick(0, 2)
+    let a = pick_t(mut t, 0, 2)
     assert a.len() == 2
     if t.body is .Ready(rt) { assert rt.picker.jobs.len() == 1 && rt.picker.jobs[0].solo == 5 } else { assert false }
-    let b = t.pick(1, 4)
+    let b = pick_t(mut t, 1, 4)
     for r in b { assert r.index != a[0].index }
     let fin = deliver_blocks(mut t, 5, a, data, true)
     assert fin.len() == 1 && fin[0].1
@@ -310,22 +335,22 @@ test "a reserved piece is dropped whole when its peer leaves" {
     let data: Vec<u8> = Vec.filled(65536, 7)
     let t = swarm(data, [5, 6])?
     t.peers[0].parole = true
-    let a = t.pick(0, 1)
+    let a = pick_t(mut t, 0, 1)
     let piece = a[0].index.to_u64()
     assert deliver_blocks(mut t, 5, a, data, true).is_empty()
     t.release_peer(5)
     assert t.job_count() == 0
     assert !t.in_flight(piece)
-    let b = t.pick(1, 4)
+    let b = pick_t(mut t, 1, 4)
     assert b.find_index({ r => r.index.to_u64() == piece && r.begin == 0 }).is_some()
 }
 
 test "a block of the wrong size is handed back" {
     let data: Vec<u8> = Vec.filled(65536, 7)
     let t = swarm(data, [5])?
-    let a = t.pick(0, 1)
+    let a = pick_t(mut t, 0, 1)
     let short: Vec<u8> = Vec.filled(100, 7)
-    assert t.store_block(5, a[0].index, a[0].begin, short).is_none()
+    assert store_block_t(mut t, 5, a[0].index, a[0].begin, short).is_none()
     if t.body is .Ready(rt) {
         assert rt.picker.jobs[0].blocks[0] == .Free
         assert rt.picker.jobs[0].received == 0
@@ -457,17 +482,17 @@ test "the picker's index follows every change" {
         pk.add_availability(p0_all, p0_have, 1)
         pk.add_availability(p1_all, p1_have, 1)
     })
-    assert t.index_consistent()
+    assert index_ok(t)
     let held: Vec<BlockReq> = []
     for round in 0..400 {
         let op = lcg(mut seed) % 6
         if op == 0 || op == 1 {
-            let got = t.pick(op, 1 + lcg(mut seed) % 5)
+            let got = pick_t(mut t, op, 1 + lcg(mut seed) % 5)
             for r in got { held.push(r) }
         } else if op == 2 && !held.is_empty() {
             let r = held.remove(lcg(mut seed) % held.len()) ?? BlockReq { index: 0, begin: 0, length: 0 }
             let blk: Vec<u8> = Vec.filled(r.length.to_u64(), 7)
-            if t.store_block(5, r.index, r.begin, blk) is .Some(fin) { t.piece_done(fin.0, lcg(mut seed) % 4 != 0) }
+            if store_block_t(mut t, 5, r.index, r.begin, blk) is .Some(fin) { t.piece_done(fin.0, lcg(mut seed) % 4 != 0) }
         } else if op == 3 {
             t.release_peer(5)
             held.retain { _ => false }
@@ -480,15 +505,15 @@ test "the picker's index follows every change" {
         } else if op == 5 && round % 7 == 0 {
             let h1 = t.peers[1].have.clone()
             with_picker(mut t, { mut pk, _ => pk.add_availability(false, h1, -1) })
-            assert t.index_consistent()
+            assert index_ok(t)
             with_picker(mut t, { mut pk, _ => pk.add_availability(false, h1, 1) })
         }
-        assert t.index_consistent()
+        assert index_ok(t)
     }
     t.first_last_first = true
     with_picker(mut t, { mut pk, l => pk.rebuild_index(l, true) })
-    let _ = t.pick(0, 1)
-    assert t.index_consistent()
+    let _ = pick_t(mut t, 0, 1)
+    assert index_ok(t)
 }
 
 test "rarest pieces are picked first, and higher priority before that" {
@@ -500,7 +525,7 @@ test "rarest pieces are picked first, and higher priority before that" {
         pk.availability[6] = 1
         pk.index_fix(6)
     })
-    let first = t.pick(0, 2)
+    let first = pick_t(mut t, 0, 2)
     assert first.len() == 2 && first[0].index == 6 && first[1].index == 6
     with_picker(mut t, { mut pk, _ =>
         pk.availability[2] = 1
@@ -508,11 +533,11 @@ test "rarest pieces are picked first, and higher priority before that" {
         pk.piece_prio[4] = 7
         pk.index_fix(4)
     })
-    let second = t.pick(1, 2)
+    let second = pick_t(mut t, 1, 2)
     assert second.len() == 2 && second[0].index == 4
-    let third = t.pick(2, 2)
+    let third = pick_t(mut t, 2, 2)
     assert third.len() == 2 && third[0].index == 2
-    assert t.index_consistent()
+    assert index_ok(t)
 }
 
 test "sequential mode takes pieces in order and respects late high-priority files" {
@@ -525,17 +550,17 @@ test "sequential mode takes pieces in order and respects late high-priority file
     t.check_requested = false
     t.peers.push(PeerRec { id: 5, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 5 }, port: 6881 }, incoming: false, has_all: true, connected: true })
     // high-priority file 1 (pieces 10, 11) MUST be picked before normal-priority file 0 (pieces 0..)
-    let got = t.pick(0, 6)
+    let got = pick_t(mut t, 0, 6)
     assert got.len() == 6
     assert got[0].index == 10 && got[2].index == 11 && got[4].index == 0
-    assert t.index_consistent()
+    assert index_ok(t)
 }
 
 test "small pieces may have more jobs open at once" {
     let data: Vec<u8> = Vec.filled(200 * 32768, 7)
     let t = swarm(data, [5])?
     t.peers[0].peer_choking = false
-    let got = t.pick(0, 400)
+    let got = pick_t(mut t, 0, 400)
     assert got.len() == 400
     assert t.job_count() == 200
 }
@@ -629,14 +654,9 @@ test "metadata is asked for a few pieces at a time, different pieces from differ
     assert c.msgs.len() == META_PIPELINE
     if t.body is .Pending(mf) { assert mf.asked[4].0 == 7 && mf.asked[7].0 == 7 && mf.asked[9].0 == 0 } else { assert false }
     let late = 1000 + META_RETRY_NS + 1
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Pending(mf) => {
-            mf.pieces[4] = piece.clone()
-            mf.pieces[5] = piece.clone()
-            t.body = .Pending(move mf)
-        }
-        .Ready(rt) => { t.body = .Ready(move rt) }
+    let _ = t.with_pending { _, mut mf =>
+        mf.pieces[4] = piece.clone()
+        mf.pieces[5] = piece.clone()
     }
     let again = tick_peer_t(mut t, 7, late, TickConfig {}, mut ul, TickOut {})
     assert again.msgs.len() == 2
@@ -732,14 +752,15 @@ test "availability uses two-pass calculation over wanted pieces including our ow
     let i = st.find(h) ?? 0
     with_picker(mut st.torrents[i], { mut pk, _ =>
         // piece 0 unwanted (high avail shouldn't affect result)
-        pk.availability[0] = 9
+        for _ in 0..9 { pk.add_have(0) }
         // piece 1: we have it + 1 peer = 2
         pk.set_have(1)
-        pk.availability[1] = 1
+        pk.add_have(1)
         // piece 2: 1 peer = 1 (the minimum across wanted pieces 1, 2, 3)
-        pk.availability[2] = 1
+        pk.add_have(2)
         // piece 3: 2 peers = 2
-        pk.availability[3] = 2
+        pk.add_have(3)
+        pk.add_have(3)
     })
     let v = torrent_view(st.torrents[i])
     // min = 1, 2 of 3 wanted pieces strictly above min => 1 + 2/3 ~= 1.6666...
@@ -887,6 +908,69 @@ test "pre-metadata Bitfield and Have survive Have arriving before tick_peer_t" {
     if st.torrents[i].body is .Ready(rt) {
         assert rt.picker.availability == [1u32, 1, 1, 0]
     } else { assert false }
+}
+
+test "ban_peer strips port, avoids substring collision, kills live peers, and matches banned_in" {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(32768, 7)
+    let _ = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let a10: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x0a00000a }, port: 6881 }
+    let a1: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x0a000001 }, port: 6881 }
+    st.torrents[0].peers.push(PeerRec { id: 1, addr: a1, incoming: false, connected: true })
+    // ban 10.0.0.10:6881 first, then 10.0.0.1:51413 (old substring `.contains` failed here!)
+    ban_peer(mut st, "10.0.0.10:6881")
+    assert banned_in(st.settings.banned_ips, a10)
+    assert !banned_in(st.settings.banned_ips, a1)
+    assert !st.torrents[0].peers[0].kill
+    ban_peer(mut st, "10.0.0.1:51413")
+    assert banned_in(st.settings.banned_ips, a1)
+    assert st.torrents[0].peers[0].kill
+}
+
+test "BEP 9 rejects wrong-sized metadata chunk and resets metadata_size on hash mismatch" {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" }, 0)?
+    let t = st.torrents[st.find(h) ?? 0].clone()
+    let _ = std.mem.replace(mut t.body, .Pending(MetaFetch { size: 100 }))
+    t.peers.push(PeerRec { id: 5, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 5 }, port: 1 }, incoming: false, connected: true, ext_metadata: 3 })
+    let ul = Bucket {}
+    let _ = tick_peer_t(mut t, 5, 1000, TickConfig {}, mut ul, TickOut {})
+    // oversized chunk (200 bytes for 100-byte metadata) kills peer and is rejected
+    let bad_chunk: Vec<u8> = Vec.filled(200, 1)
+    let _ = handle_msg_t(mut t, 5, .Extended { id: wire.UT_METADATA, payload: wire.encode_meta_data(0, 100, bad_chunk) })
+    assert t.peers[0].kill
+    if t.body is .Pending(mf) { assert mf.pieces[0].is_empty() && mf.asked[0].0 == 0 } else { assert false }
+    // right-sized chunk with wrong SHA-1 resets mf.size back to 0 so magnet is not wedged
+    t.peers[0].kill = false
+    let wrong_data: Vec<u8> = Vec.filled(100, 2)
+    let _ = handle_msg_t(mut t, 5, .Extended { id: wire.UT_METADATA, payload: wire.encode_meta_data(0, 100, wrong_data) })
+    if t.body is .Pending(mf) { assert mf.size == 0 && mf.pieces.is_empty() } else { assert false }
+}
+
+test "completed tracker event is queued on download finish and take_removed waits for Checking" {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(32768, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    st.torrents[i].check_requested = false
+    st.torrents[i].state = .Downloading
+    st.torrents[i].trackers[0].started_sent = true
+    st.torrents[i].trackers[0].next_ns = std.u64.MAX
+    with_picker(mut st.torrents[i], { mut pk, _ => pk.set_have(0) })
+    settle_finished(mut st, 100)
+    assert st.torrents[i].state == .Seeding
+    assert st.torrents[i].trackers[0].completed_pending
+    let ann = claim_announce(mut st, 1000, true)
+    let .Some(a) = move ann else { assert false; return }
+    assert a.3.event == .Completed
+    finish_announce(mut st, a.0, a.1, 2000, .Completed, .Ok(tracker.Reply {}))
+    assert !st.torrents[i].trackers[0].completed_pending
+    // take_removed must wait while torrent is Checking
+    remove(mut st, h, false)
+    st.torrents[i].state = .Checking
+    assert take_removed(mut st).is_empty()
+    st.torrents[i].state = .Paused
+    assert take_removed(mut st).len() == 1
 }
 
 

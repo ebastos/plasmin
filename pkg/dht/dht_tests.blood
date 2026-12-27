@@ -10,7 +10,7 @@ test "krpc round trip" {
 }
 
 test "answers get_peers with nodes then values" {
-    let d = Dht { id: Vec.filled(20, 9), secret: [1, 2, 3] }
+    let d = Dht.new(Vec.filled(20, 9), [1, 2, 3])
     let from: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020304 }, port: 6881 }
     let ih: Vec<u8> = Vec.filled(20, 5)
     let other: Vec<u8> = Vec.filled(20, 3)
@@ -47,7 +47,7 @@ priv fn tx_of(pkt: [u8]) -> Vec<u8> {
 }
 
 test "a search hands over peers as they arrive and ends when nobody nearer is left" {
-    let d = Dht { id: Vec.filled(20, 200), secret: [1] }
+    let d = Dht.new(Vec.filled(20, 200), [1])
     for n in [10u8, 20, 30] { d.add_node(node(n)) }
     let ih: Vec<u8> = Vec.filled(20, 0)
     let s = Search.new(d, 7, ih, 100)
@@ -86,7 +86,7 @@ test "a search hands over peers as they arrive and ends when nobody nearer is le
 }
 
 test "a search keeps to ALPHA queries at once and skips nodes that cannot be nearer" {
-    let d = Dht { id: Vec.filled(20, 200), secret: [1] }
+    let d = Dht.new(Vec.filled(20, 200), [1])
     for n in 1..20 { d.add_node(node(n.to_u8())) }
     let ih: Vec<u8> = Vec.filled(20, 0)
     let s = Search.new(d, 1, ih, 0)
@@ -224,4 +224,31 @@ test "store caps distinct info_hashes at MAX_STORE_HASHES" {
     assert d.store.len() == MAX_STORE_HASHES
     let .Some(peers) = d.store.get_cloned(last_ih) else { assert false; return }
     assert peers.len() == 2
+}
+
+test "malformed short target or info_hash does not trap and unsolicited response does not amplify" {
+    let d = Dht.new(Vec.filled(20, 9), [1, 2, 3, 4])
+    d.add_node(node(1))
+    d.add_node(node(2))
+    let from: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020304 }, port: 6881 }
+    let other: Vec<u8> = Vec.filled(20, 3)
+    // short target in find_node must be ignored without trapping
+    let bad_fn = decode(find_node([1, 1], other, [1, 2])) ?? Msg.Error { t: [], code: 0 }
+    assert d.answer(from, move bad_fn, 10).is_none()
+    // short info_hash in get_peers must be ignored without trapping
+    let bad_gp = decode(get_peers([1, 2], other, [])) ?? Msg.Error { t: [], code: 0 }
+    assert d.answer(from, move bad_gp, 11).is_none()
+    // unsolicited forged response must NOT produce outbound find_node amplification
+    let forged = response([9, 9], [
+        bencode.entry("id", .Bytes(Vec.filled(20, 7))),
+        bencode.entry("nodes", .Bytes(compact_nodes([node(10), node(11), node(12)]))),
+    ])
+    let searches: Vec<Search> = []
+    let out = on_datagram(mut d, mut searches, from, forged, 12)
+    assert out.is_empty()
+    assert d.nodes.len() == 2
+    // announce_peer uses implied_port = 0 for TCP listen port accuracy
+    let ann_pkt = announce_peer([3, 3], other, Vec.filled<u8>(20, 5), 6881, [1, 2, 3, 4])
+    let .Some(.Query { implied_port, port, .. }) = decode(ann_pkt) else { assert false; return }
+    assert !implied_port && port == 6881
 }

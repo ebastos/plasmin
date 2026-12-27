@@ -1,0 +1,121 @@
+namespace plasmin
+
+const ROUTE_INDEX: u32 = 0
+const ROUTE_API_GET: u32 = 1
+const ROUTE_API_POST: u32 = 2
+
+const HOST_REFUSED: str = "This host name is not allowed. Use the IP address or localhost, or add the name to the web_ui_domain_list preference."
+const SESSION_COOKIE: str = "HttpOnly; SameSite=Strict; path=/"
+
+priv fn json(move s: str) -> http.Response { http.Response.text(200, move s).with_content_type("application/json") }
+priv fn ok() -> http.Response { http.Response.text(200, "Ok.") }
+priv fn bad(code: u16, msg: str) -> http.Response { http.Response.text(code, msg.clone()) }
+
+/// Host name of an authority such as `Example.com:8080` or `[::1]:8080`: lowercased, without the port.
+priv fn host_name(authority: str) -> str {
+    let a = std.text.ascii_lower_str(authority.trim())
+    if a.starts_with("[") {
+        let end = a.find("]") catch { NotFound { .. } => return "" }
+        return a[0..end + 1].clone()
+    }
+    if (try a.find(":")) is .Ok(i) { return a[0..i].clone() }
+    move a
+}
+
+/// Authority (`host[:port]`) of an `Origin` or `Referer` value, lowercased.
+priv fn authority_of(url: str) -> str {
+    let u = std.text.ascii_lower_str(url.trim())
+    let rest: str = if (try u.find("://")) is .Ok(i) { u[i + 3..u.len()].clone() } else { u.clone() }
+    if (try rest.find("/")) is .Ok(j) { return rest[0..j].clone() }
+    move rest
+}
+
+/// Whether `name` is in the `;`-separated list. `*.example.com` matches subdomains;
+/// a lone `*` matches everything only when `star` is set.
+priv fn domain_listed(domains: str, name: str, star: bool) -> bool {
+    for d in domains.split(";") {
+        let p = std.text.ascii_lower_str(d.trim())
+        if p.is_empty() { continue }
+        if p == "*" { if star { return true } ; continue }
+        if p == name { return true }
+        if p.starts_with("*.") {
+            let suffix = p[1..p.len()].clone()
+            if name.len() > suffix.len() && name.ends_with(suffix) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a `Host` name is one we answer to: a valid IPv4/IPv6 address, `localhost`, or a listed domain.
+/// A page that rebinds its own DNS name to our address still sends its own name here.
+priv fn host_allowed(domains: str, name: str) -> bool {
+    if name.is_empty() { return false }
+    if name == "localhost" || wire.parse_ipv4(name).is_some() { return true }
+    if name.starts_with("[") && name.ends_with("]") && name.len() > 2 {
+        let inner = name[1..name.len() - 1]
+        if (try std.sys.Ipv6Addr.parse(inner)).is_ok() { return true }
+        return false
+    }
+    domain_listed(domains, name, true)
+}
+
+/// Whether a request was sent by our own pages. Requests without browser headers (CLI tools) pass.
+priv fn same_origin(domains: str, host: str, origin: Option<str>, referer: Option<str>, fetch_site: Option<str>) -> bool {
+    if fetch_site is .Some(fs) {
+        let v = fs.trim()
+        if v != "same-origin" && v != "none" { return false }
+    }
+    let src: str = ""
+    if origin is .Some(o) { src = o.clone() } else if referer is .Some(r) { src = r.clone() } else { return true }
+    let a = authority_of(src)
+    if a.is_empty() || a == "null" { return false }
+    a == std.text.ascii_lower_str(host.trim()) || domain_listed(domains, host_name(a), false)
+}
+
+/// Endpoints that only read state; everything else must be a POST, so that a link or an
+/// image tag on another site cannot change anything.
+priv fn read_only(key: str) -> bool {
+    let ks: Vec<str> = ["app/version", "app/webapiVersion", "app/buildInfo", "app/preferences", "app/defaultSavePath", "log/main",
+        "transfer/info", "transfer/speedLimitsMode", "transfer/downloadLimit", "transfer/uploadLimit", "sync/maindata", "sync/torrentPeers",
+        "torrents/info", "torrents/count", "torrents/categories", "torrents/tags", "torrents/properties", "torrents/trackers",
+        "torrents/files", "torrents/peers", "torrents/pieceStates", "torrents/webseeds", "torrents/export"]
+    ks.contains(key)
+}
+
+/// Whether an endpoint mutates torrent/session state (excludes read-only and auth endpoints).
+priv fn mutates_engine(key: str) -> bool {
+    !read_only(key) && key != "auth/login" && key != "auth/logout"
+}
+
+priv fn host_ok(st: engine.Session, req: http.Request) -> bool {
+    !st.settings.web_ui_host_header_validation_enabled || host_allowed(st.settings.web_ui_domain_list, host_name(req.header("host") ?? ""))
+}
+
+priv fn origin_ok(st: engine.Session, req: http.Request) -> bool {
+    !st.settings.web_ui_csrf_protection_enabled || same_origin(st.settings.web_ui_domain_list, req.header("host") ?? "", req.header("origin"), req.header("referer"), req.header("sec-fetch-site"))
+}
+
+priv fn cookie_sid(req: http.Request) -> str {
+    let cookie = req.header("cookie") ?? ""
+    for part in cookie.split(";") {
+        let p = part.trim()
+        if p.starts_with("SID=") { return p[4..p.len()].clone() }
+    }
+    ""
+}
+
+priv fn authorized(password: str, sessions: [str], req: http.Request) -> bool {
+    if password.is_empty() { return true }
+    let sid = cookie_sid(req)
+    if sid.is_empty() { return false }
+    for s in sessions { if std.crypto.ct_eq(sid, s) { return true } }
+    false
+}
+
+/// Why a request is turned away before it reaches an endpoint, if it is.
+priv fn refused(st: engine.Session, req: http.Request, key: str) -> Option<http.Response> {
+    if !host_ok(st, req) { return .Some(bad(401, HOST_REFUSED)) }
+    if !origin_ok(st, req) { return .Some(bad(403, "cross-origin request refused")) }
+    if req.route_id == ROUTE_API_GET && !read_only(key) { return .Some(http.Response.wrong_method("POST")) }
+    .None
+}

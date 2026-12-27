@@ -41,23 +41,10 @@ pub fn TrackerStatus.code(s: TrackerStatus) -> u64 {
 }
 
 @derive(Copy, Show, Eq)
-pub enum BlockState { Free, Requested, Received }
+pub enum QueueMove { Top, Bottom, Increase, Decrease }
 
-/// Wrapper for `std.sys.SocketAddr` implementing keyed `std.SipHash` for `std.SecureMap`.
 @derive(Copy, Show, Eq)
-pub struct PeerAddr { pub addr: std.sys.SocketAddr }
-
-impl std.SipHash for PeerAddr {
-    fn sip_hash(x: PeerAddr, key: std.crypto.SipKey) -> u64 {
-        match x.addr {
-            .V4 { ip, port } => {
-                let v = (ip.addr.to_u64() << 16) | port.to_u64()
-                key.hash13_le(v, 6)
-            }
-            .V6 { .. } => key.hash13(std.bytes.of_str(x.addr.text())),
-        }
-    }
-}
+pub enum BlockState { Free, Requested, Received }
 
 priv fn default_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
@@ -125,6 +112,7 @@ pub struct TrackerRec {
     pub leechers: u64 = 0,
     pub peers: u64 = 0,
     pub started_sent: bool = false,
+    pub completed_pending: bool = false,
 }
 
 @derive(Copy, std.Default, Eq)
@@ -243,10 +231,10 @@ pub struct TorrentRec {
     pub sequential: bool = false,
     pub first_last_first: bool = false,
     pub candidates: Vec<std.sys.SocketAddr> = [],
-    pub known: std.SecureMap<PeerAddr, bool> = std.SecureMap.with_key(default_sip_key()),
-    pub failures: std.SecureMap<PeerAddr, u64> = std.SecureMap.with_key(default_sip_key()),
+    pub known: std.SecureMap<wire.AddrKey, bool> = std.SecureMap.with_key(default_sip_key()),
+    pub failures: std.SecureMap<wire.AddrKey, u64> = std.SecureMap.with_key(default_sip_key()),
     /// Addresses that sent a whole bad piece; never dialled again for this torrent.
-    pub banned: std.SecureMap<PeerAddr, bool> = std.SecureMap.with_key(default_sip_key()),
+    pub banned: std.SecureMap<wire.AddrKey, bool> = std.SecureMap.with_key(default_sip_key()),
     pub peers: Vec<PeerRec> = [],
     pub dl_limit: u64 = 0,
     pub up_limit: u64 = 0,
@@ -312,6 +300,7 @@ pub struct Session {
     pub shutdown: bool = false,
     pub dht_nodes: u64 = 0,
     pub dirty: bool = true,
+    pub limits_dirty: bool = true,
     pub started_ns: u64 = 0,
     /// Round-robin cursor so outgoing connections are shared fairly across torrents.
     pub claim_cursor: u64 = 0,
@@ -325,8 +314,6 @@ pub struct Session {
     pub wait_used: u64 = 0,
     /// http(s) .torrent URLs waiting to be fetched by a worker (Web API add).
     pub url_queue: Vec<UrlAdd> = [],
-    /// Random tokens of logged-in web sessions (not saved across restarts).
-    pub web_sessions: Vec<str> = [],
 }
 
 pub struct UrlAdd { pub url: str, pub params: AddParams }
@@ -343,6 +330,46 @@ pub fn Session.find_id(s: Session, id: u64) -> Option<u64> {
         if s.torrents[i].id == id { return .Some(i) }
     }
     .None
+}
+
+/// Runs `f` on the torrent with `id`, returning `.None` if it was removed.
+pub fn Session.with_torrent_id<R>(mut s: Session, id: u64, f: (mut TorrentRec) -> R) -> Option<R> {
+    let .Some(ti) = s.find_id(id) else { return .None }
+    .Some(f(mut s.torrents[ti]))
+}
+
+/// Runs `f` with mutable access to both `t` and its `ReadyTorrent` body, restoring `t.body`
+/// unconditionally when `f` returns. Eliminates repeated `std.mem.replace` boilerplate.
+pub fn TorrentRec.with_ready<R>(mut t: TorrentRec, f: (mut TorrentRec, mut ReadyTorrent) -> R) -> Option<R> {
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Ready(rt) => {
+            let res = f(mut t, mut rt)
+            t.body = .Ready(move rt)
+            .Some(move res)
+        }
+        .Pending(mf) => {
+            t.body = .Pending(move mf)
+            .None
+        }
+    }
+}
+
+/// Runs `f` with mutable access to both `t` and its `MetaFetch` body, restoring `t.body`
+/// unconditionally when `f` returns.
+pub fn TorrentRec.with_pending<R>(mut t: TorrentRec, f: (mut TorrentRec, mut MetaFetch) -> R) -> Option<R> {
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Pending(mf) => {
+            let res = f(mut t, mut mf)
+            t.body = .Pending(move mf)
+            .Some(move res)
+        }
+        .Ready(rt) => {
+            t.body = .Ready(move rt)
+            .None
+        }
+    }
 }
 
 pub fn Session.push_log(mut s: Session, msg: str) {
@@ -450,30 +477,32 @@ pub fn TorrentRec.block_counts(t: TorrentRec) -> (u64, u64, u64) {
     (b0, b1, b2)
 }
 
-pub fn TorrentRec.raw_meta(t: TorrentRec) -> Option<Vec<u8>> {
-    if t.body is .Ready(rt) { return .Some(rt.meta.raw.clone()) }
-    .None
-}
-
-/// Exports the original .torrent bytes, or rebuilds a minimal .torrent around the raw info dict.
-pub fn TorrentRec.export_torrent(t: TorrentRec) -> Vec<u8> {
-    if !t.torrent_file.is_empty() { return t.torrent_file.clone() }
-    let .Ready(rt) = t.body else { return [] }
-    let b = std.bytes.Bytes.new()
-    b.push_str("d")
-    if !t.trackers.is_empty() {
-        let u = t.trackers[0].url
-        b.push_str("8:announce${u.len()}:$u")
+/// Exports the original `.torrent` bytes, or rebuilds a canonical `.torrent` around the raw
+/// info dictionary plus BEP 12 tracker tiers. Returns `.None` while metadata is still pending.
+pub fn TorrentRec.export_torrent(t: TorrentRec) -> Option<Vec<u8>> {
+    if !t.torrent_file.is_empty() { return .Some(t.torrent_file.clone()) }
+    let .Ready(rt) = t.body else { return .None }
+    let tier_nums: Vec<u64> = []
+    let tier_urls: Vec<Vec<str>> = []
+    for tr in t.trackers {
+        if tier_nums.find_index({ n => n == tr.tier }) is .Some(i) {
+            tier_urls[i].push(tr.url.clone())
+        } else {
+            tier_nums.push(tr.tier)
+            tier_urls.push([tr.url.clone()])
+        }
     }
-    b.push_str("4:info")
-    b.push_bytes(rt.meta.raw)
-    b.push_str("e")
-    std.bytes.Bytes.into_vec(move b)
+    let order: Vec<u64> = []
+    for i in 0..tier_nums.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => tier_nums[a].cmp(tier_nums[b]) }
+    let sorted: Vec<Vec<str>> = []
+    for i in order { sorted.push(tier_urls[i].clone()) }
+    .Some(metainfo.encode_torrent_with_raw_info(rt.meta.raw, sorted))
 }
 
 /// Adds a peer address to `known` and `candidates` if not already known and within caps.
 pub fn TorrentRec.add_candidate(mut t: TorrentRec, a: std.sys.SocketAddr) {
-    let key = PeerAddr { addr: a }
+    let key = wire.AddrKey { addr: a }
     if t.known.contains(key) { return }
     if t.known.len() >= MAX_KNOWN_PEERS || t.candidates.len() >= MAX_CANDIDATES { return }
     t.known.insert(key, true)
@@ -481,11 +510,11 @@ pub fn TorrentRec.add_candidate(mut t: TorrentRec, a: std.sys.SocketAddr) {
 }
 
 pub fn TorrentRec.is_banned(t: TorrentRec, a: std.sys.SocketAddr) -> bool {
-    t.banned.contains(PeerAddr { addr: a })
+    t.banned.contains(wire.AddrKey { addr: a })
 }
 
 pub fn TorrentRec.ban_addr(mut t: TorrentRec, a: std.sys.SocketAddr) {
-    let key = PeerAddr { addr: a }
+    let key = wire.AddrKey { addr: a }
     if t.banned.len() < MAX_BANNED_PEERS || t.banned.contains(key) {
         t.banned.insert(key, true)
     }

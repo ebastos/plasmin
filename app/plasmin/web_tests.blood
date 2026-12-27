@@ -7,6 +7,8 @@ test "host names: IPs and localhost pass, other names need listing" {
     assert host_allowed("", "localhost")
     assert host_allowed("", "127.0.0.1")
     assert host_allowed("", "[::1]")
+    assert !host_allowed("", "[evil.com]")
+    assert !host_allowed("", "[]")
     assert !host_allowed("", "")
     // a rebinding page keeps its own name in Host
     assert !host_allowed("", "evil.example")
@@ -159,6 +161,12 @@ test "read_form and parse_multipart handle extra Content-Type params, empty boun
     parse_multipart(mut f_direct, std.bytes.of_str(junk), "")
     assert f_direct.fields.is_empty()
     assert f_direct.files.is_empty()
+
+    // truncated multipart without closing boundary must NOT silently truncate 2 bytes and accept partial data
+    let trunc = "--BND\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"cut.torrent\"\r\n\r\nPARTIALDATA"
+    let f_trunc = Form {}
+    parse_multipart(mut f_trunc, std.bytes.of_str(trunc), "BND")
+    assert f_trunc.files.is_empty()
 }
 
 test "torrents/add handles 0-byte files cleanly and records real added_on timestamp" {
@@ -361,6 +369,16 @@ test "web API mutations mark Session.dirty and properties expose torrent metadat
             assert body.contains("\"comment\":\"hello swarm\"")
             assert body.contains("\"created_by\":\"plasmin-test\"")
             assert body.contains("\"creation_date\":1700000123")
+
+            // createCategory must NOT clobber an existing category's save_path; editCategory rejects empty name
+            let r_cat1 = srv.call(http.TestReq.post("/api/v2/torrents/createCategory").host("127.0.0.1:8080").header("content-type", "application/x-www-form-urlencoded").body_text("category=iso&savePath=/srv/iso"))
+            assert r_cat1.status == 200
+            let r_cat2 = srv.call(http.TestReq.post("/api/v2/torrents/createCategory").host("127.0.0.1:8080").header("content-type", "application/x-www-form-urlencoded").body_text("category=iso"))
+            assert r_cat2.status == 200
+            let saved_path = std.sync.Shared.with_mutex(s, { sess => sess.categories.get_cloned("iso") ?? "" })
+            assert saved_path == "/srv/iso"
+            let r_edit_empty = srv.call(http.TestReq.post("/api/v2/torrents/editCategory").host("127.0.0.1:8080").header("content-type", "application/x-www-form-urlencoded").body_text("category=&savePath=/x"))
+            assert r_edit_empty.status == 400
         }
     }
 }

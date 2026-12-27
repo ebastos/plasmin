@@ -7,6 +7,11 @@ priv fn mark_finished(mut t: TorrentRec, unix: i64) -> bool {
     let fresh = t.state == .Downloading
     t.state = .Seeding
     if t.completion_on == 0 { t.completion_on = unix }
+    if fresh {
+        for tr in mut t.trackers {
+            if tr.started_sent { tr.completed_pending = true; tr.next_ns = 0 }
+        }
+    }
     if t.in_temp && t.move_state == .Idle { t.move_state = .Draining }
     t.dirty = true
     fresh
@@ -36,6 +41,7 @@ pub fn apply_limits(mut st: Session) {
         t.inflight_budget = budget
         t.upload_slots = slots
     }
+    st.limits_dirty = false
 }
 
 /// Once per second: rates, choking, state transitions, queueing and share limits.
@@ -168,7 +174,7 @@ pub fn claim_announce(mut st: Session, now: u64, udp: bool) -> Option<(u64, u64,
             if t.trackers[k].url.starts_with("udp://") != udp { continue }
             let sent = t.trackers[k].started_sent
             if stopping && !sent { continue }
-            let event: tracker.Event = if stopping { .Stopped } else if !sent { .Started } else { .None }
+            let event: tracker.Event = if stopping { .Stopped } else if !sent { .Started } else if t.trackers[k].completed_pending { .Completed } else { .None }
             let url = t.trackers[k].url.clone()
             t.trackers[k].busy = true
             t.trackers[k].status = .Updating
@@ -199,7 +205,8 @@ priv fn finish_announce_t(mut t: TorrentRec, k: u64, now: u64, event: tracker.Ev
             let secs = if thin { std.num.clamp(r.interval, 30, 120) } else { r.interval }
             t.trackers[k].next_ns = now + secs * 1_000_000_000
             if event == .Started { t.trackers[k].started_sent = true }
-            if event == .Stopped { t.trackers[k].started_sent = false; t.trackers[k].next_ns = std.u64.MAX }
+            if event == .Completed { t.trackers[k].completed_pending = false }
+            if event == .Stopped { t.trackers[k].started_sent = false; t.trackers[k].completed_pending = false; t.trackers[k].next_ns = std.u64.MAX }
             for a in r.peers { t.add_candidate(a) }
         }
         .Err(e) => {
@@ -240,78 +247,51 @@ pub fn skip_check(mut st: Session, tid: u64) -> bool {
 pub fn claim_check(mut st: Session) -> Option<(u64, metainfo.Info, storage.Layout)> {
     for t in mut st.torrents {
         if !t.check_requested || t.is_removing() { continue }
-        let fl = t.first_last_first
-        let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-        match move body {
-            .Ready(rt) => {
-                if !rt.picker.writing.is_empty() {
-                    if !t.paused { t.state = .Checking }
-                    rt.picker.clear_jobs_for_check(rt.layout, fl)
-                    t.body = .Ready(move rt)
-                    continue
-                }
-                t.check_requested = false
-                t.state = .Checking
-                rt.picker.clear_jobs_for_check(rt.layout, fl)
-                let res = (t.id, rt.meta.clone(), rt.layout.clone())
-                t.body = .Ready(move rt)
-                return .Some(move res)
+        let res = t.with_ready({ mut t, mut rt =>
+            if !rt.picker.writing.is_empty() {
+                if !t.paused { t.state = .Checking }
+                rt.picker.clear_jobs_for_check(rt.layout, t.first_last_first)
+                return Option.None
             }
-            .Pending(mf) => { t.body = .Pending(move mf) }
-        }
+            t.check_requested = false
+            t.state = .Checking
+            rt.picker.clear_jobs_for_check(rt.layout, t.first_last_first)
+            .Some((t.id, rt.meta.clone(), rt.layout.clone()))
+        }) ?? .None
+        if res.is_some() { return move res }
     }
     .None
 }
 
 pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
-    let .Some(ti) = st.find_id(tid) else { return }
-    let n = have.len()
-    let bf = wire.Bitfield.new(n)
-    for i in 0..n { if have[i] { bf.set(i) } }
-    let fl = st.torrents[ti].first_last_first
-    let body = std.mem.replace(mut st.torrents[ti].body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            rt.picker.reset_have(move bf, rt.layout, fl)
-            st.torrents[ti].body = .Ready(move rt)
-        }
-        .Pending(mf) => { st.torrents[ti].body = .Pending(move mf) }
-    }
-    st.torrents[ti].state = if st.torrents[ti].paused { .Paused } else if st.torrents[ti].is_finished() { .Seeding } else { .Downloading }
-    st.torrents[ti].dirty = true
-    let name = st.torrents[ti].name.clone()
-    st.push_log("checked: $name")
+    let name = st.with_torrent_id(tid, { mut t =>
+        let n = have.len()
+        let bf = wire.Bitfield.new(n)
+        for i in 0..n { if have[i] { bf.set(i) } }
+        let _ = t.with_ready { t_ref, mut rt => rt.picker.reset_have(bf.clone(), rt.layout, t_ref.first_last_first) }
+        t.state = if t.paused { .Paused } else if t.is_finished() { .Seeding } else { .Downloading }
+        t.dirty = true
+        t.name.clone()
+    })
+    if name is .Some(n) { st.push_log("checked: $n") }
 }
 
 priv fn claim_move_t(mut t: TorrentRec) -> Option<(u64, storage.Layout, str)> {
     if t.move_state != .Draining { return .None }
     // being removed before the move started: forget the move
     if t.is_removing() { t.move_state = .Idle; return .None }
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            if rt.layout.root == t.save_path {
-                t.move_state = .Idle
-                t.in_temp = false
-                t.body = .Ready(move rt)
-                return .None
-            }
-            if !rt.picker.writing.is_empty() || t.state == .Checking {
-                t.body = .Ready(move rt)
-                return .None
-            }
-            let target = t.save_path.clone()
-            let layout = rt.layout.clone()
-            t.move_state = .Moving { target: target.clone() }
-            t.body = .Ready(move rt)
-            .Some((t.id, move layout, move target))
-        }
-        .Pending(mf) => {
+    if !t.is_ready() { t.move_state = .Idle; return .None }
+    t.with_ready({ mut t, rt =>
+        if rt.layout.root == t.save_path {
             t.move_state = .Idle
-            t.body = .Pending(move mf)
-            .None
+            t.in_temp = false
+            return Option.None
         }
-    }
+        if !rt.picker.writing.is_empty() || t.state == .Checking { return Option.None }
+        let target = t.save_path.clone()
+        t.move_state = .Moving { target: target.clone() }
+        Option.Some((t.id, rt.layout.clone(), move target))
+    }) ?? .None
 }
 
 /// A torrent whose files should move to its save path: (id, layout, destination).
@@ -325,35 +305,31 @@ pub fn claim_move(mut st: Session) -> Option<(u64, storage.Layout, str)> {
 
 /// `why` is empty when the move worked, else the reason it did not.
 pub fn finish_move(mut st: Session, tid: u64, move l: storage.Layout, why: str) {
-    let .Some(ti) = st.find_id(tid) else { return }
-    let name = st.torrents[ti].name.clone()
-    let prev = std.mem.replace(mut st.torrents[ti].move_state, .Idle)
-    let target = match move prev {
-        .Moving { target } => move target,
-        _ => st.torrents[ti].save_path.clone(),
-    }
-    st.torrents[ti].dirty = true
-    if why.is_empty() {
-        let body = std.mem.replace(mut st.torrents[ti].body, .Pending(MetaFetch {}))
-        match move body {
-            .Ready(rt) => { rt.layout = move l; st.torrents[ti].body = .Ready(move rt) }
-            .Pending(mf) => { st.torrents[ti].body = .Pending(move mf) }
+    let log = st.with_torrent_id(tid, { mut t =>
+        let name = t.name.clone()
+        let prev = std.mem.replace(mut t.move_state, .Idle)
+        let target = match move prev {
+            .Moving { target } => move target,
+            _ => t.save_path.clone(),
         }
-        st.torrents[ti].in_temp = false
-        // if a newer `set_location` changed `save_path` while we were moving, chain the next move
-        if st.torrents[ti].save_path != target { st.torrents[ti].move_state = .Draining }
-        st.push_log("moved to $target: $name")
-        return
-    }
-    if st.torrents[ti].in_temp {
-        st.push_log("error: could not move $name out of the incomplete folder: $why")
-        return
-    }
-    // only revert `save_path` if no newer `set_location` overwrote it during the failed move
-    if st.torrents[ti].save_path == target {
-        if st.torrents[ti].body is .Ready(rt) { st.torrents[ti].save_path = rt.layout.root.clone() }
-    } else {
-        st.torrents[ti].move_state = .Draining
-    }
-    st.push_log("error: could not move $name: $why")
+        t.dirty = true
+        if why.is_empty() {
+            let _ = t.with_ready { _, mut rt => rt.layout = l.clone() }
+            t.in_temp = false
+            // if a newer `set_location` changed `save_path` while we were moving, chain the next move
+            if t.save_path != target { t.move_state = .Draining }
+            return "moved to $target: $name"
+        }
+        if t.in_temp {
+            return "error: could not move $name out of the incomplete folder: $why"
+        }
+        // only revert `save_path` if no newer `set_location` overwrote it during the failed move
+        if t.save_path == target {
+            if t.body is .Ready(rt) { t.save_path = rt.layout.root.clone() }
+        } else {
+            t.move_state = .Draining
+        }
+        "error: could not move $name: $why"
+    })
+    if log is .Some(msg) { st.push_log(msg) }
 }

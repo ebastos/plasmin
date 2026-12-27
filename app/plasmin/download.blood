@@ -1,13 +1,11 @@
 namespace plasmin
 
-priv fn human(n: u64) -> str {
+pub fn human_bytes(n: u64) -> str {
     if n >= 1 << 30 { return "${n / (1 << 30)}.${(n % (1 << 30)) * 10 / (1 << 30)} GiB" }
     if n >= 1 << 20 { return "${n / (1 << 20)}.${(n % (1 << 20)) * 10 / (1 << 20)} MiB" }
     if n >= 1 << 10 { return "${n / (1 << 10)} KiB" }
     "$n B"
 }
-
-pub fn human_bytes(n: u64) -> str { human(n) }
 
 priv fn progress_line(st: engine.Session) -> str {
     let out = ""
@@ -16,7 +14,7 @@ priv fn progress_line(st: engine.Session) -> str {
         let pct = (v.progress * 1000.0).to_u64()
         let conn: u64 = 0
         for p in t.peers { if p.connected { conn += 1 } }
-        out.push("${v.name}: ${pct / 10}.${pct % 10}% ${v.state} down ${human(v.dlspeed)}/s up ${human(v.upspeed)}/s peers $conn/${t.peers.len()} cand ${t.candidates.len()} jobs ${t.job_count()} writing ${t.writing_count()}")
+        out.push("${v.name}: ${pct / 10}.${pct % 10}% ${v.state} down ${human_bytes(v.dlspeed)}/s up ${human_bytes(v.upspeed)}/s peers $conn/${t.peers.len()} cand ${t.candidates.len()} jobs ${t.job_count()} writing ${t.writing_count()}")
         let bc = t.block_counts()
         let unch: u64 = 0
         let intr: u64 = 0

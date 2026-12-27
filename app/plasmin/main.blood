@@ -27,9 +27,15 @@ priv fn takes_value(k: str) -> bool {
 pub fn parse_args(raw: Vec<str>) -> Args fails { CliError } {
     let a = Args { cmd: "", pos: [], opts: [], flags: [] }
     let i: u64 = 0
+    let end_opts = false
     while i < raw.len() {
         let x = raw[i]
-        if x.starts_with("-") && x.len() > 1 {
+        if !end_opts && x == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && x.starts_with("-") && x.len() > 1 {
             let k: str = if x.starts_with("--") { x[2..x.len()].clone() } else { x[1..x.len()].clone() }
             if (try k.find("=")) is .Ok(eq) {
                 a.opts.push((k[0..eq].clone(), k[eq + 1..k.len()].clone()))

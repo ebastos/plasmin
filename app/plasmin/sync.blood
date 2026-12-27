@@ -17,8 +17,9 @@ pub struct Snap {
     pub server: str,
 }
 
-/// Snapshots behind `sync/maindata`. They are built outside the engine's lock, and a client
-/// that says which one it saw last (`rid`) is sent only what has changed since.
+/// Snapshots behind `sync/maindata`, plus Web UI login session tokens (kept out of `engine.Session`).
+/// Snapshots are built outside the engine's lock, and a client that says which one it saw last
+/// (`rid`) is sent only what has changed since.
 pub struct WebSync {
     pub next_rid: u64 = 1,
     /// oldest first; the last one is current
@@ -26,6 +27,15 @@ pub struct WebSync {
     pub built_ns: u64 = 0,
     /// set when a request changed something, so the next poll shows it at once
     pub stale: bool = true,
+    /// bumped on every mutation so an in-flight snapshot taken before a mutation cannot clear `stale`
+    pub gen: u64 = 0,
+    /// Random tokens of logged-in web sessions (not saved across restarts).
+    pub sessions: Vec<str> = [],
+}
+
+pub fn WebSync.mark_stale(mut w: WebSync) {
+    w.gen += 1
+    w.stale = true
 }
 
 pub fn WebSync.fresh(w: WebSync, now: u64) -> bool {
@@ -48,10 +58,15 @@ priv fn same(a: Snap, b: Snap) -> bool {
 
 /// Makes `cur` the current snapshot. Nothing new is stored, and `rid` does not move, when it
 /// says the same as the one before, or when an older request finished after a newer snapshot.
-pub fn WebSync.keep(mut w: WebSync, move cur: Snap, now: u64) {
+/// When `seen_gen` is given, `stale` is cleared only if no mutation bumped `gen` in the meantime.
+pub fn WebSync.keep(mut w: WebSync, move cur: Snap, now: u64, seen_gen: Option<u64> = .None) {
     if now < w.built_ns { return }
     w.built_ns = now
-    w.stale = false
+    let clear_stale = match seen_gen {
+        .Some(g) => w.gen == g,
+        .None => true,
+    }
+    if clear_stale { w.stale = false }
     let n = w.snaps.len()
     if n > 0 { if same(w.snaps[n - 1], cur) { return } }
     let next = move cur

@@ -1,113 +1,12 @@
 namespace plasmin
 
-const ROUTE_INDEX: u32 = 0
-const ROUTE_API_GET: u32 = 1
-const ROUTE_API_POST: u32 = 2
-
-priv fn json(move s: str) -> http.Response { http.Response.text(200, move s).with_content_type("application/json") }
-priv fn ok() -> http.Response { http.Response.text(200, "Ok.") }
-priv fn bad(code: u16, msg: str) -> http.Response { http.Response.text(code, msg.clone()) }
-
-/// Host name of an authority such as `Example.com:8080` or `[::1]:8080`: lowercased, without the port.
-priv fn host_name(authority: str) -> str {
-    let a = std.text.ascii_lower_str(authority.trim())
-    if a.starts_with("[") {
-        let end = a.find("]") catch { NotFound { .. } => return "" }
-        return a[0..end + 1].clone()
-    }
-    if (try a.find(":")) is .Ok(i) { return a[0..i].clone() }
-    move a
-}
-
-/// Authority (`host[:port]`) of an `Origin` or `Referer` value, lowercased.
-priv fn authority_of(url: str) -> str {
-    let u = std.text.ascii_lower_str(url.trim())
-    let rest: str = if (try u.find("://")) is .Ok(i) { u[i + 3..u.len()].clone() } else { u.clone() }
-    if (try rest.find("/")) is .Ok(j) { return rest[0..j].clone() }
-    move rest
-}
-
-/// Whether `name` is in the `;`-separated list. `*.example.com` matches subdomains;
-/// a lone `*` matches everything only when `star` is set.
-priv fn domain_listed(domains: str, name: str, star: bool) -> bool {
-    for d in domains.split(";") {
-        let p = std.text.ascii_lower_str(d.trim())
-        if p.is_empty() { continue }
-        if p == "*" { if star { return true } ; continue }
-        if p == name { return true }
-        if p.starts_with("*.") {
-            let suffix = p[1..p.len()].clone()
-            if name.ends_with(suffix) { return true }
-        }
-    }
-    false
-}
-
-/// Whether a `Host` name is one we answer to: an IP address, `localhost`, or a listed domain.
-/// A page that rebinds its own DNS name to our address still sends its own name here.
-priv fn host_allowed(domains: str, name: str) -> bool {
-    if name.is_empty() { return false }
-    if name == "localhost" || name.starts_with("[") || wire.parse_ipv4(name).is_some() { return true }
-    domain_listed(domains, name, true)
-}
-
-/// Whether a request was sent by our own pages. Requests without browser headers (CLI tools) pass.
-priv fn same_origin(domains: str, host: str, origin: Option<str>, referer: Option<str>, fetch_site: Option<str>) -> bool {
-    if fetch_site is .Some(fs) {
-        let v = fs.trim()
-        if v != "same-origin" && v != "none" { return false }
-    }
-    let src: str = ""
-    if origin is .Some(o) { src = o.clone() } else if referer is .Some(r) { src = r.clone() } else { return true }
-    let a = authority_of(src)
-    if a.is_empty() || a == "null" { return false }
-    a == std.text.ascii_lower_str(host.trim()) || domain_listed(domains, host_name(a), false)
-}
-
-/// Endpoints that only read state; everything else must be a POST, so that a link or an
-/// image tag on another site cannot change anything.
-priv fn read_only(key: str) -> bool {
-    let ks: Vec<str> = ["app/version", "app/webapiVersion", "app/buildInfo", "app/preferences", "app/defaultSavePath", "log/main",
-        "transfer/info", "transfer/speedLimitsMode", "transfer/downloadLimit", "transfer/uploadLimit", "sync/maindata", "sync/torrentPeers",
-        "torrents/info", "torrents/count", "torrents/categories", "torrents/tags", "torrents/properties", "torrents/trackers",
-        "torrents/files", "torrents/peers", "torrents/pieceStates", "torrents/webseeds", "torrents/export"]
-    ks.contains(key)
-}
-
-priv fn host_ok(st: engine.Session, req: http.Request) -> bool {
-    !st.settings.web_ui_host_header_validation_enabled || host_allowed(st.settings.web_ui_domain_list, host_name(req.header("host") ?? ""))
-}
-
-priv fn origin_ok(st: engine.Session, req: http.Request) -> bool {
-    !st.settings.web_ui_csrf_protection_enabled || same_origin(st.settings.web_ui_domain_list, req.header("host") ?? "", req.header("origin"), req.header("referer"), req.header("sec-fetch-site"))
-}
-
-priv fn cookie_sid(req: http.Request) -> str {
-    let cookie = req.header("cookie") ?? ""
-    for part in cookie.split(";") {
-        let p = part.trim()
-        if p.starts_with("SID=") { return p[4..p.len()].clone() }
-    }
-    ""
-}
-
-priv fn authorized(st: engine.Session, req: http.Request) -> bool {
-    if st.settings.web_ui_password.is_empty() { return true }
-    let sid = cookie_sid(req)
-    if sid.is_empty() { return false }
-    for s in st.web_sessions { if std.crypto.ct_eq(sid, s) { return true } }
-    false
-}
-
-const HOST_REFUSED: str = "This host name is not allowed. Use the IP address or localhost, or add the name to the web_ui_domain_list preference."
-const SESSION_COOKIE: str = "HttpOnly; SameSite=Strict; path=/"
-
 /// Merges a JSON object of preference keys into the current settings.
-priv fn apply_prefs(mut st: engine.Session, text: str) -> bool {
+/// Returns (ok, password_changed). Does NOT dirty every torrent resume file.
+priv fn apply_prefs(mut st: engine.Session, text: str) -> (bool, bool) {
     let cur = std.json.encode(st.settings)
-    let a = std.json.decode_value_bytes(std.bytes.of_str(cur), 8) catch { std.json.Bad { .. } => return false }
-    let b = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { std.json.Bad { .. } => return false }
-    let .Object { keys, values } = a else { return false }
+    let a = std.json.decode_value_bytes(std.bytes.of_str(cur), 8) catch { std.json.Bad { .. } => return (false, false) }
+    let b = std.json.decode_value_bytes(std.bytes.of_str(text), 8) catch { std.json.Bad { .. } => return (false, false) }
+    let .Object { keys, values } = a else { return (false, false) }
     let o = std.json.object()
     for i in 0..keys.len() {
         let k = keys[i]
@@ -115,13 +14,12 @@ priv fn apply_prefs(mut st: engine.Session, text: str) -> bool {
         o.push(k, v)
     }
     let merged = std.json.encode(o.finish())
-    let s = std.json.decode<engine.Settings>(merged) catch { std.json.Bad { .. } => return false }
-    // a new password ends every open session
-    if s.web_ui_password != st.settings.web_ui_password { st.web_sessions.clear() }
+    let s = std.json.decode<engine.Settings>(merged) catch { std.json.Bad { .. } => return (false, false) }
+    let pw_changed = s.web_ui_password != st.settings.web_ui_password
     st.settings = move s
     st.dirty = true
-    for t in mut st.torrents { t.dirty = true }
-    true
+    st.limits_dirty = true
+    (true, pw_changed)
 }
 
 priv fn hashes_of(f: Form) -> str { f.get("hashes") ?? f.get("hash") ?? "" }
@@ -177,14 +75,6 @@ priv fn snap_of(raw: MainRaw) -> Snap {
     Snap { rid: 0, torrents: move ts, categories: move cats, tags: raw.tags.clone(), server: std.json.encode(raw.server) }
 }
 
-/// Why a request is turned away before it reaches an endpoint, if it is.
-priv fn refused(st: engine.Session, req: http.Request, key: str) -> Option<http.Response> {
-    if !host_ok(st, req) { return .Some(bad(401, HOST_REFUSED)) }
-    if !origin_ok(st, req) { return .Some(bad(403, "cross-origin request refused")) }
-    if req.route_id == ROUTE_API_GET && !read_only(key) { return .Some(http.Response.wrong_method("POST")) }
-    .None
-}
-
 @derive(std.Json)
 priv struct Props {
     save_path: str, creation_date: i64, piece_size: u64, comment: str, total_wasted: u64, total_uploaded: u64, total_uploaded_session: u64,
@@ -229,92 +119,70 @@ priv fn categories_json(st: engine.Session) -> str {
     std.json.encode(cats)
 }
 
-priv struct TierGroup { tier: u64, urls: Vec<bencode.Value> }
-
-priv fn announce_list(trackers: [engine.TrackerRec]) -> bencode.Value {
-    let tiers: Vec<TierGroup> = []
-    for tr in trackers {
-        let idx = tiers.find_index { x => x.tier == tr.tier }
-        if idx is .Some(i) {
-            tiers[i].urls.push(bencode.str_value(tr.url))
-        } else {
-            tiers.push(TierGroup { tier: tr.tier, urls: [bencode.str_value(tr.url)] })
-        }
-    }
-    tiers.sort_by { (a: TierGroup, b: TierGroup) -> Ordering => a.tier.cmp(b.tier) }
-    let out: Vec<bencode.Value> = []
-    for tier in move tiers { out.push(.List(move tier.urls)) }
-    .List(move out)
-}
-
-priv fn export(t: engine.TorrentRec) -> Option<Vec<u8>> {
-    if !t.torrent_file.is_empty() { return .Some(t.torrent_file.clone()) }
-    let .Some(raw) = t.raw_meta() else { return .None }
-    // rebuild a .torrent around the raw info dictionary
-    let b = std.bytes.Bytes.new()
-    b.push_str("d")
-    if !t.trackers.is_empty() {
-        b.push_str("8:announce")
-        bencode.encode_into(bencode.str_value(t.trackers[0].url), mut b)
-    }
-    if t.trackers.len() > 1 {
-        b.push_str("13:announce-list")
-        bencode.encode_into(announce_list(t.trackers), mut b)
-    }
-    b.push_str("4:info")
-    b.push_bytes(raw)
-    b.push_str("e")
-    .Some(std.bytes.Bytes.into_vec(move b))
-}
-
 priv enum AddSource {
     Magnet(str),
     Torrent(Vec<u8>),
     Url(str),
 }
 
-priv fn api_auth(mut st: engine.Session, method: str, f: Form, req: http.Request, fresh: str) -> http.Response {
+priv fn handle_auth(s: std.sync.Shared<std.sync.Mutex<engine.Session>>, w: std.sync.Shared<std.sync.Mutex<WebSync>>, method: str, f: Form, req: http.Request, fresh: str) -> http.Response {
+    let key = "auth/$method"
+    let cfg = std.sync.Shared.with_mutex(s, { st =>
+        if refused(st, req, key) is .Some(no) { return Result.Err(no) }
+        Result.Ok((st.settings.web_ui_username.clone(), st.settings.web_ui_password.clone()))
+    })
+    let creds = match move cfg {
+        .Err(no) => return no,
+        .Ok(c) => move c,
+    }
     if method == "login" {
         let user = f.get_or("username", "")
         let pass = f.get_or("password", "")
-        let open = st.settings.web_ui_password.is_empty()
-        let good = user == st.settings.web_ui_username && std.crypto.ct_eq(pass, st.settings.web_ui_password)
+        let open = creds.1.is_empty()
+        let good = user == creds.0 && std.crypto.ct_eq(pass, creds.1)
         if !open && !good { return http.Response.text(200, "Fails.") }
         if fresh.is_empty() { return bad(500, "no random source for a session token") }
-        st.web_sessions.push(fresh.clone())
-        let n = st.web_sessions.len()
-        if n > 64 { st.web_sessions = st.web_sessions.slice(n - 64, n) }
+        std.sync.Shared.with_mutex(w, { mut ws =>
+            ws.sessions.push(fresh.clone())
+            let n = ws.sessions.len()
+            if n > 64 { ws.sessions = ws.sessions.slice(n - 64, n) }
+        })
         return http.Response.text(200, "Ok.").with_header("set-cookie", "SID=$fresh; $SESSION_COOKIE")
     }
-    if !authorized(st, req) { return bad(403, "Forbidden") }
+    let authed = std.sync.Shared.with_mutex(w, { ws => authorized(creds.1, ws.sessions, req) })
+    if !authed { return bad(403, "Forbidden") }
     if method == "logout" {
         let sid = cookie_sid(req)
-        st.web_sessions.retain { x => x != sid }
+        std.sync.Shared.with_mutex(w, { mut ws => ws.sessions.retain { x => x != sid } })
         return http.Response.text(200, "Ok.").with_header("set-cookie", "SID=; Max-Age=0; $SESSION_COOKIE")
     }
     bad(404, "unknown endpoint auth/$method")
 }
 
-priv fn api_app(mut st: engine.Session, method: str, f: Form) -> http.Response {
-    if method == "version" { return http.Response.text(200, "v5.0.0") }
-    if method == "webapiVersion" { return http.Response.text(200, "2.11.2") }
-    if method == "buildInfo" { return json("{\"qt\":\"none\",\"libtorrent\":\"plasmin-0.1.0\",\"boost\":\"none\",\"openssl\":\"blood-tls\",\"bitness\":64,\"app\":\"${engine.CLIENT_NAME}\"}") }
-    if method == "preferences" { return json(std.json.encode(st.settings)) }
-    if method == "setPreferences" { if apply_prefs(mut st, f.get_or("json", "{}")) { return ok() } ; return bad(400, "bad preferences") }
-    if method == "defaultSavePath" { return http.Response.text(200, st.settings.save_path.clone()) }
-    if method == "shutdown" { st.shutdown = true; return ok() }
-    bad(404, "unknown endpoint app/$method")
+priv fn api_app(mut st: engine.Session, method: str, f: Form) -> (http.Response, bool) {
+    if method == "version" { return (http.Response.text(200, "v5.0.0"), false) }
+    if method == "webapiVersion" { return (http.Response.text(200, "2.11.2"), false) }
+    if method == "buildInfo" { return (json("{\"qt\":\"none\",\"libtorrent\":\"plasmin-0.1.0\",\"boost\":\"none\",\"openssl\":\"blood-tls\",\"bitness\":64,\"app\":\"${engine.CLIENT_NAME}\"}"), false) }
+    if method == "preferences" { return (json(std.json.encode(st.settings)), false) }
+    if method == "setPreferences" {
+        let res = apply_prefs(mut st, f.get_or("json", "{}"))
+        if res.0 { return (ok(), res.1) }
+        return (bad(400, "bad preferences"), false)
+    }
+    if method == "defaultSavePath" { return (http.Response.text(200, st.settings.save_path.clone()), false) }
+    if method == "shutdown" { st.shutdown = true; return (ok(), false) }
+    (bad(404, "unknown endpoint app/$method"), false)
 }
 
 priv fn api_transfer(mut st: engine.Session, method: str, f: Form) -> http.Response {
     if method == "info" { return json(std.json.encode(engine.transfer_view(st))) }
     if method == "speedLimitsMode" { return http.Response.text(200, if st.settings.use_alt_speed_limits { "1" } else { "0" }) }
-    if method == "toggleSpeedLimitsMode" { st.settings.use_alt_speed_limits = !st.settings.use_alt_speed_limits; st.dirty = true; return ok() }
-    if method == "setSpeedLimitsMode" { st.settings.use_alt_speed_limits = f.get_or("mode", "0") == "1"; st.dirty = true; return ok() }
+    if method == "toggleSpeedLimitsMode" { st.settings.use_alt_speed_limits = !st.settings.use_alt_speed_limits; st.dirty = true; st.limits_dirty = true; return ok() }
+    if method == "setSpeedLimitsMode" { st.settings.use_alt_speed_limits = f.get_or("mode", "0") == "1"; st.dirty = true; st.limits_dirty = true; return ok() }
     if method == "downloadLimit" { return http.Response.text(200, "${st.settings.dl_limit}") }
     if method == "uploadLimit" { return http.Response.text(200, "${st.settings.up_limit}") }
-    if method == "setDownloadLimit" { st.settings.dl_limit = f.u64_of("limit") ?? 0; st.dirty = true; return ok() }
-    if method == "setUploadLimit" { st.settings.up_limit = f.u64_of("limit") ?? 0; st.dirty = true; return ok() }
+    if method == "setDownloadLimit" { st.settings.dl_limit = f.u64_of("limit") ?? 0; st.dirty = true; st.limits_dirty = true; return ok() }
+    if method == "setUploadLimit" { st.settings.up_limit = f.u64_of("limit") ?? 0; st.dirty = true; st.limits_dirty = true; return ok() }
     if method == "banPeers" { for p in f.get_or("peers", "").split("|") { engine.ban_peer(mut st, p.trim()) } ; return ok() }
     bad(404, "unknown endpoint transfer/$method")
 }
@@ -392,17 +260,30 @@ priv fn add_torrents(mut st: engine.Session, f: Form, unix: i64) -> http.Respons
 
 priv fn api_torrents_collection(mut st: engine.Session, method: str, f: Form, unix: i64) -> Option<http.Response> {
     if method == "info" { return .Some(json(info_list(st, f))) }
-    if method == "count" { return .Some(http.Response.text(200, "${st.torrents.len()}")) }
+    if method == "count" {
+        let n: u64 = 0
+        for t in st.torrents { if !t.is_removing() { n += 1 } }
+        return .Some(http.Response.text(200, "$n"))
+    }
     if method == "categories" { return .Some(json(categories_json(st))) }
     if method == "tags" { return .Some(json(std.json.encode(st.tags))) }
     if method == "createCategory" {
+        let name = f.get_or("category", "")
+        if name.is_empty() { return .Some(bad(400, "category name is empty")) }
+        // Preserve existing category's save_path if caller didn't supply a new one
+        if !st.categories.contains(name) {
+            st.categories.insert(move name, f.get_or("savePath", ""))
+            st.dirty = true
+        }
+        return .Some(ok())
+    }
+    if method == "editCategory" {
         let name = f.get_or("category", "")
         if name.is_empty() { return .Some(bad(400, "category name is empty")) }
         st.categories.insert(move name, f.get_or("savePath", ""))
         st.dirty = true
         return .Some(ok())
     }
-    if method == "editCategory" { st.categories.insert(f.get_or("category", ""), f.get_or("savePath", "")); st.dirty = true; return .Some(ok()) }
     if method == "removeCategories" {
         for c in f.get_or("categories", "").split("\n") {
             let trimmed = c.trim()
@@ -457,10 +338,10 @@ priv fn api_torrent_action(mut st: engine.Session, method: str, f: Form, hs: str
     if method == "toggleSequentialDownload" { engine.toggle_sequential(mut st, hs); return .Some(ok()) }
     if method == "toggleFirstLastPiecePrio" { engine.toggle_first_last(mut st, hs); return .Some(ok()) }
     if method == "setForceStart" { engine.force_start(mut st, hs, f.flag("value")); return .Some(ok()) }
-    if method == "topPrio" { engine.move_queue(mut st, hs, "top"); return .Some(ok()) }
-    if method == "bottomPrio" { engine.move_queue(mut st, hs, "bottom"); return .Some(ok()) }
-    if method == "increasePrio" { engine.move_queue(mut st, hs, "increase"); return .Some(ok()) }
-    if method == "decreasePrio" { engine.move_queue(mut st, hs, "decrease"); return .Some(ok()) }
+    if method == "topPrio" { engine.move_queue(mut st, hs, .Top); return .Some(ok()) }
+    if method == "bottomPrio" { engine.move_queue(mut st, hs, .Bottom); return .Some(ok()) }
+    if method == "increasePrio" { engine.move_queue(mut st, hs, .Increase); return .Some(ok()) }
+    if method == "decreasePrio" { engine.move_queue(mut st, hs, .Decrease); return .Some(ok()) }
     if method == "addTrackers" { engine.add_trackers(mut st, hs, f.get_or("urls", "")); return .Some(ok()) }
     if method == "removeTrackers" { engine.remove_trackers(mut st, hs, f.get_or("urls", "")); return .Some(ok()) }
     if method == "editTracker" { engine.edit_tracker(mut st, hs, f.get_or("origUrl", ""), f.get_or("newUrl", "")); return .Some(ok()) }
@@ -482,41 +363,42 @@ priv fn api_torrent_detail(st: engine.Session, key: str, hs: str) -> http.Respon
         return json("[${std.text.join(ws, ",")}]")
     }
     if key == "torrents/export" {
-        let .Some(data) = export(t) else { return bad(404, "Torrent metadata is not available") }
+        let .Some(data) = t.export_torrent() else { return bad(404, "Torrent metadata is not available") }
         return http.Response.bytes(200, move data).with_content_type("application/x-bittorrent")
     }
     bad(404, "unknown endpoint $key")
 }
 
-/// Handles one API call under the session lock.
-/// `fresh` is a new random session token, used only by `auth/login`.
-/// `unix` is the current unix timestamp in seconds, used by `torrents/add`.
-priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.Request, fresh: str, unix: i64) -> http.Response {
+/// Handles one authenticated non-auth API call under the session lock.
+/// Returns (response, clear_web_sessions).
+priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.Request, sessions: [str], unix: i64) -> (http.Response, bool) {
     let key = "$group/$method"
-    if refused(st, req, key) is .Some(no) { return no }
-    if group == "auth" { return api_auth(mut st, method, f, req, fresh) }
-    if !authorized(st, req) { return bad(403, "Forbidden") }
+    if refused(st, req, key) is .Some(no) { return (no, false) }
+    if !authorized(st.settings.web_ui_password, sessions, req) { return (bad(403, "Forbidden"), false) }
     if group == "app" { return api_app(mut st, method, f) }
-    if key == "log/main" { return json(logs(st, f.i64_of("last_known_id") ?? -1)) }
-    if group == "transfer" { return api_transfer(mut st, method, f) }
-    if key == "sync/torrentPeers" { return api_torrent_detail(st, key, hashes_of(f)) }
+    if key == "log/main" { return (json(logs(st, f.i64_of("last_known_id") ?? -1)), false) }
+    if group == "transfer" { return (api_transfer(mut st, method, f), false) }
+    if key == "sync/torrentPeers" { return (api_torrent_detail(st, key, hashes_of(f)), false) }
     if group == "torrents" {
-        if api_torrents_collection(mut st, method, f, unix) is .Some(r) { return r }
+        if api_torrents_collection(mut st, method, f, unix) is .Some(r) { return (r, false) }
         let hs = hashes_of(f)
-        if api_torrent_action(mut st, method, f, hs) is .Some(r) { return r }
-        return api_torrent_detail(st, key, hs)
+        if api_torrent_action(mut st, method, f, hs) is .Some(r) { return (r, false) }
+        return (api_torrent_detail(st, key, hs), false)
     }
-    bad(404, "unknown endpoint $key")
+    (bad(404, "unknown endpoint $key"), false)
 }
 
 /// `sync/maindata`: the session is locked only to check the request and copy what is shown.
 /// A snapshot under 0.4 s old is reused as it is, unless a request has changed something.
 priv fn sync_main(s: std.sync.Shared<std.sync.Mutex<engine.Session>>, w: std.sync.Shared<std.sync.Mutex<WebSync>>, req: http.Request, f: Form) -> http.Response needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let fresh = std.sync.Shared.with_mutex(w, { ws => ws.fresh(now) })
+    let snap_meta = std.sync.Shared.with_mutex(w, { ws => (ws.fresh(now), ws.gen, ws.sessions.clone()) })
+    let fresh = snap_meta.0
+    let seen_gen = snap_meta.1
+    let sessions = move snap_meta.2
     let got: Result<Option<MainRaw>, http.Response> = std.sync.Shared.with_mutex(s, { st =>
         if refused(st, req, "sync/maindata") is .Some(no) { .Err(no) }
-        else if !authorized(st, req) { .Err(bad(403, "Forbidden")) }
+        else if !authorized(st.settings.web_ui_password, sessions, req) { .Err(bad(403, "Forbidden")) }
         else if fresh { .Ok(.None) }
         else { .Ok(.Some(main_raw(st))) }
     })
@@ -527,7 +409,7 @@ priv fn sync_main(s: std.sync.Shared<std.sync.Mutex<engine.Session>>, w: std.syn
     let cur: Option<Snap> = if raw is .Some(r) { .Some(snap_of(r)) } else { .None }
     let rid = f.u64_of("rid") ?? 0
     json(std.sync.Shared.with_mutex(w, { mut ws =>
-        if cur is .Some(c) { ws.keep(move c, now) }
+        if cur is .Some(c) { ws.keep(move c, now, .Some(seen_gen)) }
         ws.answer(rid)
     }))
 }
@@ -551,18 +433,27 @@ pub layer PlasminWeb(s: view std.sync.Shared<std.sync.Mutex<engine.Session>>, w:
         let method = req.param(1) ?? ""
         let f = read_form(req)
         if group == "sync" && method == "maindata" { return sync_main(s, w, req, f) }
-        // made outside the lock; only a successful login keeps it
-        let fresh: str = if group == "auth" && method == "login" { metainfo.hex(std.sys.Random.bytes(16) ?? []) } else { "" }
+        if group == "auth" {
+            let fresh: str = if method == "login" { metainfo.hex(std.sys.Random.bytes(16) ?? []) } else { "" }
+            return handle_auth(s, w, method, f, req, fresh)
+        }
+        let sessions = std.sync.Shared.with_mutex(w, { ws => ws.sessions.clone() })
         let unix = engine.unix_now()
-        let changes = !read_only("$group/$method")
-        let answer = std.sync.Shared.with_mutex(s, { mut st =>
-            let a = api(mut st, group, method, f, req, fresh, unix)
+        let changes = mutates_engine("$group/$method")
+        let res = std.sync.Shared.with_mutex(s, { mut st =>
+            let r = api(mut st, group, method, f, req, sessions, unix)
             // a new speed limit holds from this moment, not from the manager's next turn
-            if changes && a.status == 200 { engine.apply_limits(mut st) }
-            move a
+            if changes && r.0.status == 200 { engine.apply_limits(mut st) }
+            move r
         })
-        // anything that can change what the UI shows makes the next poll take a new snapshot
-        if changes && answer.status == 200 { std.sync.Shared.with_mutex(w, { mut ws => ws.stale = true }) }
+        let answer = move res.0
+        let clear_sessions = res.1
+        if clear_sessions || (changes && answer.status == 200) {
+            std.sync.Shared.with_mutex(w, { mut ws =>
+                if clear_sessions { ws.sessions.clear() }
+                if changes && answer.status == 200 { ws.mark_stale() }
+            })
+        }
         move answer
     }
 }

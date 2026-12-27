@@ -204,14 +204,15 @@ priv fn peer_session(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.syn
         if tx.len() > 0 { send_bytes(fd, tx, mut slot, mut w)?; last_send = now }
         if sent_up > 0 { std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, sent_up) }) }
         if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive), mut slot, mut w)?; last_send = now }
-        if out.throttle_dl {
-            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
-            continue
+        // Treat both a complete frame and a malformed frame header as ready so bad frames disconnect immediately
+        let buffered = match try wire.frame_len(buf.view_of()) {
+            .Ok(.Some(_)) => true,
+            .Err(_) => true,
+            .Ok(.None) => false,
         }
-        let buffered = (try wire.frame_len(buf.view_of())) is .Ok(.Some(_))
-        // waiting on the queue costs nothing, so it can be short: what other threads decide
-        // for this peer (an unchoke, new pieces to announce) then goes out within 50 ms
-        let wait: i64 = if out.more_uploads { 0 } else if w.on { 50 } else { 250 }
+        // Keep reading even when `out.throttle_dl` is true so uploads, Choke/Unchoke, Have, and KeepAlive
+        // are never starved (request issuance is already paused inside `tick_peer_ready`).
+        let wait: i64 = if out.more_uploads { 0 } else if out.throttle_dl || w.on { 50 } else { 250 }
         let got = buffered || recv_some(fd, mut buf, wait, mut slot, mut w, { => false })?
         if !got {
             if now - last_data > 180_000_000_000 { fail .Protocol { detail: "idle" } }

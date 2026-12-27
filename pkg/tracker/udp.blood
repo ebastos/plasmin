@@ -9,10 +9,6 @@ pub const UDP_CONN_TTL_NS: u64 = 50_000_000_000
 @derive(Copy, Show, Eq)
 pub enum UdpStage { Connecting, Announcing }
 
-pub fn UdpStage.is_connecting(s: UdpStage) -> bool { s is .Connecting }
-
-pub fn UdpStage.is_announcing(s: UdpStage) -> bool { s is .Announcing }
-
 /// One announce to a UDP tracker, taken a step at a time so that any number of them can
 /// share one socket and a tracker that never answers holds nobody else up.
 pub struct UdpAnnounce {
@@ -63,7 +59,7 @@ pub fn UdpAnnounce.start(mut u: UdpAnnounce, conn: Option<u64>, tx: u32, now: u6
 /// `tx` is a fresh transaction id, used only if the exchange has to start over.
 pub fn UdpAnnounce.tick(mut u: UdpAnnounce, tx: u32, now: u64) -> UdpStep {
     if now < u.sent_ns + UDP_WAIT_NS * (u.tries + 1) { return .Wait }
-    if u.stage.is_announcing() && u.reused {
+    if u.stage == .Announcing && u.reused {
         // the old connection id was probably refused in silence: ask for a new one
         return .Send { pkt: u.start(.None, tx, now) }
     }
@@ -75,7 +71,7 @@ pub fn UdpAnnounce.tick(mut u: UdpAnnounce, tx: u32, now: u64) -> UdpStep {
 
 /// Takes a datagram whose transaction id is ours. `tx` is a fresh id for the next step.
 pub fn UdpAnnounce.on_packet(mut u: UdpAnnounce, d: [u8], tx: u32, now: u64) -> UdpStep {
-    if u.stage.is_connecting() {
+    if u.stage == .Connecting {
         if d.len() >= 8 && wire.read_u32_be(d, 0) == 3 {
             return .Failed { why: .Failure { reason: std.text.from_utf8_slice(d[8..d.len()]) ?? "error" } }
         }

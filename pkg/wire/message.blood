@@ -75,15 +75,19 @@ priv fn single(d: [u8]) -> u32 fails { Error } {
     be32(d, 1)
 }
 
+priv fn empty(d: [u8]) fails { Error } {
+    if d.len() != 1 { fail .BadLength { len: d.len() } }
+}
+
 /// Decodes a message body (without its 4-byte length prefix). Empty body is keep-alive.
 pub fn decode(d: [u8]) -> Message fails { Error } {
     if d.is_empty() { return .KeepAlive }
     let id = d[0]
     match id {
-        0 => .Choke,
-        1 => .Unchoke,
-        2 => .Interested,
-        3 => .NotInterested,
+        0 => { empty(d)?; .Choke }
+        1 => { empty(d)?; .Unchoke }
+        2 => { empty(d)?; .Interested }
+        3 => { empty(d)?; .NotInterested }
         4 => .Have { index: single(d)? },
         5 => .Bitfield { bits: d[1..d.len()].to_vec() },
         6 => { let t = triple(d)?; .Request { index: t.0, begin: t.1, length: t.2 } }
@@ -97,8 +101,8 @@ pub fn decode(d: [u8]) -> Message fails { Error } {
             .Port { port: (d[1].to_u16() << 8) | d[2].to_u16() }
         }
         13 => .Suggest { index: single(d)? },
-        14 => .HaveAll,
-        15 => .HaveNone,
+        14 => { empty(d)?; .HaveAll }
+        15 => { empty(d)?; .HaveNone }
         16 => { let t = triple(d)?; .Reject { index: t.0, begin: t.1, length: t.2 } }
         17 => .AllowedFast { index: single(d)? },
         20 => {

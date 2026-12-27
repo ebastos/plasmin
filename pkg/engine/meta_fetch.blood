@@ -1,0 +1,126 @@
+namespace engine
+
+/// Metadata pieces asked of one peer at a time.
+pub const META_PIPELINE: u64 = 4
+/// A metadata piece with no answer after this long is asked of another peer.
+pub const META_RETRY_NS: u64 = 4_000_000_000
+
+/// Expected byte length of BEP 9 metadata piece `piece` for a metadata blob of `total_size` bytes.
+priv fn expected_meta_piece_len(total_size: u64, piece: u64) -> u64 {
+    let start = piece * wire.METADATA_PIECE
+    if start >= total_size { return 0 }
+    std.num.min(wire.METADATA_PIECE, total_size - start)
+}
+
+/// Queues BEP 9 metadata piece requests for peer `pid` while metadata is pending.
+priv fn tick_meta(mut mf: MetaFetch, ext_metadata: u8, pid: u64, now: u64, mut out: TickOut) {
+    if ext_metadata == 0 || mf.size == 0 || mf.refused.contains(pid) { return }
+    let n = (mf.size + wire.METADATA_PIECE - 1) / wire.METADATA_PIECE
+    if mf.pieces.len() != n { mf.pieces = Vec.filled(n, []) }
+    if mf.asked.len() != n { mf.asked = Vec.filled(n, (0, 0)) }
+    let mine: u64 = 0
+    for k in 0..n { if mf.asked[k].0 == pid && mf.pieces[k].is_empty() { mine += 1 } }
+    for k in 0..n {
+        if mine >= META_PIPELINE { break }
+        if !mf.pieces[k].is_empty() { continue }
+        let a = mf.asked[k]
+        if a.0 == pid || (a.0 != 0 && now < a.1 + META_RETRY_NS) { continue }
+        out.msgs.push(ext_msg(ext_metadata, wire.encode_meta_request(k)))
+        mf.asked[k] = (pid, now)
+        mine += 1
+    }
+}
+
+/// Handles BEP 9 `ut_metadata` messages (request, reject, data).
+priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg) {
+    match mm.kind {
+        .Request => {
+            let ext = t.peers[pi].ext_metadata
+            if ext == 0 { return }
+            if t.body is .Ready(rt) {
+                let start = mm.piece * wire.METADATA_PIECE
+                if start < rt.meta.raw.len() {
+                    let end = std.num.min(start + wire.METADATA_PIECE, rt.meta.raw.len())
+                    let data = rt.meta.raw.view_of()[start..end].to_vec()
+                    t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_data(mm.piece, rt.meta.raw.len(), data)))
+                    return
+                }
+            }
+            t.peers[pi].outbox.push(ext_msg(ext, wire.encode_meta_reject(mm.piece)))
+        }
+        .Reject => {
+            let _ = t.with_pending { _, mut mf =>
+                if !mf.refused.contains(pid) { mf.refused.push(pid) }
+                for a in mut mf.asked { if a.0 == pid { a = (0, 0) } }
+            }
+        }
+        .Data => {
+            let parsed: Option<Result<metainfo.Info, metainfo.Error>> = .None
+            let _ = t.with_pending { mut t, mut mf =>
+                if mm.piece >= mf.pieces.len() { return }
+                let want_len = expected_meta_piece_len(mf.size, mm.piece)
+                // BEP 9: reject mismatched chunk lengths to prevent unbounded memory growth
+                if want_len == 0 || mm.data.len() != want_len {
+                    if mm.piece < mf.asked.len() && mf.asked[mm.piece].0 == pid { mf.asked[mm.piece] = (0, 0) }
+                    t.peers[pi].kill = true
+                    return
+                }
+                mf.pieces[mm.piece] = mm.data.clone()
+                let complete = for p in mf.pieces { if p.is_empty() { break false } } else { true }
+                if !complete { return }
+                let raw = std.bytes.Bytes.with_capacity(mf.size)
+                for p in mf.pieces { raw.push_bytes(p) }
+                let bytes = std.bytes.Bytes.into_vec(move raw)
+                if !metainfo.sha1_eq(bytes, t.info_hash) {
+                    // Reset size as well so a bogus `metadata_size` from the first peer cannot wedge the magnet
+                    mf.size = 0
+                    mf.pieces.clear()
+                    mf.asked.clear()
+                    mf.refused.clear()
+                } else {
+                    parsed = .Some(try metainfo.parse_info(bytes))
+                }
+            }
+            if parsed is .Some(res) {
+                match move res {
+                    .Ok(info) => attach_meta(mut t, move info),
+                    .Err(e) => {
+                        // the hash matched, so every peer would send the same refused metadata
+                        t.state = .Error
+                        t.error_msg = "torrent refused: $e"
+                        t.paused = true
+                        t.dirty = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Installs metadata and prepares `ReadyTorrent`; drops all `MetaFetch` buffers automatically.
+pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
+    let root = if t.in_temp && !t.temp_dir.is_empty() { t.temp_dir.clone() } else { t.save_path.clone() }
+    let layout = storage.Layout.new(info, root)
+    let file_prio: Vec<u8> = Vec.filled(layout.files.len(), 1)
+    let prev = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move prev {
+        .Pending(mf) => {
+            if mf.file_prio.len() == layout.files.len() {
+                file_prio = move mf.file_prio
+            } else if !mf.select_only.is_empty() {
+                for i in 0..layout.files.len() { file_prio[i] = if mf.select_only.contains(i) { 1 } else { 0 } }
+            }
+        }
+        .Ready(old) => {
+            if old.picker.file_prio.len() == layout.files.len() { file_prio = move old.picker.file_prio }
+        }
+    }
+    if !t.custom_name { t.name = info.name.clone() }
+    let picker = PiecePicker.new(info, layout, move file_prio, t.first_last_first)
+    picker.prio_ver += 1
+    t.body = .Ready(ReadyTorrent { meta: move info, layout: move layout, picker: move picker })
+    // known at once, not at the manager's next round
+    if t.state == .Metadata { t.state = if t.paused { .Paused } else { .Downloading } }
+    t.check_requested = true
+    t.dirty = true
+}

@@ -52,9 +52,7 @@ pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails {
         seeds = m.web_seeds.clone()
         select = m.select_only.clone()
         for pe in m.peers {
-            if wire.host_port(pe, 6881) is .Some(hp) {
-                if wire.parse_ipv4(hp.0) is .Some(ip) { peers.push(.V4 { ip, port: hp.1 }) }
-            }
+            if wire.parse_peer_v4(pe) is .Some(a) { peers.push(a) }
         }
     } else {
         let t = metainfo.parse_torrent(p.torrent) catch { e => fail .BadSource { detail: "$e" } }
@@ -137,14 +135,7 @@ pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails {
         attach_meta(mut t, move i)
         if p.skip_check {
             t.check_requested = false
-            let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-            match move body {
-                .Ready(rt) => {
-                    rt.picker.mark_all_have(rt.layout, t.first_last_first)
-                    t.body = .Ready(move rt)
-                }
-                .Pending(mf) => { t.body = .Pending(move mf) }
-            }
+            let _ = t.with_ready { t_ref, mut rt => rt.picker.mark_all_have(rt.layout, t_ref.first_last_first) }
         }
     }
     for tag in p.tags {
@@ -219,11 +210,12 @@ pub fn set_category(mut st: Session, hashes: str, cat: str) {
 }
 
 pub fn add_tags(mut st: Session, hashes: str, tags: str) {
+    let targets = select(st, hashes)
     for tag in tags.split(",") {
         let t = tag.trim()
         if t.is_empty() { continue }
         if !st.tags.contains(t) { st.tags.push(t.clone()); st.dirty = true }
-        for i in select(st, hashes) { if !st.torrents[i].tags.contains(t) { st.torrents[i].tags.push(t.clone()); st.torrents[i].dirty = true } }
+        for i in targets { if !st.torrents[i].tags.contains(t) { st.torrents[i].tags.push(t.clone()); st.torrents[i].dirty = true } }
     }
 }
 
@@ -242,16 +234,11 @@ pub fn set_file_prio(mut st: Session, hash: str, ids: str, prio: u8) {
         if n is .Some(f) { parsed.push(f) }
     }
     if parsed.is_empty() { return }
-    let fl = st.torrents[i].first_last_first
-    let body = std.mem.replace(mut st.torrents[i].body, .Pending(MetaFetch {}))
-    match move body {
-        .Ready(rt) => {
-            rt.picker.set_file_prios(rt.layout, parsed, prio, fl)
-            st.torrents[i].body = .Ready(move rt)
-        }
-        .Pending(mf) => {
+    if st.torrents[i].with_ready({ t, mut rt =>
+        rt.picker.set_file_prios(rt.layout, parsed, prio, t.first_last_first)
+    }).is_none() {
+        let _ = st.torrents[i].with_pending { _, mut mf =>
             for f in parsed { if f < mf.file_prio.len() { mf.file_prio[f] = prio } }
-            st.torrents[i].body = .Pending(move mf)
         }
     }
     st.torrents[i].dirty = true
@@ -281,6 +268,7 @@ pub fn set_limits(mut st: Session, hashes: str, dl: Option<u64>, up: Option<u64>
         if up is .Some(u) { st.torrents[i].up_limit = u }
         st.torrents[i].dirty = true
     }
+    st.limits_dirty = true
 }
 
 pub fn set_share_limits(mut st: Session, hashes: str, ratio: f64, minutes: i64) {
@@ -291,12 +279,8 @@ pub fn toggle_sequential(mut st: Session, hashes: str) {
     for i in select(st, hashes) {
         st.torrents[i].sequential = !st.torrents[i].sequential
         st.torrents[i].dirty = true
-        let fl = st.torrents[i].first_last_first
-        let body = std.mem.replace(mut st.torrents[i].body, .Pending(MetaFetch {}))
-        match move body {
-            .Ready(rt) => { rt.picker.rebuild_index(rt.layout, fl); st.torrents[i].body = .Ready(move rt) }
-            .Pending(mf) => { st.torrents[i].body = .Pending(move mf) }
-        }
+        // sequential order does not change bucket membership; only reset the scan cursor
+        let _ = st.torrents[i].with_ready { _, mut rt => rt.picker.seq_hint = 0 }
     }
 }
 
@@ -304,22 +288,21 @@ pub fn toggle_first_last(mut st: Session, hashes: str) {
     for i in select(st, hashes) {
         st.torrents[i].first_last_first = !st.torrents[i].first_last_first
         st.torrents[i].dirty = true
-        let fl = st.torrents[i].first_last_first
-        let body = std.mem.replace(mut st.torrents[i].body, .Pending(MetaFetch {}))
-        match move body {
-            .Ready(rt) => { rt.picker.rebuild_index(rt.layout, fl); st.torrents[i].body = .Ready(move rt) }
-            .Pending(mf) => { st.torrents[i].body = .Pending(move mf) }
-        }
+        let _ = st.torrents[i].with_ready { t, mut rt => rt.picker.rebuild_index(rt.layout, t.first_last_first) }
     }
 }
 
-/// "top", "bottom", "increase", "decrease".
-pub fn move_queue(mut st: Session, hashes: str, how: str) {
+pub fn move_queue(mut st: Session, hashes: str, how: QueueMove) {
     let n = st.torrents.len()
     if n == 0 { return }
     for i in select(st, hashes) {
         let cur = st.torrents[i].queue_pos
-        let target: u64 = if how == "top" { 0 } else if how == "bottom" { n - 1 } else if how == "increase" { if cur > 0 { cur - 1 } else { 0 } } else { std.num.min(cur + 1, n - 1) }
+        let target: u64 = match how {
+            .Top => 0,
+            .Bottom => n - 1,
+            .Increase => if cur > 0 { cur - 1 } else { 0 },
+            .Decrease => std.num.min(cur + 1, n - 1),
+        }
         for t in mut st.torrents {
             if target < cur && t.queue_pos >= target && t.queue_pos < cur { t.queue_pos += 1; t.dirty = true }
             else if target > cur && t.queue_pos <= target && t.queue_pos > cur { t.queue_pos -= 1; t.dirty = true }
@@ -361,20 +344,39 @@ pub fn edit_tracker(mut st: Session, hash: str, orig: str, new_url: str) {
 pub fn add_peers(mut st: Session, hashes: str, peers: str) {
     let addrs: Vec<std.sys.SocketAddr> = []
     for pe in peers.split("|") {
-        if wire.host_port(pe.trim(), 6881) is .Some(hp) {
-            if wire.parse_ipv4(hp.0) is .Some(ip) { addrs.push(.V4 { ip, port: hp.1 }) }
-        }
+        if wire.parse_peer_v4(pe) is .Some(a) { addrs.push(a) }
     }
     for i in select(st, hashes) {
         for a in addrs { st.torrents[i].add_candidate(a) }
     }
 }
 
+/// Extracts a normalized IP string from `"ip"`, `"ip:port"`, or `"[ipv6]:port"`.
+pub fn normalize_ban_ip(entry: str) -> str {
+    let s = entry.trim()
+    if s.is_empty() { return "" }
+    if wire.host_port(s, 0) is .Some(hp) { return hp.0 }
+    move s
+}
+
+/// Bans an IP (accepting `"ip"` or `"ip:port"`), deduplicating by exact line and immediately
+/// disconnecting any live peers from that IP.
 pub fn ban_peer(mut st: Session, peer: str) {
-    if !st.settings.banned_ips.contains(peer) {
+    let ip = normalize_ban_ip(peer)
+    if ip.is_empty() { return }
+    let exists = for line in st.settings.banned_ips.lines() {
+        if normalize_ban_ip(line) == ip { break true }
+    } else { false }
+    if !exists {
         if !st.settings.banned_ips.is_empty() { st.settings.banned_ips.push("\n") }
-        st.settings.banned_ips.push(peer)
+        st.settings.banned_ips.push(ip)
         st.dirty = true
+    }
+    // disconnect any live peers matching this IP at once
+    for t in mut st.torrents {
+        for p in mut t.peers {
+            if wire.ip_str(p.addr).0 == ip { p.kill = true }
+        }
     }
 }
 

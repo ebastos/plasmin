@@ -75,9 +75,6 @@ pub struct TransferView {
 }
 
 @derive(std.Json)
-pub struct LogView { pub id: u64, pub message: str }
-
-@derive(std.Json)
 pub struct CategoryView { pub name: str, pub save_path: str }
 
 pub fn qbit_state(t: TorrentRec) -> str {
@@ -90,35 +87,8 @@ pub fn qbit_state(t: TorrentRec) -> str {
         .Metadata => if t.force_start { "forcedMetaDL" } else { "metaDL" },
         .Queued => if seeding { "queuedUP" } else { "queuedDL" },
         .Seeding => if t.force_start { "forcedUP" } else if t.ul_rate > 0 { "uploading" } else { "stalledUP" },
-        .Downloading => if t.force_start { "forcedDL" } else if busy || t.dl_rate > 0 { "downloading" } else { "stalledDL" },
+        .Downloading => if t.force_start { "forcedDL" } else if busy { "downloading" } else { "stalledDL" },
     }
-}
-
-pub fn addr_str(a: std.sys.SocketAddr) -> str { wire.addr_str(a) }
-
-/// Two-pass distributed availability: minimum copies across wanted pieces plus the fraction
-/// of wanted pieces strictly above that minimum (including our own verified pieces).
-priv fn distributed_availability(pk: PiecePicker) -> f64 {
-    let n = pk.piece_count
-    if n == 0 { return 0.0 }
-    let min_c: u64 = std.u64.MAX
-    let wanted_n: u64 = 0
-    for k in 0..n {
-        if k < pk.piece_prio.len() && pk.piece_prio[k] == 0 { continue }
-        wanted_n += 1
-        let peer_c = if k < pk.availability.len() { pk.availability[k].to_u64() } else { 0 }
-        let total = peer_c + (if pk.have.has(k) { 1 } else { 0 })
-        if total < min_c { min_c = total }
-    }
-    if wanted_n == 0 { return 0.0 }
-    let above: u64 = 0
-    for k in 0..n {
-        if k < pk.piece_prio.len() && pk.piece_prio[k] == 0 { continue }
-        let peer_c = if k < pk.availability.len() { pk.availability[k].to_u64() } else { 0 }
-        let total = peer_c + (if pk.have.has(k) { 1 } else { 0 })
-        if total > min_c { above += 1 }
-    }
-    min_c.to_f64() + above.to_f64() / wanted_n.to_f64()
 }
 
 pub fn torrent_view(t: TorrentRec) -> TorrentView {
@@ -133,13 +103,14 @@ pub fn torrent_view(t: TorrentRec) -> TorrentView {
     let pieces_have: u64 = 0
     let pieces_num: u64 = 0
     if t.body is .Ready(rt) {
-        for i in 0..rt.layout.paths.len() {
-            if rt.layout.pads[i] { continue }
+        for i in 0..rt.layout.files.len() {
+            let lf = rt.layout.files[i]
+            if lf.pad { continue }
             let pr = if i < rt.picker.file_prio.len() { rt.picker.file_prio[i] } else { 1 }
-            if pr > 0 { wanted += rt.layout.lengths[i] }
+            if pr > 0 { wanted += lf.length }
         }
-        avail = distributed_availability(rt.picker)
-        content = if rt.layout.paths.len() == 1 { rt.layout.paths[0].clone() } else { std.path.join(t.save_path, t.name) }
+        avail = rt.picker.distributed_availability()
+        content = if rt.meta.single_file { rt.layout.files[0].path.clone() } else { std.path.join(rt.layout.root, rt.meta.name) }
         priv_flag = rt.meta.private
         plen = rt.meta.piece_length
         pieces_have = rt.picker.have.count()
@@ -215,23 +186,24 @@ pub fn torrent_view(t: TorrentRec) -> TorrentView {
 pub fn file_views(t: TorrentRec) -> Vec<FileView> {
     let out: Vec<FileView> = []
     let .Ready(rt) = t.body else { return move out }
-    for i in 0..rt.layout.paths.len() {
-        let len = rt.layout.lengths[i]
-        let first = rt.layout.offsets[i] / rt.layout.piece_length
-        let last = if len == 0 { first } else { (rt.layout.offsets[i] + len - 1) / rt.layout.piece_length }
+    for i in 0..rt.layout.files.len() {
+        let lf = rt.layout.files[i]
+        let len = lf.length
+        let first = lf.offset / rt.layout.piece_length
+        let last = if len == 0 { first } else { (lf.offset + len - 1) / rt.layout.piece_length }
         let done: u64 = 0
         if len > 0 {
             for p in first..=last {
                 if !rt.picker.have.has(p) { continue }
                 let ps = p * rt.layout.piece_length
                 let pe = ps + rt.meta.piece_size(p)
-                let s = std.num.max(ps, rt.layout.offsets[i])
-                let e = std.num.min(pe, rt.layout.offsets[i] + len)
+                let s = std.num.max(ps, lf.offset)
+                let e = std.num.min(pe, lf.offset + len)
                 if e > s { done += e - s }
             }
         }
         let pr = if i < rt.picker.file_prio.len() { rt.picker.file_prio[i].to_u64() } else { 1 }
-        let rel = std.path.relative(t.save_path, rt.layout.paths[i])
+        let rel = std.path.relative(rt.layout.root, lf.path)
         out.push(FileView { index: i, name: move rel, size: len, progress: if len == 0 { 1.0 } else { done.to_f64() / len.to_f64() }, priority: pr, piece_range: [first, last], is_seed: done == len })
     }
     move out

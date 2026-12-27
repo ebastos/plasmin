@@ -100,16 +100,40 @@ pub fn collect_saves(mut st: Session, all: bool) -> Vec<(str, Vec<u8>)> {
     move out
 }
 
-pub fn write_saves(dir: str, move items: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
-    if items.is_empty() { return }
-    let mk = try std.sys.Fs.make_dir_all(std.path.join(dir, "torrents"))
-    let _ = mk
+/// Atomically writes each `(path, bytes)` via `.tmp` + rename. Cleans up orphaned `.tmp`
+/// files on failure and returns the paths that failed so the caller can restore dirty flags.
+pub fn write_saves(dir: str, move items: Vec<(str, Vec<u8>)>) -> Vec<str> needs { std.sys.Fs } {
+    let failed: Vec<str> = []
+    if items.is_empty() { return move failed }
+    if (try std.sys.Fs.make_dir_all(std.path.join(dir, "torrents"))).is_err() {
+        for it in move items { failed.push(move it.0) }
+        return move failed
+    }
     for it in move items {
         let tmp = "${it.0}.tmp"
-        let ok = try std.sys.Fs.write(tmp, it.1)
-        if ok.is_ok() {
-            let mv = try std.sys.Fs.rename(tmp, it.0)
-            let _ = mv
+        if (try std.sys.Fs.write(tmp, it.1)).is_err() {
+            std.sys.Fs.remove(tmp) ?? ()
+            failed.push(move it.0)
+            continue
+        }
+        if (try std.sys.Fs.rename(tmp, it.0)).is_err() {
+            std.sys.Fs.remove(tmp) ?? ()
+            failed.push(move it.0)
+        }
+    }
+    move failed
+}
+
+/// Restores dirty / `info_saved` flags for any paths `write_saves` could not persist.
+pub fn mark_save_failed(mut st: Session, failed: [str]) {
+    for p in failed {
+        if p.ends_with("session.json") {
+            st.dirty = true
+            continue
+        }
+        for t in mut st.torrents {
+            if p.ends_with("${t.hash_hex}.json") { t.dirty = true }
+            else if p.ends_with("${t.hash_hex}.info") { t.dirty = true; t.info_saved = false }
         }
     }
 }
@@ -193,11 +217,7 @@ priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) -> str needs
     for k in 0..r.trackers.len() { t.trackers.push(TrackerRec { url: r.trackers[k].clone(), tier: r.tiers.get_cloned(k) ?? k }) }
     let prio: Vec<u8> = []
     for x in r.file_prio { prio.push(std.num.min(x, 7).to_u8()) }
-    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-    match move body {
-        .Pending(mf) => { mf.file_prio = move prio; t.body = .Pending(move mf) }
-        .Ready(rt) => { t.body = .Ready(move rt) }
-    }
+    let _ = t.with_pending { _, mut mf => mf.file_prio = prio.clone() }
     // keep the folder the files were in when saved, whatever the current setting is
     t.in_temp = r.in_temp && !r.temp_dir.is_empty()
     t.temp_dir = if t.in_temp { r.temp_dir.clone() } else { "" }
@@ -222,15 +242,9 @@ priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) -> str needs
     // fast resume: trust the saved bitfield
     let bits = metainfo.unhex(r.have) ?? []
     if !bits.is_empty() {
-        let fl = t.first_last_first
-        let cur = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
-        match move cur {
-            .Ready(rt) => {
-                let bf = wire.Bitfield.from_bytes(bits, rt.picker.piece_count)
-                rt.picker.reset_have(move bf, rt.layout, fl)
-                t.body = .Ready(move rt)
-            }
-            .Pending(mf) => { t.body = .Pending(move mf) }
+        let _ = t.with_ready { t_ref, mut rt =>
+            let bf = wire.Bitfield.from_bytes(bits, rt.picker.piece_count)
+            rt.picker.reset_have(move bf, rt.layout, t_ref.first_last_first)
         }
         t.check_requested = false
     }
