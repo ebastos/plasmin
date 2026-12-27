@@ -212,13 +212,17 @@ priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.
         let tags: Vec<str> = []
         for tg in f.get_or("tags", "").split(",") { if !tg.trim().is_empty() { tags.push(tg.trim()) } }
         let srcs: Vec<engine.AddParams> = []
+        // http(s) .torrent URLs are fetched by a background worker, not under the session lock
+        let fetch: Vec<str> = []
         for u in f.get_or("urls", "").lines() {
             let x = u.trim()
             if x.starts_with("magnet:") { srcs.push(engine.AddParams { magnet: x.clone() }) }
             else if x.len() == 40 { srcs.push(engine.AddParams { magnet: "magnet:?xt=urn:btih:$x" }) }
-            else if !x.is_empty() { errors.push("URL downloads go through the CLI: $x") }
+            else if x.starts_with("http://") || x.starts_with("https://") { fetch.push(x.clone()); srcs.push(engine.AddParams {}) }
+            else if !x.is_empty() { errors.push("unsupported URL: $x") }
         }
         for file in f.files { srcs.push(engine.AddParams { torrent: file.clone() }) }
+        let fi: u64 = 0
         let paused_opt: Option<bool> = if f.get("paused") is .Some(p) { .Some(p == "true") } else if f.get("stopped") is .Some(p) { .Some(p == "true") } else { .None }
         for p in move srcs {
             p.save_path = f.get_or("savepath", "")
@@ -231,6 +235,12 @@ priv fn api(mut st: engine.Session, group: str, method: str, f: Form, req: http.
             p.rename = f.get_or("rename", "")
             p.dl_limit = f.u64_of("dlLimit") ?? 0
             p.up_limit = f.u64_of("upLimit") ?? 0
+            if p.magnet.is_empty() && p.torrent.is_empty() {
+                st.url_queue.push(engine.UrlAdd { url: fetch[fi].clone(), params: move p })
+                fi += 1
+                added += 1
+                continue
+            }
             let r = try engine.add_torrent(mut st, move p, 0)
             match r {
                 .Ok(_) => { added += 1 }

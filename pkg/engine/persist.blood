@@ -34,6 +34,8 @@ pub struct ResumeFile {
     pub trackers: Vec<str> = [],
     pub tiers: Vec<u64> = [],
     pub web_seeds: Vec<str> = [],
+    pub in_temp: bool = false,
+    pub temp_dir: str = "",
 }
 
 priv fn tdir(st: Session) -> str { std.path.join(st.state_dir, "torrents") }
@@ -51,6 +53,7 @@ pub fn resume_of(t: TorrentRec) -> ResumeFile {
         added_on: t.added_on, completion_on: t.completion_on, seeding_secs: t.seeding_secs, active_secs: t.active_secs,
         queue_pos: t.queue_pos, dl_limit: t.dl_limit, up_limit: t.up_limit, ratio_limit: t.ratio_limit,
         seeding_time_limit: t.seeding_time_limit, trackers: move urls, tiers: move tiers, web_seeds: t.web_seeds.clone(),
+        in_temp: t.in_temp, temp_dir: t.temp_dir.clone(),
     }
 }
 
@@ -132,6 +135,9 @@ priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) needs { std.
     let prio: Vec<u8> = []
     for x in r.file_prio { prio.push(std.num.min(x, 7).to_u8()) }
     t.file_prio = move prio
+    // keep the folder the files were in when saved, whatever the current setting is
+    t.in_temp = r.in_temp && !r.temp_dir.is_empty()
+    t.temp_dir = if t.in_temp { r.temp_dir.clone() } else { "" }
     let info_path = std.path.join(std.path.join(state_dir, "torrents"), "${r.hash}.info")
     let raw = std.sys.Fs.read(info_path) catch { _ => return }
     let info = metainfo.parse_info(raw) catch { _ => return }
@@ -142,5 +148,7 @@ priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) needs { std.
         t.have = wire.Bitfield.from_bytes(bits, t.piece_count())
         t.check_requested = false
     }
+    // finished in temp before the move ran: let the manager move it now
+    if t.in_temp && t.is_finished() { t.move_pending = true }
     t.dirty = false
 }

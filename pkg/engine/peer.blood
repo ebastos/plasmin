@@ -83,15 +83,28 @@ pub fn claim_outgoing(mut s: Session, now: u64) -> Option<(Hello, std.sys.Socket
     if total >= s.settings.max_connec { return .None }
     let limit = s.settings.max_connec_per_torrent
     let ban = s.settings.banned_ips.clone()
-    for t in mut s.torrents {
-        if !t.is_active() || t.candidates.is_empty() || t.peers.len() >= limit { continue }
-        if t.state == .Seeding && t.peers.len() >= limit / 2 { continue }
-        let addr = t.candidates.pop() catch { NotFound { .. } => continue }
+    let n = s.torrents.len()
+    if n == 0 { return .None }
+    // fair share of outgoing workers among torrents that want peers, so the first
+    // torrents in the list cannot hold every worker (all connections are outbound behind NAT)
+    let wanting: u64 = 0
+    for t in s.torrents { if t.is_active() && !t.candidates.is_empty() { wanting += 1 } }
+    let share = std.num.max(s.outgoing_slots / std.num.max(wanting, 1), 4)
+    let start = s.claim_cursor % n
+    for k in 0..n {
+        let i = (start + k) % n
+        if !s.torrents[i].is_active() || s.torrents[i].candidates.is_empty() || s.torrents[i].peers.len() >= limit { continue }
+        if s.torrents[i].state == .Seeding && s.torrents[i].peers.len() >= limit / 2 { continue }
+        let outgoing: u64 = 0
+        for p in s.torrents[i].peers { if !p.incoming { outgoing += 1 } }
+        if outgoing >= share { continue }
+        let addr = s.torrents[i].candidates.pop() catch { NotFound { .. } => continue }
         if banned_in(ban, addr) { continue }
         let pid = s.next_peer
         s.next_peer += 1
-        t.peers.push(PeerRec { id: pid, addr, incoming: false, last_recv_ns: now })
-        return .Some((Hello { tid: t.id, pid, info_hash: t.info_hash.clone() }, addr))
+        s.torrents[i].peers.push(PeerRec { id: pid, addr, incoming: false, last_recv_ns: now })
+        s.claim_cursor = i + 1
+        return .Some((Hello { tid: s.torrents[i].id, pid, info_hash: s.torrents[i].info_hash.clone() }, addr))
     }
     .None
 }
@@ -312,6 +325,14 @@ priv fn tick_peer(mut st: Session, tid: u64, pid: u64, now: u64) -> TickOut {
 priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_global_ok: bool, ul_global_ok: bool, move out: TickOut) -> TickOut {
     let .Some(pi) = t.find_peer(pid) else { out.stop = true; return move out }
     if t.paused || t.remove > 0 || t.peers[pi].kill || t.state == .Checking || t.state == .Error { out.stop = true; return move out }
+    // seed-to-seed connections are useless: both sides have everything
+    if t.state == .Seeding && t.peers[pi].connected && (t.peers[pi].has_all || (t.peers[pi].have.len > 0 && t.peers[pi].have.is_complete())) {
+        // and do not redial this seed while we are seeding
+        let a = t.peers[pi].addr
+        t.failures.insert(a, 99)
+        out.stop = true
+        return move out
+    }
     // late bitfield, once metadata exists
     if t.meta.is_some() && t.peers[pi].have.len == 0 {
         let n = t.piece_count()
@@ -571,7 +592,8 @@ priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg)
 
 /// Installs metadata and prepares piece state; the manager then rechecks existing data.
 pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
-    let layout = storage.Layout.new(info, t.save_path)
+    let root = if t.in_temp && !t.temp_dir.is_empty() { t.temp_dir.clone() } else { t.save_path.clone() }
+    let layout = storage.Layout.new(info, root)
     if t.file_prio.len() == layout.priority.len() {
         for i in 0..t.file_prio.len() { layout.priority[i] = t.file_prio[i] }
     } else if !t.select_only.is_empty() {

@@ -107,6 +107,11 @@ pub fn add_torrent(mut st: Session, move p: AddParams, unix: i64) -> str fails {
         queue_pos: st.torrents.len(),
     }
     t.custom_name = !p.rename.is_empty()
+    // incomplete folder: new downloads start there unless the data is declared complete
+    if st.settings.temp_path_enabled && !st.settings.temp_path.is_empty() && !p.skip_check && st.settings.temp_path != t.save_path {
+        t.in_temp = true
+        t.temp_dir = st.settings.temp_path.clone()
+    }
     for a in peers { t.known.insert(a); t.candidates.push(a) }
     if info is .Some(i) {
         attach_meta(mut t, i.clone())
@@ -218,6 +223,8 @@ priv fn set_layout_prio(mut t: TorrentRec, f: u64, prio: u8) {
 pub fn set_location(mut st: Session, hashes: str, path: str) needs { std.sys.Fs } {
     for i in select(st, hashes) {
         st.torrents[i].save_path = path.clone()
+        // still in the incomplete folder: files move to the new save path on completion
+        if st.torrents[i].in_temp { st.torrents[i].dirty = true; continue }
         relocate(mut st.torrents[i], path)
     }
 }

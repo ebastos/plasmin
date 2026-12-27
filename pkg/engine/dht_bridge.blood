@@ -23,7 +23,8 @@ priv fn deliver(mut st: Session, tid: u64, peers: Vec<std.sys.SocketAddr>, now: 
             fresh += 1
         }
     }
-    let wait: u64 = if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
+    // an empty answer usually means a thin routing table: retry soon
+    let wait: u64 = if peers.is_empty() { 20 } else if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
     st.torrents[ti].dht_next_ns = now + wait * 1_000_000_000
     let _ = fresh
 }
@@ -44,13 +45,17 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
     }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
     let last_boot: u64 = 0
+    let started = std.sys.Clock.now()
     while !std.sync.Shared.with_mutex(s, { st => st.shutdown }) {
         let now = std.sys.Clock.now()
         if d.nodes.len() < 30 && now - last_boot > 20_000_000_000 {
             dht.bootstrap(mut d, fd)
             last_boot = now
         }
-        let job = std.sync.Shared.with_mutex(s, { mut st => due_lookup(mut st, now) })
+        // wait for the routing table to warm up before looking anything up,
+        // otherwise every startup lookup runs against zero nodes and finds nothing
+        let warm = d.nodes.len() >= 16 || (d.nodes.len() >= 1 && now - started > 30_000_000_000)
+        let job: Option<(u64, Vec<u8>)> = if warm { std.sync.Shared.with_mutex(s, { mut st => due_lookup(mut st, now) }) } else { .None }
         if job is .Some(j) {
             let r = dht.lookup(mut d, fd, j.1, 12000, cfg.0)
             let n = d.nodes.len()

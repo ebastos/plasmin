@@ -15,7 +15,9 @@ pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
     let seed_max = st.settings.max_seeding_time
     let act = st.settings.max_ratio_act
     let logs: Vec<str> = []
+    let budget = st.settings.max_inflight_bytes
     for t in mut st.torrents {
+        t.inflight_budget = budget
         t.dl_rate = t.dl_window
         t.ul_rate = t.ul_window
         t.dl_window = 0
@@ -38,6 +40,7 @@ pub fn manage(mut st: Session, now: u64, unix: i64, tick: u64) {
                 if t.state == .Downloading { logs.push("finished: ${t.name}") }
                 t.state = .Seeding
                 if t.completion_on == 0 { t.completion_on = unix }
+                if t.in_temp { t.move_pending = true }
                 t.dirty = true
             }
         } else if t.state == .Seeding || t.state == .Metadata || t.state == .Paused { t.state = .Downloading }
@@ -198,4 +201,28 @@ pub fn finish_check(mut st: Session, tid: u64, have: Vec<bool>) {
     t[0].dirty = true
     let name = t[0].name.clone()
     st.push_log("checked: $name")
+}
+
+/// Torrents finished in the incomplete folder: (id, layout, final save path).
+pub fn claim_move(mut st: Session) -> Option<(u64, storage.Layout, str)> {
+    for t in mut st.torrents {
+        if !t.move_pending || t.remove > 0 { continue }
+        t.move_pending = false
+        let .Some(l) = t.layout else { continue }
+        return .Some((t.id, l.clone(), t.save_path.clone()))
+    }
+    .None
+}
+
+pub fn finish_move(mut st: Session, tid: u64, move l: storage.Layout, ok: bool) {
+    let .Some(ti) = st.find_id(tid) else { return }
+    let name = st.torrents[ti].name.clone()
+    if ok {
+        st.torrents[ti].layout = .Some(move l)
+        st.torrents[ti].in_temp = false
+        st.torrents[ti].dirty = true
+        st.push_log("moved to save path: $name")
+    } else {
+        st.push_log("error: could not move $name out of the incomplete folder")
+    }
 }

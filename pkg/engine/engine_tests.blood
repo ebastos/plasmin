@@ -62,3 +62,38 @@ test "bucket limits" {
     assert b.take(1_000_000_001, 600)
     assert !b.take(1_000_000_002, 1)
 }
+
+test "open jobs are capped by bytes" {
+    let data: Vec<u8> = Vec.filled(40000 * 8, 7)
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(data, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    let t = st.torrents[i].clone()
+    t.inflight_budget = 65536
+    t.peers.push(PeerRec { id: 9, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 1 }, port: 1 }, incoming: false, has_all: true, connected: true })
+    let _ = t.pick(0, 1000)
+    assert t.jobs.len() == 2
+}
+
+test "outgoing claims rotate across torrents" {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1), outgoing_slots: 8 }
+    for k in 0..4 {
+        let d: Vec<u8> = Vec.filled(1000 + k, 7)
+        let _ = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    }
+    for t in mut st.torrents {
+        t.state = .Downloading
+        for p in 0..10 { t.candidates.push(.V4 { ip: std.sys.Ipv4Addr { addr: 10 + p.to_u32() }, port: 1 }) }
+    }
+    for _ in 0..8 { let _ = claim_outgoing(mut st, 1) }
+    for t in st.torrents { assert t.peers.len() == 2 }
+}
+
+test "incomplete folder is used for new downloads" {
+    let st = Session { settings: Settings { temp_path_enabled: true, temp_path: "/tmp/inc", save_path: "/tmp/done" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let d: Vec<u8> = Vec.filled(1000, 7)
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(d, 32768) }, 0)?
+    let i = st.find(h) ?? 0
+    assert st.torrents[i].in_temp
+    if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/inc" } else { assert false }
+}

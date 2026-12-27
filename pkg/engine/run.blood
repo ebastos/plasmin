@@ -104,6 +104,34 @@ pub fn tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, n: u64) 
     std.sync.Shared.release_mutex(move s)
 }
 
+/// Fetches .torrent files queued by the Web API and adds them.
+pub fn url_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http.Client, std.sys.Process, std.sys.Clock } {
+    while !is_shutdown(s) {
+        let job: Option<UrlAdd> = std.sync.Shared.with_mutex(s, { mut st => if st.url_queue.is_empty() { .None } else { .Some(st.url_queue.remove(0) ?? UrlAdd { url: "", params: AddParams {} }) } })
+        let .Some(j) = move job else { sleep_ms(500); continue }
+        if j.url.is_empty() { continue }
+        let url = j.url.clone()
+        let native = try http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(32 * 1024 * 1024))
+        let body: Option<Vec<u8>> = match native {
+            .Ok(resp) => if resp.status == 200 { .Some(resp.body.clone()) } else { .None },
+            .Err(_) => .None,
+        }
+        // TLS 1.2 sites and redirects: fall back to curl
+        let data = if body is .Some(b) { b.clone() } else { tracker.curl_get(url) ?? [] }
+        let p = j.params
+        p.torrent = move data
+        let unix = unix_now()
+        std.sync.Shared.with_mutex(s, { mut st =>
+            if p.torrent.is_empty() { st.push_log("error: could not download $url") }
+            else {
+                let r = try add_torrent(mut st, p.clone(), unix)
+                if r is .Err(e) { st.push_log("error: add $url: $e") }
+            }
+        })
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
 pub fn checker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.sys.Fs, std.sys.Clock } {
     while !is_shutdown(s) {
         let job = std.sync.Shared.with_mutex(s, { mut st => claim_check(mut st) })
@@ -152,6 +180,14 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, exit_whe
             if exit_when_done && all_done(st) { st.shutdown = true }
             st.shutdown
         })
+        // move finished torrents out of the incomplete folder, outside the lock
+        let mv = std.sync.Shared.with_mutex(s, { mut st => claim_move(mut st) })
+        if mv is .Some(m) {
+            let nl = m.1.clone()
+            let r = try nl.move_to(m.2)
+            let ok = r.is_ok()
+            std.sync.Shared.with_mutex(s, { mut st => finish_move(mut st, m.0, move nl, ok) })
+        }
         let removed = std.sync.Shared.with_mutex(s, { mut st => take_removed(mut st) })
         for r in removed {
             forget_files(dir, r.0)
@@ -168,7 +204,7 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, exit_whe
 
 /// Runs the engine until `shutdown` is set. Opens the listening port and all workers.
 pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs { std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let port = std.sync.Shared.with_mutex(s, { st => st.settings.listen_port })
+    let port = std.sync.Shared.with_mutex(s, { mut st => st.outgoing_slots = opts.peer_workers; st.settings.listen_port })
     // a previous instance may still be releasing the port; retry for about 15 seconds
     let tries: u64 = 0
     let listener = loop {
@@ -188,6 +224,7 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs 
         let tasks = Vec.new_linear()
         tasks.push_linear(fork { manager_worker(move s.share(), opts.exit_when_done) })
         tasks.push_linear(fork { checker_worker(move s.share()) })
+        tasks.push_linear(fork { url_worker(move s.share()) })
         tasks.push_linear(fork { dht_worker(move s.share()) })
         for i in 0..opts.tracker_workers { tasks.push_linear(fork { tracker_worker(move s.share(), i) }) }
         for _ in 0..opts.peer_workers { tasks.push_linear(fork { outgoing_worker(move s.share()) }) }

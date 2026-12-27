@@ -100,7 +100,11 @@ pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
     // 2. open new pieces: one scored pass, then take the best
     let senders: u64 = 0
     for p in t.peers { if !p.peer_choking { senders += 1 } }
-    let cap = std.num.min(MAX_JOBS + senders * 8, 1000)
+    // cap open jobs by piece count and by bytes: each job holds a full piece buffer,
+    // so 64 MiB pieces must not open hundreds at once
+    let plen_max = if t.meta is .Some(m) { std.num.max(m.piece_length, 1) } else { 1 }
+    let by_bytes = std.num.max(t.inflight_budget / plen_max, 2)
+    let cap = std.num.min(std.num.min(MAX_JOBS + senders * 8, 1000), by_bytes)
     if out.len() < want && t.jobs.len() < cap {
         let n = t.piece_count()
         let need_pieces = (want - out.len()) / 16 + 1

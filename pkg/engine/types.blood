@@ -59,6 +59,11 @@ pub struct Settings {
     pub bypass_local_auth: bool = true,
     pub anonymous_mode: bool = false,
     pub enable_piece_extent_affinity: bool = false,
+    /// Keep incomplete torrents in `temp_path`, moving them to the save path when finished.
+    pub temp_path_enabled: bool = false,
+    pub temp_path: str = "",
+    /// Upper bound on RAM held by in-progress piece buffers, per torrent (bytes).
+    pub max_inflight_bytes: u64 = 268435456,
 }
 
 pub struct TrackerRec {
@@ -195,6 +200,13 @@ pub struct TorrentRec {
     pub remove: u8 = 0,
     pub dirty: bool = true,
     pub custom_name: bool = false,
+    /// Files currently live under the incomplete (temp) folder instead of `save_path`.
+    pub in_temp: bool = false,
+    pub temp_dir: str = "",
+    /// Byte budget for open piece buffers; copied from settings by the manager.
+    pub inflight_budget: u64 = 268435456,
+    /// Finished while in temp; the manager worker moves files to `save_path`.
+    pub move_pending: bool = false,
 }
 
 pub struct Session {
@@ -219,7 +231,15 @@ pub struct Session {
     pub dht_nodes: u64 = 0,
     pub rid: u64 = 1,
     pub started_ns: u64 = 0,
+    /// Round-robin cursor so outgoing connections are shared fairly across torrents.
+    pub claim_cursor: u64 = 0,
+    /// Number of outgoing peer workers; set by `run`.
+    pub outgoing_slots: u64 = 100,
+    /// http(s) .torrent URLs waiting to be fetched by a worker (Web API add).
+    pub url_queue: Vec<UrlAdd> = [],
 }
+
+pub struct UrlAdd { pub url: str, pub params: AddParams }
 
 
 pub fn Session.find(s: Session, hash: str) -> Option<u64> {

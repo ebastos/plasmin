@@ -72,6 +72,8 @@ Done:
 - Global, per-torrent and alternative speed limits
 - Queueing (max active downloads, uploads, torrents), force start, queue positions
 - Share limits by ratio and seeding time, with pause/remove/remove-with-files actions
+- Incomplete download folder (`temp_path_enabled`, `temp_path`), moved to the save path on completion
+- Adding .torrent files by http(s) URL through the Web API
 - Categories with save paths, tags, rename, set location (moves files), recheck, reannounce
 - Banned IP list, manual peer adding
 - Fast resume across restarts
