@@ -3,6 +3,7 @@ namespace engine
 /// Finished pieces that may wait for a disk worker before peers are held back.
 pub const DISK_QUEUE: u64 = 8
 
+@derive(Copy, Show, Eq)
 pub struct RunOptions {
     pub peer_workers: u64 = 100,
     pub incoming_workers: u64 = 16,
@@ -14,7 +15,6 @@ pub struct RunOptions {
     pub wait_slots: u64 = 32,
     /// Stop once every torrent has finished downloading (CLI one-shot mode).
     pub exit_when_done: bool = false,
-    pub quiet: bool = true,
 }
 
 pub fn new_session(state_dir: str) -> Session needs { std.sys.Random, std.sys.Clock } {
@@ -22,7 +22,11 @@ pub fn new_session(state_dir: str) -> Session needs { std.sys.Random, std.sys.Cl
     let rnd = std.sys.Random.bytes(12) ?? Vec.filled(12, 7)
     let alpha: str = "0123456789abcdefghijklmnopqrstuvwxyz"
     for b in rnd { id.push(alpha.byte((b % 36).to_u64())) }
-    Session { settings: Settings {}, state_dir: state_dir.clone(), peer_id: move id, started_ns: std.sys.Clock.now() }
+    let key = match try std.crypto.SipKey.random() {
+        .Ok(k) => k,
+        .Err(_) => default_sip_key(),
+    }
+    Session { settings: Settings {}, state_dir: state_dir.clone(), peer_id: move id, hash_key: key, started_ns: std.sys.Clock.now() }
 }
 
 /// An idle pause that ends early when the engine's workers are cancelled at shutdown, which a
@@ -30,7 +34,8 @@ pub fn new_session(state_dir: str) -> Session needs { std.sys.Random, std.sys.Cl
 pub fn sleep_ms(ms: i64) {
     if ms <= 0 { return }
     let f = std.sync.WaitFlag.new()
-    let _ = f.wait_cancel(.Some(ms.to_u64() * 1_000_000))
+    let waited = f.wait_cancel(.Some(ms.to_u64() * 1_000_000))
+    let _ = waited
     std.sync.WaitFlag.close(move f)
 }
 
@@ -51,8 +56,12 @@ pub fn banned_in(list: str, a: std.sys.SocketAddr) -> bool {
 /// A connection that has been started and is not yet through.
 priv struct Dial { raw: i32, src: std.sync.WaitSource, hello: Hello, until: u64 }
 
-/// A connected socket on its way to a peer worker.
+/// A connected outgoing socket on its way to a peer worker.
 pub struct Dialed { pub raw: i32, pub hello: Hello }
+
+/// An accepted incoming socket on its way to an incoming peer worker.
+@derive(Copy)
+pub struct Accepted { pub raw: i32 }
 
 /// Connections under way at once, and how long one may take.
 const DIAL_MAX: u64 = 48
@@ -93,19 +102,21 @@ priv fn hand_over(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sin
 pub fn dialer_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Dialed>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let slot = std.sync.IoSlot.new()
     let pending: Vec<Dial> = []
-    let _: Option<()> = try dial_loop(s, out, mut slot, mut pending)
+    dial_loop(s, out, mut slot, mut pending)
     // stopping: whatever is still under way is given up
     for d in pending {
-        let _: Option<bool> = try slot.remove(d.src)
+        let rm = try slot.remove(d.src)
+        let _ = rm
         close_socket(d.raw)
         end_dial(s, d.hello)
     }
-    std.sync.IoSlot.close(move slot) ?? ()
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
     std.sync.Shared.release_mutex(move s)
     std.sync.Sink.release(move out)
 }
 
-priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, mut slot: std.sync.IoSlot, mut pending: Vec<Dial>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.tasks.Cancelled } {
+priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, mut slot: std.sync.IoSlot, mut pending: Vec<Dial>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     while !is_shutdown(s) {
         while pending.len() < DIAL_MAX {
             let now = now_ns()
@@ -128,10 +139,12 @@ priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sin
         if pending.is_empty() { sleep_ms(100); continue }
         let srcs: Vec<std.sync.WaitSource> = []
         for d in pending { srcs.push(d.src) }
-        let ready = std.sync.wait_any(mut slot, srcs, .Some(std.sync.wait_clock_ns() + 100_000_000))?
+        let ready_opt: Option<Option<u32>> = try std.sync.wait_any(mut slot, srcs, .Some(std.sync.wait_clock_ns() + 100_000_000))
+        let .Some(ready) = ready_opt else { break }
         if ready is .Some(i) {
             let d = pending.swap_remove(i.to_u64()) catch { NotFound { .. } => continue }
-            let _: Option<bool> = try slot.remove(d.src)
+            let rm = try slot.remove(d.src)
+            let _ = rm
             let fd = std.os.from_raw(d.raw)
             let done = try std.sys.Net.connect_finish(fd)
             let raw = std.os.into_raw(move fd)
@@ -143,7 +156,8 @@ priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sin
         while k < pending.len() {
             if pending[k].until > now { k += 1; continue }
             let d = pending.swap_remove(k) catch { NotFound { .. } => break }
-            let _: Option<bool> = try slot.remove(d.src)
+            let rm = try slot.remove(d.src)
+            let _ = rm
             close_socket(d.raw)
             end_dial(s, d.hello)
         }
@@ -153,13 +167,14 @@ priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sin
 /// Runs outgoing peer connections. With `shared` the sockets arrive already connected from
 /// `dialer_worker`; without it (Windows, where the readiness queue is not used) each worker
 /// connects for itself and waits for the answer.
-pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, dials: std.sync.Channel<Dialed>, shared: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, dials: std.sync.Channel<Dialed>, shared: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     while !is_shutdown(s) {
         if shared {
             let next = try dials.recv()
             let .Ok(d) = move next else { break }
             let fd = std.os.from_raw(d.raw)
-            let _ = try run_peer(s, files, disk, fd, d.hello, false, [])
+            let ran = try run_peer(s, files, disk, fd, d.hello, false, [])
+            let _ = ran
             std.sys.Net.close_quiet(move fd)
             end_dial(s, d.hello)
             continue
@@ -170,7 +185,8 @@ pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
         let fd_r = try std.sys.Net.connect(j.1, .Some(std.os.Timespec { sec: 6, nsec: 0 }))
         match move fd_r {
             .Ok(fd) => {
-                let _ = try run_peer(s, files, disk, fd, j.0, false, [])
+                let ran = try run_peer(s, files, disk, fd, j.0, false, [])
+                let _ = ran
                 std.sys.Net.close_quiet(move fd)
             }
             .Err(_) => {}
@@ -196,13 +212,67 @@ priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.Socket
     .None
 }
 
-pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Single acceptor waiting on `IoSlot(.Readable)` over `listener` (short sleep on Windows)
+/// and pushing accepted raw sockets into a bounded channel for `incoming_worker`s.
+pub fn acceptor_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Accepted>, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    let use_poll = !(std.os.target() is .Windows)
+    let slot = std.sync.IoSlot.new()
+    let src = std.sync.WaitSource.none()
+    let registered = false
+    if use_poll {
+        let made = try slot.io(listener.borrow(), std.sys.Interest.of(.Readable))
+        if made is .Ok(ws) { src = ws; registered = true }
+    }
     while !is_shutdown(s) {
-        let r = try std.sys.Net.accept(listener)
-        let fd = match move r { .Ok(f) => move f, .Err(_) => { sleep_ms(100); continue } }
-        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        let accepted_any = false
+        loop {
+            let r = try std.sys.Net.accept(listener)
+            let fd = match move r {
+                .Ok(f) => move f,
+                .Err(_) => break,
+            }
+            accepted_any = true
+            let nb = try std.sys.Net.set_nonblocking(fd, true)
+            let _ = nb
+            let raw = std.os.into_raw(move fd)
+            let sent = out.send(Accepted { raw })
+            if sent.is_err() {
+                close_socket(raw)
+                break
+            }
+        }
+        if is_shutdown(s) { break }
+        if !accepted_any {
+            if registered {
+                let until = std.sync.wait_clock_ns() + 200_000_000
+                let w: Option<Option<u32>> = try std.sync.wait_any(mut slot, [src], .Some(until))
+                if w.is_none() { break }
+            } else {
+                sleep_ms(100)
+            }
+        }
+    }
+    if registered {
+        let rm = try slot.remove(src)
+        let _ = rm
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
+    std.sync.Shared.release_mutex(move s)
+    std.sync.Sink.release(move out)
+}
+
+pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, accepts: std.sync.Channel<Accepted>) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    while !is_shutdown(s) {
+        let next = try accepts.recv()
+        let .Ok(acc) = move next else { break }
+        let fd = std.os.from_raw(acc.raw)
+        let slot = std.sync.IoSlot.new()
+        let w = Waiter { src: std.sync.WaitSource.none(), on: false }
         let buf = std.bytes.Bytes.new()
-        let ok = try read_hello(s, fd, mut buf, wire.HANDSHAKE_LEN, 8000)
+        let ok = try read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 8000, mut slot, mut w, { => is_shutdown(s) })
+        let closed = try std.sync.IoSlot.close(move slot)
+        let _ = closed
         if ok.is_ok() {
             if (try wire.decode_handshake(buf.view_of())) is .Ok(hs) {
                 let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 }
@@ -210,7 +280,8 @@ pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fi
                 if hello is .Some(h) {
                     let tid = h.tid
                     let pid = h.pid
-                    let _ = try run_peer(s, files, disk, fd, h.clone(), true, buf.view_of())
+                    let ran = try run_peer(s, files, disk, fd, h.clone(), true, buf.view_of())
+                    let _ = ran
                     std.sync.Shared.with_mutex(s, { mut st => drop_peer(mut st, tid, pid) })
                 }
             }
@@ -257,7 +328,8 @@ pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) need
             return
         }
     }
-    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = nb
     let jobs: Vec<UdpJob> = []
     // tracker address -> (connection id, when it was given)
     let conns: Map<std.sys.SocketAddr, (u64, u64)> = Map.new()
@@ -275,7 +347,9 @@ pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) need
             let known = hosts.lookup(j.2)
             let usable = if known is .Some(h) { now < h.1 + (if h.0.is_some() { DNS_KEEP_NS } else { DNS_RETRY_NS }) } else { false }
             let addr: Option<std.sys.SocketAddr> = if usable { if known is .Some(h) { h.0 } else { .None } } else {
-                let found: Option<std.sys.SocketAddr> = try { let hp = tracker.host_port(j.2, 80)?; tracker.resolve(hp.0, hp.1)? }
+                let found: Option<std.sys.SocketAddr> = if wire.host_port(j.2, 80) is .Some(hp) {
+                    try tracker.resolve(hp.0, hp.1)
+                } else { .None }
                 hosts.insert(j.2.clone(), (found, now))
                 found
             }
@@ -286,7 +360,8 @@ pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) need
                     let x = tracker.UdpAnnounce { tag: j.0, to, a: j.3.clone() }
                     tx = tx.wrapping_add(1)
                     let pkt = x.start(have, tx, now)
-                    let _ = try std.sys.Net.send_to(fd, to, pkt)
+                    let sent = try std.sys.Net.send_to(fd, to, pkt)
+                    let _ = sent
                     jobs.push(UdpJob { tid: j.0, k: j.1, event: j.3.event, x: move x })
                 }
             }
@@ -308,9 +383,9 @@ pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) need
             if connecting && jobs[ji].x.stage == 1 { conns.insert(info.addr, (jobs[ji].x.conn, now)) }
             match move step {
                 .Wait => {}
-                .Send { pkt } => { let _ = try std.sys.Net.send_to(fd, info.addr, pkt) }
-                .Done { reply } => { done.push((jobs[ji].tid, jobs[ji].k, jobs[ji].event, .Ok(move reply))); let _ = try jobs.remove(ji) }
-                .Failed { why } => { done.push((jobs[ji].tid, jobs[ji].k, jobs[ji].event, .Err(move why))); let _ = try jobs.remove(ji) }
+                .Send { pkt } => { let sent = try std.sys.Net.send_to(fd, info.addr, pkt); let _ = sent }
+                .Done { reply } => { done.push((jobs[ji].tid, jobs[ji].k, jobs[ji].event, .Ok(move reply))); let rm = try jobs.remove(ji); let _ = rm }
+                .Failed { why } => { done.push((jobs[ji].tid, jobs[ji].k, jobs[ji].event, .Err(move why))); let rm = try jobs.remove(ji); let _ = rm }
             }
         }
         // silences: try again, or give up
@@ -320,7 +395,7 @@ pub fn udp_tracker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) need
             tx = tx.wrapping_add(1)
             match job.x.tick(tx, now) {
                 .Wait => live.push(move job),
-                .Send { pkt } => { let _ = try std.sys.Net.send_to(fd, job.x.to, pkt); live.push(move job) }
+                .Send { pkt } => { let sent = try std.sys.Net.send_to(fd, job.x.to, pkt); let _ = sent; live.push(move job) }
                 .Done { .. } => {}
                 .Failed { why } => done.push((job.tid, job.k, job.event, .Err(move why))),
             }
@@ -349,14 +424,14 @@ pub fn url_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http
             .Err(_) => .None,
         }
         // TLS 1.2 sites and redirects: fall back to curl
-        let data = if body is .Some(b) { b.clone() } else { tracker.curl_get(url) ?? [] }
+        let data = if body is .Some(b) { move b } else { tracker.curl_get(url) ?? [] }
         let p = j.params
         p.torrent = move data
         let unix = unix_now()
         std.sync.Shared.with_mutex(s, { mut st =>
             if p.torrent.is_empty() { st.push_log("error: could not download $url") }
             else {
-                let r = try add_torrent(mut st, p.clone(), unix)
+                let r = try add_torrent(mut st, move p, unix)
                 if r is .Err(e) { st.push_log("error: add $url: $e") }
             }
         })
@@ -364,10 +439,20 @@ pub fn url_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http
     std.sync.Shared.release_mutex(move s)
 }
 
-pub fn checker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Fs, std.sys.Clock } {
+/// Handles blocking storage maintenance off the manager loop: hash checks and file relocations.
+pub fn maintenance_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Fs } {
     while !is_shutdown(s) {
-        // look before claiming: a torrent with no file on disk has nothing to check, so its
-        // peers stay connected and it starts downloading at once
+        // 1. file moves (out of incomplete folder, or set_location)
+        let mv = std.sync.Shared.with_mutex(s, { mut st => claim_move(mut st) })
+        if mv is .Some(m) {
+            let nl = m.1.clone()
+            let_go(files, nl.paths)
+            let r = try nl.move_to(m.2)
+            let why = if r is .Err(e) { "${e.kind.message()} ${e.path}" } else { "" }
+            std.sync.Shared.with_mutex(s, { mut st => finish_move(mut st, m.0, move nl, why) })
+            continue
+        }
+        // 2. hash checks
         let due = std.sync.Shared.with_mutex(s, { st => peek_check(st) })
         let .Some(d) = move due else { sleep_ms(50); continue }
         if !d.1.any_file_exists() {
@@ -385,29 +470,43 @@ pub fn checker_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fil
 
 /// Closes the cached handles of `paths`, waiting up to about five seconds for workers still
 /// using them, so the files can be moved or deleted (an open handle blocks that on Windows).
-priv fn let_go(files: std.sync.Shared<std.sync.Mutex<storage.Files>>, paths: [str]) needs { std.sys.Fs, std.sys.Clock } {
+priv fn let_go(files: std.sync.Shared<std.sync.Mutex<storage.Files>>, paths: [str]) needs { std.sys.Fs } {
     for _ in 0..1000 {
         if storage.release_paths(files, paths) == 0 { return }
         sleep_ms(5)
     }
 }
 
-priv fn take_removed(mut st: Session) -> Vec<(str, Option<storage.Layout>, bool)> {
+priv fn compact_queue(mut st: Session) {
+    let order: Vec<u64> = []
+    for i in 0..st.torrents.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => st.torrents[a].queue_pos.cmp(st.torrents[b].queue_pos) }
+    for pos in 0..order.len() {
+        let i = order[pos]
+        if st.torrents[i].queue_pos != pos {
+            st.torrents[i].queue_pos = pos
+            st.torrents[i].dirty = true
+        }
+    }
+}
+
+pub fn take_removed(mut st: Session) -> Vec<(str, Option<storage.Layout>, bool)> {
     let out: Vec<(str, Option<storage.Layout>, bool)> = []
     for t in st.torrents {
-        if t.remove == 0 { continue }
+        if !t.is_removing() { continue }
         // wait for peers, pieces on their way to disk, and stopped announces to finish
-        if !t.peers.is_empty() || !t.writing.is_empty() || t.moving { continue }
+        if !t.peers.is_empty() || t.writing_count() > 0 || t.is_moving() { continue }
         let busy = t.trackers.find_index { tr => tr.busy }
         if busy.is_some() { continue }
-        out.push((t.hash_hex.clone(), t.layout.clone(), t.remove == 2))
+        let layout: Option<storage.Layout> = if t.body is .Ready(rt) { .Some(rt.layout.clone()) } else { .None }
+        out.push((t.hash_hex.clone(), move layout, t.remove == .DeleteFiles))
     }
     for r in out {
         let h = r.0.clone()
         st.torrents.retain { t => t.hash_hex != h }
         st.push_log("removed: $h")
     }
-    if !out.is_empty() { st.rid += 1 }
+    if !out.is_empty() { compact_queue(mut st) }
     move out
 }
 
@@ -418,7 +517,7 @@ pub fn all_done(st: Session) -> bool {
     for t in st.torrents {
         if t.state == .Error { continue }
         if !t.is_finished() || t.state == .Downloading || t.state == .Checking || t.state == .Metadata { return false }
-        if t.check_requested || t.move_pending || t.moving || !t.writing.is_empty() { return false }
+        if t.check_requested || t.is_moving() || t.writing_count() > 0 { return false }
     }
     true
 }
@@ -428,8 +527,8 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fil
     let dir = std.sync.Shared.with_mutex(s, { st => st.state_dir.clone() })
     let last_manage = now_ns()
     while true {
-        // short turns, so stopping, finishing and file moves are not held up to a second;
-        // the once-a-second bookkeeping keeps its own pace
+        // short turns, so stopping and finishing are never held up to a second;
+        // blocking file moves run on maintenance_worker instead
         sleep_ms(100)
         let now = now_ns()
         let unix = unix_now()
@@ -440,16 +539,6 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fil
             if exit_when_done && all_done(st) { st.shutdown = true }
             st.shutdown
         })
-        // move files to their save path (out of the incomplete folder, or to a new location),
-        // outside the lock and with the torrent's disk work stopped
-        let mv = std.sync.Shared.with_mutex(s, { mut st => claim_move(mut st) })
-        if mv is .Some(m) {
-            let nl = m.1.clone()
-            let_go(files, nl.paths)
-            let r = try nl.move_to(m.2)
-            let why = if r is .Err(e) { "${e.kind.message()} ${e.path}" } else { "" }
-            std.sync.Shared.with_mutex(s, { mut st => finish_move(mut st, m.0, move nl, why) })
-        }
         let removed = std.sync.Shared.with_mutex(s, { mut st => take_removed(mut st) })
         for r in removed {
             forget_files(dir, r.0)
@@ -469,8 +558,8 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fil
 }
 
 /// Runs the engine until `shutdown` is set. Opens the listening port and all workers.
-pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs { std.sys.Poll, std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let port = std.sync.Shared.with_mutex(s, { mut st => apply_limits(mut st); st.outgoing_slots = opts.peer_workers; st.dial_busy = 0; st.wait_slots = opts.wait_slots; st.wait_used = 0; st.settings.listen_port })
+pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, options: RunOptions) needs { std.sys.Poll, std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = std.sync.Shared.with_mutex(s, { mut st => apply_limits(mut st); st.outgoing_slots = options.peer_workers; st.dial_busy = 0; st.wait_slots = options.wait_slots; st.wait_used = 0; st.settings.listen_port })
     // a previous instance may still be releasing the port; retry for about 15 seconds
     let tries: u64 = 0
     let listener = loop {
@@ -490,34 +579,36 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs 
     // finished pieces wait here for a disk worker; the small bound keeps memory in check
     let jobs = std.sync.Channel.new<Finished>(DISK_QUEUE)
     let disk = jobs.sink()
-    // connected sockets on their way from the dialer to a peer worker
+    // connected outgoing sockets on their way from the dialer to a peer worker
     let dials = std.sync.Channel.new<Dialed>(16)
     let dialed = dials.sink()
+    // accepted incoming sockets on their way from the single acceptor to incoming peer workers
+    let accepts = std.sync.Channel.new<Accepted>(32)
+    let accepted = accepts.sink()
     let shared_dial = !(std.os.target() is .Windows)
-    let writers_n = if opts.disk_workers > 0 { opts.disk_workers } else { std.num.clamp(std.tasks.Tasks.width() / 2, 2, 4) }
+    let writers_n = if options.disk_workers > 0 { options.disk_workers } else { std.num.clamp(std.tasks.Tasks.width() / 2, 2, 4) }
     scope {
         let writers = Vec.new_linear()
         for _ in 0..writers_n { writers.push_linear(fork { disk_worker(move s.share(), move files.share(), jobs) }) }
-        let manager = fork { manager_worker(move s.share(), move files.share(), opts.exit_when_done) }
+        let manager = fork { manager_worker(move s.share(), move files.share(), options.exit_when_done) }
         // workers that notice the shutdown flag by themselves within a moment
         let tasks = Vec.new_linear()
-        tasks.push_linear(fork { checker_worker(move s.share(), move files.share()) })
+        tasks.push_linear(fork { maintenance_worker(move s.share(), move files.share()) })
         tasks.push_linear(fork { dht_worker(move s.share()) })
         tasks.push_linear(fork { udp_tracker_worker(move s.share()) })
         // workers that can sit in a connect, a handshake or an HTTP request for seconds
         let waiting = Vec.new_linear()
         waiting.push_linear(fork { url_worker(move s.share()) })
-        for i in 0..opts.tracker_workers { waiting.push_linear(fork { tracker_worker(move s.share(), i) }) }
+        for i in 0..options.tracker_workers { waiting.push_linear(fork { tracker_worker(move s.share(), i) }) }
         if shared_dial { waiting.push_linear(fork { dialer_worker(move s.share(), move dialed.share()) }) }
-        for _ in 0..opts.peer_workers { waiting.push_linear(fork { outgoing_worker(move s.share(), move files.share(), move disk.share(), dials, shared_dial) }) }
-        for _ in 0..opts.incoming_workers { waiting.push_linear(fork { incoming_worker(move s.share(), move files.share(), move disk.share(), listener) }) }
+        for _ in 0..options.peer_workers { waiting.push_linear(fork { outgoing_worker(move s.share(), move files.share(), move disk.share(), dials, shared_dial) }) }
+        waiting.push_linear(fork { acceptor_worker(move s.share(), move accepted.share(), listener) })
+        for _ in 0..options.incoming_workers { waiting.push_linear(fork { incoming_worker(move s.share(), move files.share(), move disk.share(), accepts) }) }
         // the manager returns when the engine is told to stop
         manager.join_ok()
-        // cancelling ends those waits at once, so stopping does not take as long as the
-        // slowest connect; each worker then sees the flag and cleans up as usual
-        // idle peer workers leave by the closed queue; waking a hundred parked threads through
-        // cancellation instead costs a few hundred milliseconds of system time
+        // idle peer and incoming workers leave by their closed queues
         std.sync.Channel.close(dials)
+        std.sync.Channel.close(accepts)
         std.Vec.drain_with(move waiting, { move t => t.cancel() })
         std.Vec.drain_with(move tasks, { move t => t.join_ok() })
         // no peer is left to add work: the disk workers finish what is queued and stop
@@ -527,10 +618,11 @@ pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, opts: RunOptions) needs 
     std.sync.Sink.release(move disk)
     std.sync.Channel.release(move jobs)
     std.sync.Sink.release(move dialed)
-    // sockets that were connected but never reached a worker
+    std.sync.Sink.release(move accepted)
+    // sockets that were connected/accepted but never reached a worker
     std.sync.Channel.close_drain(move dials, { move d => close_socket(d.raw) })
+    std.sync.Channel.close_drain(move accepts, { move a => close_socket(a.raw) })
     // every worker has stopped, so nothing is using a handle
     storage.close_all(files)
     std.sync.Shared.release_mutex(move files)
 }
-

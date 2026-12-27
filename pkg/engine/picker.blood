@@ -2,279 +2,442 @@ namespace engine
 
 pub const MAX_JOBS: u64 = 48
 
-priv fn block_count(len: u64) -> u64 { (len + wire.BLOCK_SIZE - 1) / wire.BLOCK_SIZE }
-
-pub fn TorrentRec.peer_has(t: TorrentRec, p: PeerRec, i: u64) -> bool { p.has_all || p.have.has(i) }
-
-pub fn TorrentRec.in_flight(t: TorrentRec, i: u64) -> bool { i < t.inflight.len() && t.inflight[i] }
-
-/// Rebuilds the per-piece priority cache from file priorities.
-pub fn TorrentRec.refresh_prio(mut t: TorrentRec) {
-    let n = t.piece_count()
-    let pp: Vec<u8> = Vec.filled(n, 0)
-    if t.layout is .Some(l) {
-        for f in 0..l.paths.len() {
-            let pr = l.priority[f]
-            if pr == 0 || l.lengths[f] == 0 { continue }
-            let first = l.offsets[f] / l.piece_length
-            let last = (l.offsets[f] + l.lengths[f] - 1) / l.piece_length
-            for i in first..=std.num.min(last, n - 1) { if pr > pp[i] { pp[i] = pr } }
-        }
-    }
-    t.piece_prio = move pp
-    if t.inflight.len() != n { t.inflight = Vec.filled(n, false) }
-    t.pick_dirty = true
-}
-
 /// Rarity stops counting here: past this many copies, more make no difference to the order.
 priv const AVAIL_CAP: u64 = 63
 /// Nine urgency tiers (first/last pieces, then file priorities 7 down to 1) by rarity.
 priv const PICK_GROUPS: u64 = 9 * (AVAIL_CAP + 1)
+/// Threshold below which a sequential tier is scanned via its buckets rather than piece index.
+priv const SEQ_BUCKET_SCAN_LIMIT: u64 = 4096
 
-priv fn TorrentRec.group_for(t: TorrentRec, i: u64) -> u64 {
-    let edge = i < t.pick_edge.len() && t.pick_edge[i]
-    let tier: u64 = if edge { 0 } else { 8 - std.num.min(t.piece_prio[i].to_u64(), 7) }
-    let copies = if i < t.availability.len() { std.num.min(t.availability[i].to_u64(), AVAIL_CAP) } else { 0 }
+priv fn block_count(len: u64) -> u64 { (len + wire.BLOCK_SIZE - 1) / wire.BLOCK_SIZE }
+
+/// Completed piece emitted by `PiecePicker.store_block`, keeping per-block buffers for
+/// off-lock assembly and hashing on disk workers.
+pub struct CompletedPiece {
+    pub index: u64,
+    pub len: u64,
+    pub blocks: Vec<Vec<u8>>,
+    pub senders: Vec<u64>,
+}
+
+/// Piece selection, availability tracking, priority cache, and in-flight piece jobs.
+/// Kept separate from `TorrentRec.peers` so peer updates and picking never alias.
+pub struct PiecePicker {
+    pub have: wire.Bitfield,
+    pub have_log: Vec<u32> = [],
+    pub file_prio: Vec<u8> = [],
+    /// Cached highest file priority per piece (0 = not wanted).
+    pub piece_prio: Vec<u8> = [],
+    /// Pieces with an open job or being written.
+    pub inflight: Vec<bool> = [],
+    pub availability: Vec<u32> = [],
+    pub jobs: Vec<PieceJob> = [],
+    pub writing: Vec<u64> = [],
+    /// Pieces that failed their hash with several senders: the retry must come from one peer.
+    pub exclusive: Set<u64> = Set.new(),
+    /// Pieces that can be opened, grouped by urgency and rarity, most urgent and rarest first.
+    pub pick_buckets: Vec<Vec<u32>> = [],
+    /// For each piece, its place in its group plus one; 0 when it is in none.
+    pub pick_slot: Vec<u32> = [],
+    /// For each piece in a group, which group.
+    pub pick_home: Vec<u16> = [],
+    /// First and last pieces of wanted files, when those go first.
+    pub pick_edge: Vec<bool> = [],
+    pub pick_count: u64 = 0,
+    pub pick_dirty: bool = true,
+    pub pick_salt: u64 = 0,
+    /// Sequential mode: every wanted piece below this one is already here.
+    pub seq_hint: u64 = 0,
+    pub prio_ver: u64 = 0,
+    /// Incrementally maintained O(1) byte totals.
+    pub completed_bytes: u64 = 0,
+    pub wanted_left_bytes: u64 = 0,
+    pub piece_count: u64 = 0,
+    pub piece_length: u64 = 0,
+    pub total_length: u64 = 0,
+}
+
+pub fn PiecePicker.new(info: metainfo.Info, layout: storage.Layout, move file_prio: Vec<u8>, first_last: bool) -> PiecePicker {
+    let n = info.piece_count()
+    let fp = move file_prio
+    if fp.len() != layout.paths.len() { fp = Vec.filled(layout.paths.len(), 1) }
+    let pk = PiecePicker {
+        have: wire.Bitfield.new(n),
+        file_prio: move fp,
+        piece_prio: Vec.filled(n, 0),
+        inflight: Vec.filled(n, false),
+        availability: Vec.filled(n, 0),
+        piece_count: n,
+        piece_length: info.piece_length,
+        total_length: info.total_length,
+    }
+    pk.refresh_prio(layout)
+    pk.rebuild_index(layout, first_last)
+    move pk
+}
+
+pub fn PiecePicker.piece_size(pk: PiecePicker, index: u64) -> u64 {
+    if index >= pk.piece_count { return 0 }
+    let start = index * pk.piece_length
+    std.num.min(pk.piece_length, pk.total_length - start)
+}
+
+pub fn PiecePicker.in_flight(pk: PiecePicker, i: u64) -> bool { i < pk.inflight.len() && pk.inflight[i] }
+
+/// Recomputes O(1) `completed_bytes` and `wanted_left_bytes` from `have` and `piece_prio`.
+pub fn PiecePicker.recompute_bytes(mut pk: PiecePicker) {
+    let done: u64 = 0
+    let left: u64 = 0
+    for i in 0..pk.piece_count {
+        let sz = pk.piece_size(i)
+        if pk.have.has(i) { done += sz }
+        else if i < pk.piece_prio.len() && pk.piece_prio[i] > 0 { left += sz }
+    }
+    pk.completed_bytes = done
+    pk.wanted_left_bytes = left
+}
+
+/// Rebuilds the per-piece priority cache and O(1) byte totals from `file_prio` and `layout`.
+pub fn PiecePicker.refresh_prio(mut pk: PiecePicker, layout: storage.Layout) {
+    let n = pk.piece_count
+    let pp: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 {
+        for f in 0..layout.paths.len() {
+            let pr = if f < pk.file_prio.len() { pk.file_prio[f] } else { 1 }
+            if pr == 0 || layout.lengths[f] == 0 { continue }
+            let first = layout.offsets[f] / layout.piece_length
+            let last = (layout.offsets[f] + layout.lengths[f] - 1) / layout.piece_length
+            for i in first..=std.num.min(last, n - 1) { if pr > pp[i] { pp[i] = pr } }
+        }
+    }
+    pk.piece_prio = move pp
+    if pk.inflight.len() != n { pk.inflight = Vec.filled(n, false) }
+    pk.recompute_bytes()
+    pk.pick_dirty = true
+}
+
+/// Updates priorities for `ids` in one pass, refreshing piece priorities and index once.
+pub fn PiecePicker.set_file_prios(mut pk: PiecePicker, layout: storage.Layout, ids: [u64], prio: u8, first_last: bool) {
+    let changed = false
+    for f in ids {
+        if f < pk.file_prio.len() && pk.file_prio[f] != prio {
+            pk.file_prio[f] = prio
+            changed = true
+        }
+    }
+    if !changed { return }
+    pk.refresh_prio(layout)
+    pk.prio_ver += 1
+    pk.rebuild_index(layout, first_last)
+}
+
+/// Marks a single piece as had and updates O(1) byte totals and picker index.
+pub fn PiecePicker.set_have(mut pk: PiecePicker, index: u64) {
+    if index >= pk.piece_count || pk.have.has(index) { return }
+    pk.have.set(index)
+    let sz = pk.piece_size(index)
+    pk.completed_bytes += sz
+    if index < pk.piece_prio.len() && pk.piece_prio[index] > 0 && pk.wanted_left_bytes >= sz {
+        pk.wanted_left_bytes -= sz
+    }
+    pk.index_fix(index)
+}
+
+/// Marks every piece as had (e.g. `skip_check`).
+pub fn PiecePicker.mark_all_have(mut pk: PiecePicker, layout: storage.Layout, first_last: bool) {
+    for k in 0..pk.piece_count { pk.have.set(k) }
+    pk.completed_bytes = pk.total_length
+    pk.wanted_left_bytes = 0
+    pk.prio_ver += 1
+    pk.rebuild_index(layout, first_last)
+}
+
+/// Replaces the `have` bitfield (e.g. after recheck or fast resume) and restores invariants.
+pub fn PiecePicker.reset_have(mut pk: PiecePicker, move bf: wire.Bitfield, layout: storage.Layout, first_last: bool) {
+    pk.have = move bf
+    pk.recompute_bytes()
+    pk.prio_ver += 1
+    pk.rebuild_index(layout, first_last)
+}
+
+/// Drops open jobs when starting a recheck, keeping invariants intact.
+pub fn PiecePicker.clear_jobs_for_check(mut pk: PiecePicker, layout: storage.Layout, first_last: bool) {
+    pk.jobs.clear()
+    pk.inflight = Vec.filled(pk.piece_count, false)
+    for w in pk.writing { if w < pk.inflight.len() { pk.inflight[w] = true } }
+    pk.rebuild_index(layout, first_last)
+}
+
+priv fn PiecePicker.group_for(pk: PiecePicker, i: u64) -> u64 {
+    let edge = i < pk.pick_edge.len() && pk.pick_edge[i]
+    let tier: u64 = if edge { 0 } else { 8 - std.num.min(pk.piece_prio[i].to_u64(), 7) }
+    let copies = if i < pk.availability.len() { std.num.min(pk.availability[i].to_u64(), AVAIL_CAP) } else { 0 }
     tier * (AVAIL_CAP + 1) + copies
 }
 
-/// A piece that could be opened now: wanted, not here, and not already under way.
-priv fn TorrentRec.pickable(t: TorrentRec, i: u64) -> bool { t.piece_prio[i] > 0 && !t.inflight[i] && !t.have.has(i) }
+priv fn PiecePicker.pickable(pk: PiecePicker, i: u64) -> bool {
+    i < pk.piece_prio.len() && pk.piece_prio[i] > 0 && !pk.inflight[i] && !pk.have.has(i)
+}
 
-priv fn TorrentRec.index_remove(mut t: TorrentRec, i: u64) {
-    if i >= t.pick_slot.len() || t.pick_slot[i] == 0 { return }
-    let g = t.pick_home[i].to_u64()
-    let at = t.pick_slot[i].to_u64() - 1
-    let last = t.pick_buckets[g].len() - 1
+priv fn PiecePicker.index_remove(mut pk: PiecePicker, i: u64) {
+    if i >= pk.pick_slot.len() || pk.pick_slot[i] == 0 { return }
+    let g = pk.pick_home[i].to_u64()
+    let at = pk.pick_slot[i].to_u64() - 1
+    let last = pk.pick_buckets[g].len() - 1
     if at != last {
-        let moved = t.pick_buckets[g][last]
-        t.pick_buckets[g][at] = moved
-        t.pick_slot[moved.to_u64()] = (at + 1).to_u32()
+        let moved = pk.pick_buckets[g][last]
+        pk.pick_buckets[g][at] = moved
+        pk.pick_slot[moved.to_u64()] = (at + 1).to_u32()
     }
-    let _ = try t.pick_buckets[g].pop()
-    t.pick_slot[i] = 0
-    t.pick_count -= 1
+    pk.pick_buckets[g].truncate(last)
+    pk.pick_slot[i] = 0
+    pk.pick_count -= 1
 }
 
-priv fn TorrentRec.index_add(mut t: TorrentRec, i: u64) {
-    if t.pick_slot[i] != 0 { return }
-    let g = t.group_for(i)
-    t.pick_buckets[g].push(i.to_u32())
-    let n = t.pick_buckets[g].len()
+priv fn PiecePicker.index_add(mut pk: PiecePicker, i: u64) {
+    if pk.pick_slot[i] != 0 { return }
+    let g = pk.group_for(i)
+    pk.pick_buckets[g].push(i.to_u32())
+    let n = pk.pick_buckets[g].len()
     // a random place in the group: equally rare pieces are not all taken in the same order
-    t.pick_salt = t.pick_salt.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407).wrapping_add(i)
-    let at = (t.pick_salt >> 33) % n
+    pk.pick_salt = pk.pick_salt.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407).wrapping_add(i)
+    let at = (pk.pick_salt >> 33) % n
     if at != n - 1 {
-        let other = t.pick_buckets[g][at]
-        t.pick_buckets[g][at] = i.to_u32()
-        t.pick_buckets[g][n - 1] = other
-        t.pick_slot[other.to_u64()] = n.to_u32()
+        let other = pk.pick_buckets[g][at]
+        pk.pick_buckets[g][at] = i.to_u32()
+        pk.pick_buckets[g][n - 1] = other
+        pk.pick_slot[other.to_u64()] = n.to_u32()
     }
-    t.pick_slot[i] = (at + 1).to_u32()
-    t.pick_home[i] = g.to_u16()
-    t.pick_count += 1
+    pk.pick_slot[i] = (at + 1).to_u32()
+    pk.pick_home[i] = g.to_u16()
+    pk.pick_count += 1
 }
 
-/// Puts piece `i` where it now belongs in the index, or takes it out. Call after anything
-/// that changes whether it can be picked or how rare it is.
-pub fn TorrentRec.index_fix(mut t: TorrentRec, i: u64) {
-    if t.pick_dirty || i >= t.pick_slot.len() { return }
-    let want = t.pickable(i)
-    if t.pick_slot[i] != 0 {
-        if want && t.pick_home[i].to_u64() == t.group_for(i) { return }
-        t.index_remove(i)
+/// Puts piece `i` where it now belongs in the index, or takes it out.
+pub fn PiecePicker.index_fix(mut pk: PiecePicker, i: u64) {
+    if pk.pick_dirty || i >= pk.pick_slot.len() { return }
+    let want = pk.pickable(i)
+    if pk.pick_slot[i] != 0 {
+        if want && pk.pick_home[i].to_u64() == pk.group_for(i) { return }
+        pk.index_remove(i)
     }
-    if want { t.index_add(i) }
+    if want { pk.index_add(i) }
 }
 
-/// Builds the index from scratch. Needed after wholesale changes: priorities, a recheck,
-/// loaded resume data, or a switch of the first/last option.
-pub fn TorrentRec.rebuild_index(mut t: TorrentRec) {
-    t.ensure_cache()
-    let n = t.piece_count()
+/// Builds the picker index from scratch.
+pub fn PiecePicker.rebuild_index(mut pk: PiecePicker, layout: storage.Layout, first_last: bool) {
+    let n = pk.piece_count
+    if pk.piece_prio.len() != n || pk.inflight.len() != n { pk.refresh_prio(layout) }
     let edge: Vec<bool> = []
-    if t.first_last_first {
-        if t.layout is .Some(l) {
-            edge = Vec.filled(n, false)
-            for f in 0..l.paths.len() {
-                if l.priority[f] == 0 || l.lengths[f] == 0 { continue }
-                let first = l.offsets[f] / l.piece_length
-                let last = (l.offsets[f] + l.lengths[f] - 1) / l.piece_length
-                if first < n { edge[first] = true }
-                if last < n { edge[last] = true }
-            }
+    if first_last && n > 0 {
+        edge = Vec.filled(n, false)
+        for f in 0..layout.paths.len() {
+            let pr = if f < pk.file_prio.len() { pk.file_prio[f] } else { 1 }
+            if pr == 0 || layout.lengths[f] == 0 { continue }
+            let first = layout.offsets[f] / layout.piece_length
+            let last = (layout.offsets[f] + layout.lengths[f] - 1) / layout.piece_length
+            if first < n { edge[first] = true }
+            if last < n { edge[last] = true }
         }
     }
-    t.pick_edge = move edge
+    pk.pick_edge = move edge
     let groups: Vec<Vec<u32>> = []
     for _ in 0..PICK_GROUPS { groups.push([]) }
-    t.pick_buckets = move groups
-    t.pick_slot = Vec.filled(n, 0)
-    t.pick_home = Vec.filled(n, 0)
-    t.pick_count = 0
-    t.seq_hint = 0
-    if t.availability.len() != n { t.availability = Vec.filled(n, 0) }
-    for i in 0..n { if t.pickable(i) { t.index_add(i) } }
-    t.pick_dirty = false
+    pk.pick_buckets = move groups
+    pk.pick_slot = Vec.filled(n, 0)
+    pk.pick_home = Vec.filled(n, 0)
+    pk.pick_count = 0
+    pk.seq_hint = 0
+    if pk.availability.len() != n { pk.availability = Vec.filled(n, 0) }
+    for i in 0..n { if pk.pickable(i) { pk.index_add(i) } }
+    pk.pick_dirty = false
 }
 
 /// Whether the index holds exactly the pieces that can be picked, each in its right group.
-/// For tests.
-pub fn TorrentRec.index_consistent(t: TorrentRec) -> bool {
-    let n = t.piece_count()
-    if t.pick_slot.len() != n { return false }
+pub fn PiecePicker.index_consistent(pk: PiecePicker) -> bool {
+    let n = pk.piece_count
+    if pk.pick_slot.len() != n { return false }
     let seen: u64 = 0
     for i in 0..n {
-        let inside = t.pick_slot[i] != 0
-        if inside != t.pickable(i) { return false }
+        let inside = pk.pick_slot[i] != 0
+        if inside != pk.pickable(i) { return false }
         if !inside { continue }
-        let g = t.pick_home[i].to_u64()
-        if g != t.group_for(i) { return false }
-        let at = t.pick_slot[i].to_u64() - 1
-        if at >= t.pick_buckets[g].len() || t.pick_buckets[g][at].to_u64() != i { return false }
+        let g = pk.pick_home[i].to_u64()
+        if g != pk.group_for(i) { return false }
+        let at = pk.pick_slot[i].to_u64() - 1
+        if at >= pk.pick_buckets[g].len() || pk.pick_buckets[g][at].to_u64() != i { return false }
         seen += 1
     }
     let held: u64 = 0
-    for b in t.pick_buckets { held += b.len() }
-    seen == held && seen == t.pick_count
+    for b in pk.pick_buckets { held += b.len() }
+    seen == held && seen == pk.pick_count
 }
 
-/// Up to `need` pieces peer `pi` can send, most urgent and rarest first.
-priv fn TorrentRec.rarest_for(t: TorrentRec, pi: u64, need: u64) -> Vec<u64> {
+/// Up to `need` pieces a peer can send, most urgent and rarest first.
+priv fn PiecePicker.rarest_for(pk: PiecePicker, has_all: bool, peer_have: wire.Bitfield, need: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    let all = t.peers[pi].has_all
-    for g in 0..t.pick_buckets.len() {
+    for g in 0..pk.pick_buckets.len() {
         if out.len() >= need { break }
-        for x in t.pick_buckets[g] {
+        for x in pk.pick_buckets[g] {
             if out.len() >= need { break }
-            if all || t.peers[pi].have.has(x.to_u64()) { out.push(x.to_u64()) }
+            let idx = x.to_u64()
+            if has_all || peer_have.has(idx) { out.push(idx) }
         }
     }
     move out
 }
 
-/// Sequential mode: first/last pieces if asked for, then the lowest pieces peer `pi` can send.
-priv fn TorrentRec.next_in_order(mut t: TorrentRec, pi: u64, need: u64) -> Vec<u64> {
-    let n = t.piece_count()
-    let all = t.peers[pi].has_all
-    while t.seq_hint < n && (t.have.has(t.seq_hint) || t.piece_prio[t.seq_hint] == 0) { t.seq_hint += 1 }
-    let cands: Vec<(u64, u64)> = []
-    for g in 0..(AVAIL_CAP + 1) {
-        for x in t.pick_buckets[g] { if all || t.peers[pi].have.has(x.to_u64()) { cands.push((0, x.to_u64())) } }
-    }
-    let taken: u64 = 0
-    for i in t.seq_hint..n {
-        if taken >= need * 4 { break }
-        if t.pick_slot[i] == 0 || t.pick_home[i].to_u64() <= AVAIL_CAP { continue }
-        if !(all || t.peers[pi].have.has(i)) { continue }
-        cands.push((8 - std.num.min(t.piece_prio[i].to_u64(), 7), i))
-        taken += 1
-    }
-    cands.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+/// Sequential mode: edge pieces first (tier 0), then higher priority tiers (7 down to 1),
+/// taking the lowest piece indices within each tier so late high-priority files are never ignored.
+priv fn PiecePicker.next_in_order(mut pk: PiecePicker, has_all: bool, peer_have: wire.Bitfield, need: u64) -> Vec<u64> {
+    let n = pk.piece_count
+    while pk.seq_hint < n && (pk.have.has(pk.seq_hint) || pk.piece_prio[pk.seq_hint] == 0) { pk.seq_hint += 1 }
     let out: Vec<u64> = []
-    for c in cands { if out.len() < need { out.push(c.1) } }
+    let span = AVAIL_CAP + 1
+    for tier in 0u64..8 {
+        if out.len() >= need { break }
+        let base = tier * span
+        let tier_total: u64 = 0
+        for off in 0..span { tier_total += pk.pick_buckets[base + off].len() }
+        if tier_total == 0 { continue }
+        let want = need - out.len()
+        if tier == 0 || tier_total <= SEQ_BUCKET_SCAN_LIMIT {
+            let cands: Vec<u64> = []
+            for off in 0..span {
+                for x in pk.pick_buckets[base + off] {
+                    let idx = x.to_u64()
+                    if has_all || peer_have.has(idx) { cands.push(idx) }
+                }
+            }
+            cands.sort()
+            for c in cands {
+                if out.len() >= need { break }
+                out.push(c)
+            }
+        } else {
+            let prio = (8 - tier).to_u8()
+            let taken: u64 = 0
+            for i in pk.seq_hint..n {
+                if taken >= want { break }
+                if pk.pick_slot[i] == 0 { continue }
+                if i < pk.pick_edge.len() && pk.pick_edge[i] { continue }
+                if pk.piece_prio[i] != prio { continue }
+                if !(has_all || peer_have.has(i)) { continue }
+                out.push(i)
+                taken += 1
+            }
+        }
+    }
     move out
 }
 
-priv fn TorrentRec.ensure_cache(mut t: TorrentRec) {
-    if t.piece_prio.len() != t.piece_count() || t.inflight.len() != t.piece_count() { t.refresh_prio() }
-}
-
 /// Whether we want anything the peer has.
-pub fn TorrentRec.interesting(t: TorrentRec, p: PeerRec) -> bool {
-    let n = t.piece_count()
-    if t.piece_prio.len() != n { return false }
-    // a peer with everything is interesting as long as anything is left to fetch
-    if p.has_all && !t.pick_dirty && t.pick_slot.len() == n { return t.pick_count > 0 || !t.jobs.is_empty() }
+pub fn PiecePicker.interesting(pk: PiecePicker, has_all: bool, peer_have: wire.Bitfield) -> bool {
+    let n = pk.piece_count
+    if pk.piece_prio.len() != n { return false }
+    if has_all && !pk.pick_dirty && pk.pick_slot.len() == n { return pk.pick_count > 0 || !pk.jobs.is_empty() }
     for i in 0..n {
-        if t.piece_prio[i] > 0 && !t.have.has(i) && (p.has_all || p.have.has(i)) { return true }
+        if pk.piece_prio[i] > 0 && !pk.have.has(i) && (has_all || peer_have.has(i)) { return true }
     }
     false
 }
 
-/// Interest, recomputed only when our pieces or the peer's pieces changed.
-pub fn TorrentRec.interest_of(mut t: TorrentRec, pi: u64) -> bool {
-    let ours = t.have_log.len() + t.prio_ver
-    let theirs = t.peers[pi].have_ver
-    if t.peers[pi].interest_ours == ours && t.peers[pi].interest_theirs == theirs { return t.peers[pi].am_interested }
-    t.peers[pi].interest_ours = ours
-    t.peers[pi].interest_theirs = theirs
-    t.interesting(t.peers[pi])
-}
-
-priv fn TorrentRec.open_job(mut t: TorrentRec, index: u64, pid: u64, want: u64, mut out: Vec<BlockReq>) {
-    let plen = if t.meta is .Some(m) { m.piece_size(index) } else { 0 }
+priv fn PiecePicker.open_job(mut pk: PiecePicker, index: u64, pid: u64, parole: bool, want: u64, mut out: Vec<BlockReq>) {
+    let plen = pk.piece_size(index)
     let nb = block_count(plen)
-    let alone = t.exclusive.contains(index) || (if t.find_peer(pid) is .Some(pi) { t.peers[pi].parole } else { false })
-    let job = PieceJob { index, blocks: Vec.filled(nb, 0), owner: Vec.filled(nb, 0), data: Vec.filled(plen, 0), solo: if alone { pid } else { 0 } }
+    let alone = pk.exclusive.contains(index) || parole
+    let job = PieceJob {
+        index,
+        len: plen,
+        blocks: Vec.filled(nb, .Free),
+        owner: Vec.filled(nb, 0),
+        block_data: Vec.filled(nb, []),
+        solo: if alone { pid } else { 0 },
+    }
     for b in 0..nb {
         if out.len() >= want { break }
-        job.blocks[b] = 1
+        job.blocks[b] = .Requested
         job.owner[b] = pid
         let begin = b * wire.BLOCK_SIZE
         out.push(BlockReq { index: index.to_u32(), begin: begin.to_u32(), length: std.num.min(wire.BLOCK_SIZE, plen - begin).to_u32() })
     }
-    t.jobs.push(move job)
-    t.inflight[index] = true
-    t.index_remove(index)
+    pk.jobs.push(move job)
+    pk.inflight[index] = true
+    pk.index_remove(index)
 }
 
-/// Picks up to `want` block requests for peer at index `pi`. Marks them requested.
-pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
+/// Context passed into `PiecePicker.pick` for one peer.
+@derive(Copy, Show, Eq)
+pub struct PickContext {
+    pub pid: u64,
+    pub has_all: bool,
+    pub parole: bool,
+    pub outstanding_empty: bool,
+    pub senders: u64,
+    pub inflight_budget: u64,
+    pub sequential: bool,
+    pub first_last: bool,
+}
+
+/// Picks up to `want` block requests for peer `ctx.pid`. Marks them requested.
+pub fn PiecePicker.pick(mut pk: PiecePicker, ctx: PickContext, peer_have: wire.Bitfield, layout: storage.Layout, want: u64) -> Vec<BlockReq> {
     let out: Vec<BlockReq> = []
-    if t.meta.is_none() || t.layout.is_none() { return move out }
-    t.ensure_cache()
-    let pid = t.peers[pi].id
-    let all = t.peers[pi].has_all
-    let parole = t.peers[pi].parole
+    if pk.piece_count == 0 { return move out }
+    if pk.pick_dirty || pk.pick_slot.len() != pk.piece_count { pk.rebuild_index(layout, ctx.first_last) }
     // 1. continue open pieces, fewest missing blocks first, so pieces finish fast
-    for j in mut t.jobs {
+    let job_order: Vec<(u64, u64)> = []
+    for k in 0..pk.jobs.len() {
+        let j = pk.jobs.get_view(k)
+        let .Some(jv) = j else { continue }
+        if !(ctx.has_all || peer_have.has(jv.index)) { continue }
+        if (jv.solo != 0 && jv.solo != ctx.pid) || (ctx.parole && jv.solo != ctx.pid) { continue }
+        let missing = jv.blocks.len() - jv.received
+        job_order.push((missing, k))
+    }
+    job_order.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    for entry in job_order {
         if out.len() >= want { break }
-        if !(all || t.peers[pi].have.has(j.index)) { continue }
-        // a reserved piece takes blocks from its one peer; a peer on parole joins no shared piece
-        if (j.solo != 0 && j.solo != pid) || (parole && j.solo != pid) { continue }
-        for b in 0..j.blocks.len() {
+        let k = entry.1
+        let j = pk.jobs.items.slice_mut(k, k + 1)
+        for b in 0..j[0].blocks.len() {
             if out.len() >= want { break }
-            if j.blocks[b] == 0 {
-                j.blocks[b] = 1
-                j.owner[b] = pid
+            if j[0].blocks[b] == .Free {
+                j[0].blocks[b] = .Requested
+                j[0].owner[b] = ctx.pid
                 let begin = b * wire.BLOCK_SIZE
-                let len = std.num.min(wire.BLOCK_SIZE, j.data.len() - begin)
-                out.push(BlockReq { index: j.index.to_u32(), begin: begin.to_u32(), length: len.to_u32() })
+                let len = std.num.min(wire.BLOCK_SIZE, j[0].len - begin)
+                out.push(BlockReq { index: j[0].index.to_u32(), begin: begin.to_u32(), length: len.to_u32() })
             }
         }
     }
     // 2. open new pieces, taken from the index: no scan of every piece, no sorting
-    let senders: u64 = 0
-    for p in t.peers { if !p.peer_choking { senders += 1 } }
-    // cap open jobs by piece count and by bytes: each job holds a full piece buffer,
-    // so 64 MiB pieces must not open hundreds at once. Small pieces may open more, or a
-    // fast peer would run out of blocks to ask for.
-    let plen_max = if t.meta is .Some(m) { std.num.max(m.piece_length, 1) } else { 1 }
+    let plen_max = std.num.max(pk.piece_length, 1)
     let per_piece = std.num.max(block_count(plen_max), 1)
-    let by_bytes = std.num.max(t.inflight_budget / plen_max, 2)
-    let by_count = (MAX_JOBS + senders * 8) * std.num.max(16 / per_piece, 1)
+    let by_bytes = std.num.max(ctx.inflight_budget / plen_max, 2)
+    let by_count = (MAX_JOBS + ctx.senders * 8) * std.num.max(16 / per_piece, 1)
     let cap = std.num.min(std.num.min(by_count, 1000), by_bytes)
-    if out.len() < want && t.jobs.len() < cap {
-        if t.pick_dirty || t.pick_slot.len() != t.piece_count() { t.rebuild_index() }
-        let need = std.num.min((want - out.len()) / per_piece + 1, cap - t.jobs.len())
-        let chosen = if t.sequential { t.next_in_order(pi, need) } else { t.rarest_for(pi, need) }
+    if out.len() < want && pk.jobs.len() < cap {
+        let need = std.num.min((want - out.len()) / per_piece + 1, cap - pk.jobs.len())
+        let chosen = if ctx.sequential { pk.next_in_order(ctx.has_all, peer_have, need) } else { pk.rarest_for(ctx.has_all, peer_have, need) }
         for c in chosen {
-            if out.len() >= want || t.jobs.len() >= cap { break }
-            t.open_job(c, pid, want, mut out)
+            if out.len() >= want || pk.jobs.len() >= cap { break }
+            pk.open_job(c, ctx.pid, ctx.parole, want, mut out)
         }
     }
     // 3. endgame: everything left is in flight, duplicate requests owned by other peers
-    if out.is_empty() && t.peers[pi].outstanding.is_empty() && !parole {
-        for j in t.jobs {
-            if out.len() >= std.num.min(want, 16) { break }
-            if !(all || t.peers[pi].have.has(j.index)) { continue }
+    if out.is_empty() && ctx.outstanding_empty && !ctx.parole {
+        let end_cap = std.num.min(want, 16)
+        for j in pk.jobs {
+            if out.len() >= end_cap { break }
+            if !(ctx.has_all || peer_have.has(j.index)) { continue }
             if j.solo != 0 { continue }
             for b in 0..j.blocks.len() {
-                if out.len() >= std.num.min(want, 16) { break }
-                if j.blocks[b] == 1 && j.owner[b] != pid {
+                if out.len() >= end_cap { break }
+                if j.blocks[b] == .Requested && j.owner[b] != ctx.pid {
                     let begin = b * wire.BLOCK_SIZE
-                    out.push(BlockReq { index: j.index.to_u32(), begin: begin.to_u32(), length: std.num.min(wire.BLOCK_SIZE, j.data.len() - begin).to_u32() })
+                    out.push(BlockReq { index: j.index.to_u32(), begin: begin.to_u32(), length: std.num.min(wire.BLOCK_SIZE, j.len - begin).to_u32() })
                 }
             }
         }
@@ -284,83 +447,170 @@ pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
 
 /// Returns blocks owned by peer `pid` to the free pool. A piece reserved for that peer is
 /// dropped whole, so whoever takes it next sends all of it.
-pub fn TorrentRec.release_peer(mut t: TorrentRec, pid: u64) {
+pub fn PiecePicker.release_peer(mut pk: PiecePicker, pid: u64) {
     let dropped: Vec<u64> = []
-    for j in mut t.jobs {
+    for j in mut pk.jobs {
         if j.solo == pid { dropped.push(j.index); continue }
         for b in 0..j.blocks.len() {
-            if j.blocks[b] == 1 && j.owner[b] == pid { j.blocks[b] = 0; j.owner[b] = 0 }
+            if j.blocks[b] == .Requested && j.owner[b] == pid { j.blocks[b] = .Free; j.owner[b] = 0 }
         }
     }
     if dropped.is_empty() { return }
-    t.jobs.retain { j => j.solo != pid }
-    for i in dropped { if i < t.inflight.len() { t.inflight[i] = false; t.index_fix(i) } }
+    pk.jobs.retain { j => j.solo != pid }
+    for i in dropped { if i < pk.inflight.len() { pk.inflight[i] = false; pk.index_fix(i) } }
 }
 
-pub fn TorrentRec.release_block(mut t: TorrentRec, pid: u64, index: u32, begin: u32) {
-    for j in mut t.jobs {
+pub fn PiecePicker.release_block(mut pk: PiecePicker, pid: u64, index: u32, begin: u32) {
+    for j in mut pk.jobs {
         if j.index != index.to_u64() { continue }
         let b = begin.to_u64() / wire.BLOCK_SIZE
-        if b < j.blocks.len() && j.blocks[b] == 1 && j.owner[b] == pid { j.blocks[b] = 0; j.owner[b] = 0 }
+        if b < j.blocks.len() && j.blocks[b] == .Requested && j.owner[b] == pid { j.blocks[b] = .Free; j.owner[b] = 0 }
     }
 }
 
-/// Stores a block received from peer `pid`. When the last block lands, returns the finished
-/// piece: its index, its data, and every peer that delivered part of it.
-pub fn TorrentRec.store_block(mut t: TorrentRec, pid: u64, index: u32, begin: u32, block: [u8]) -> Option<(u64, Vec<u8>, Vec<u64>)> {
+/// Stores a block received from peer `pid`. When the last block lands, removes the job in O(1)
+/// via `swap_remove` and returns the completed piece buffers and senders.
+pub fn PiecePicker.store_block(mut pk: PiecePicker, pid: u64, index: u32, begin: u32, block: [u8]) -> Option<CompletedPiece> {
     let pos: u64 = std.u64.MAX
-    for k in 0..t.jobs.len() { if t.jobs[k].index == index.to_u64() { pos = k } }
+    for k in 0..pk.jobs.len() { if pk.jobs[k].index == index.to_u64() { pos = k; break } }
     if pos == std.u64.MAX { return .None }
     let b = begin.to_u64() / wire.BLOCK_SIZE
     let done = {
-        let j = t.jobs.items.slice_mut(pos, pos + 1)
-        if begin.to_u64() % wire.BLOCK_SIZE != 0 || b >= j[0].blocks.len() || begin.to_u64() + block.len() > j[0].data.len() { return .None }
-        if j[0].blocks[b] == 2 { return .None }
+        let j = pk.jobs.items.slice_mut(pos, pos + 1)
+        if begin.to_u64() % wire.BLOCK_SIZE != 0 || b >= j[0].blocks.len() || begin.to_u64() + block.len() > j[0].len { return .None }
+        if j[0].blocks[b] == .Received { return .None }
         if j[0].solo != 0 && j[0].solo != pid { return .None }
-        // a short block would leave a gap that is hashed as zeros and blamed on its sender anyway,
-        // but it must not count as the whole block
-        let want = std.num.min(wire.BLOCK_SIZE, j[0].data.len() - begin.to_u64())
+        let want = std.num.min(wire.BLOCK_SIZE, j[0].len - begin.to_u64())
         if block.len() != want {
-            // hand the block back so it is requested again
-            if j[0].blocks[b] == 1 && j[0].owner[b] == pid { j[0].blocks[b] = 0; j[0].owner[b] = 0 }
+            if j[0].blocks[b] == .Requested && j[0].owner[b] == pid { j[0].blocks[b] = .Free; j[0].owner[b] = 0 }
             return .None
         }
-        j[0].data.copy_from_slice(begin.to_u64(), block, 0, block.len())
-        j[0].blocks[b] = 2
+        j[0].block_data[b] = block.to_vec()
+        j[0].blocks[b] = .Received
         j[0].owner[b] = pid
         j[0].received += 1
         j[0].received == j[0].blocks.len()
     }
     if !done { return .None }
-    let idx = t.jobs[pos].index
+    let job = pk.jobs.swap_remove(pos) catch { NotFound { .. } => return .None }
     let senders: Vec<u64> = []
-    for o in t.jobs[pos].owner { if !senders.contains(o) { senders.push(o) } }
-    let data = std.mem.take(mut t.jobs[pos].data)
-    t.jobs.retain { j => j.index != idx }
-    t.writing.push(idx)
-    .Some((idx, move data, move senders))
+    for o in job.owner { if !senders.contains(o) { senders.push(o) } }
+    pk.writing.push(job.index)
+    .Some(CompletedPiece { index: job.index, len: job.len, blocks: move job.block_data, senders: move senders })
 }
 
 /// Marks a verified piece as had and logs it for HAVE broadcasts.
-pub fn TorrentRec.piece_done(mut t: TorrentRec, index: u64, ok: bool) {
-    t.writing.retain { w => w != index }
-    if index < t.inflight.len() { t.inflight[index] = false }
+pub fn PiecePicker.piece_done(mut pk: PiecePicker, index: u64, ok: bool) {
+    pk.writing.retain { w => w != index }
+    if index < pk.inflight.len() { pk.inflight[index] = false }
     if ok {
-        t.have.set(index)
-        t.have_log.push(index.to_u32())
-        t.dirty = true
+        pk.set_have(index)
+        pk.have_log.push(index.to_u32())
+    } else if index < pk.inflight.len() {
+        pk.index_fix(index)
     }
-    // a piece that failed goes back among those that can be picked
-    if index < t.inflight.len() { t.index_fix(index) }
 }
 
-pub fn TorrentRec.add_availability(mut t: TorrentRec, p: PeerRec, delta: i64) {
-    let n = t.piece_count()
-    if t.availability.len() != n { t.availability = Vec.filled(n, 0) }
+pub fn PiecePicker.add_have(mut pk: PiecePicker, index: u64) {
+    if index >= pk.piece_count { return }
+    if pk.availability.len() != pk.piece_count { pk.availability = Vec.filled(pk.piece_count, 0) }
+    pk.availability[index] += 1
+    pk.index_fix(index)
+}
+
+pub fn PiecePicker.add_availability(mut pk: PiecePicker, has_all: bool, peer_have: wire.Bitfield, delta: i64) {
+    let n = pk.piece_count
+    if pk.availability.len() != n { pk.availability = Vec.filled(n, 0) }
     for i in 0..n {
-        if p.has_all || p.have.has(i) {
-            if delta > 0 { t.availability[i] += 1 } else if t.availability[i] > 0 { t.availability[i] -= 1 }
-            t.index_fix(i)
+        if has_all || peer_have.has(i) {
+            if delta > 0 { pk.availability[i] += 1 } else if pk.availability[i] > 0 { pk.availability[i] -= 1 }
+            pk.index_fix(i)
         }
     }
+}
+
+// ---- Ergonomic wrappers on `TorrentRec` ----
+
+/// Interest, recomputed only when our pieces or the peer's pieces changed.
+pub fn interest_of(mut t: TorrentRec, pk: PiecePicker, pi: u64) -> bool {
+    let ours = pk.have_log.len() + pk.prio_ver
+    let theirs = t.peers[pi].have_ver
+    if t.peers[pi].interest_ours == ours && t.peers[pi].interest_theirs == theirs { return t.peers[pi].am_interested }
+    t.peers[pi].interest_ours = ours
+    t.peers[pi].interest_theirs = theirs
+    pk.interesting(t.peers[pi].has_all, t.peers[pi].have)
+}
+
+/// Convenience wrapper for tests and callers picking directly on a `TorrentRec`.
+pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Ready(rt) => {
+            let senders: u64 = 0
+            for p in t.peers { if !p.peer_choking { senders += 1 } }
+            let ctx = PickContext {
+                pid: t.peers[pi].id,
+                has_all: t.peers[pi].has_all,
+                parole: t.peers[pi].parole,
+                outstanding_empty: t.peers[pi].outstanding.is_empty(),
+                senders,
+                inflight_budget: t.inflight_budget,
+                sequential: t.sequential,
+                first_last: t.first_last_first,
+            }
+            let reqs = rt.picker.pick(ctx, t.peers[pi].have, rt.layout, want)
+            t.body = .Ready(move rt)
+            move reqs
+        }
+        .Pending(mf) => {
+            t.body = .Pending(move mf)
+            []
+        }
+    }
+}
+
+pub fn TorrentRec.store_block(mut t: TorrentRec, pid: u64, index: u32, begin: u32, block: [u8]) -> Option<(u64, Vec<u8>, Vec<u64>)> {
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Ready(rt) => {
+            let fin = rt.picker.store_block(pid, index, begin, block)
+            t.body = .Ready(move rt)
+            if fin is .Some(c) {
+                return .Some((c.index, assemble_blocks(c.len, c.blocks), move c.senders))
+            }
+            .None
+        }
+        .Pending(mf) => {
+            t.body = .Pending(move mf)
+            .None
+        }
+    }
+}
+
+pub fn TorrentRec.piece_done(mut t: TorrentRec, index: u64, ok: bool) {
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Ready(rt) => {
+            rt.picker.piece_done(index, ok)
+            if ok { t.dirty = true }
+            t.body = .Ready(move rt)
+        }
+        .Pending(mf) => { t.body = .Pending(move mf) }
+    }
+}
+
+pub fn TorrentRec.release_peer(mut t: TorrentRec, pid: u64) {
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Ready(rt) => {
+            rt.picker.release_peer(pid)
+            t.body = .Ready(move rt)
+        }
+        .Pending(mf) => { t.body = .Pending(move mf) }
+    }
+}
+
+pub fn TorrentRec.index_consistent(t: TorrentRec) -> bool {
+    if t.body is .Ready(rt) { return rt.picker.index_consistent() }
+    true
 }

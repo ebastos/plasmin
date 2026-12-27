@@ -3,6 +3,12 @@ namespace engine
 pub const CLIENT_NAME: str = "Plasmin 0.1.0"
 pub const PEER_ID_PREFIX: str = "-PM0100-"
 
+/// Bounds on network-supplied peer sets so PEX/DHT floods cannot exhaust memory.
+pub const MAX_KNOWN_PEERS: u64 = 4000
+pub const MAX_CANDIDATES: u64 = 2000
+pub const MAX_BANNED_PEERS: u64 = 4000
+pub const MAX_RAW_HAVES: u64 = 65536
+
 @derive(Copy, Show, Eq, std.Json)
 pub enum State {
     /// Fetching the info dictionary from peers (magnet links).
@@ -16,6 +22,48 @@ pub enum State {
 }
 
 @derive(Copy, Show, Eq)
+pub enum RemoveMode { None, KeepFiles, DeleteFiles }
+
+@derive(Show, Eq)
+pub enum MoveState { Idle, Draining, Moving { target: str } }
+
+@derive(Copy, Show, Eq)
+pub enum TrackerStatus { Disabled, NotContacted, Working, Updating, NotWorking }
+
+pub fn TrackerStatus.code(s: TrackerStatus) -> u64 {
+    match s {
+        .Disabled => 0,
+        .NotContacted => 1,
+        .Working => 2,
+        .Updating => 3,
+        .NotWorking => 4,
+    }
+}
+
+@derive(Copy, Show, Eq)
+pub enum BlockState { Free, Requested, Received }
+
+/// Wrapper for `std.sys.SocketAddr` implementing keyed `std.SipHash` for `std.SecureMap`.
+@derive(Copy, Show, Eq)
+pub struct PeerAddr { pub addr: std.sys.SocketAddr }
+
+impl std.SipHash for PeerAddr {
+    fn sip_hash(x: PeerAddr, key: std.crypto.SipKey) -> u64 {
+        match x.addr {
+            .V4 { ip, port } => {
+                let v = (ip.addr.to_u64() << 16) | port.to_u64()
+                key.hash13_le(v, 6)
+            }
+            .V6 { .. } => key.hash13(std.bytes.of_str(x.addr.text())),
+        }
+    }
+}
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+@derive(Copy, Show, Eq)
 pub struct Bucket { pub rate: u64 = 0, pub tokens: i64 = 0, pub last_ns: u64 = 0 }
 
 /// qBittorrent-style preferences.
@@ -25,7 +73,6 @@ pub struct Settings {
     pub listen_port: u16 = 6881,
     pub max_connec: u64 = 500,
     pub max_connec_per_torrent: u64 = 100,
-    pub max_uploads: u64 = 20,
     pub max_uploads_per_torrent: u64 = 4,
     pub dl_limit: u64 = 0,
     pub up_limit: u64 = 0,
@@ -34,7 +81,6 @@ pub struct Settings {
     pub use_alt_speed_limits: bool = false,
     pub dht: bool = true,
     pub pex: bool = true,
-    pub lsd: bool = true,
     pub queueing_enabled: bool = true,
     pub max_active_downloads: u64 = 3,
     pub max_active_uploads: u64 = 3,
@@ -49,14 +95,11 @@ pub struct Settings {
     pub start_paused_enabled: bool = false,
     pub add_trackers_enabled: bool = false,
     pub add_trackers: str = "",
-    pub announce_to_all_trackers: bool = true,
-    pub announce_to_all_tiers: bool = true,
     pub banned_ips: str = "",
     pub web_ui_address: str = "127.0.0.1",
     pub web_ui_port: u16 = 8080,
     pub web_ui_username: str = "admin",
     pub web_ui_password: str = "",
-    pub bypass_local_auth: bool = true,
     /// Refuse requests whose `Host` is a name we do not answer to (DNS rebinding defence).
     pub web_ui_host_header_validation_enabled: bool = true,
     /// Refuse requests sent by pages from another origin.
@@ -64,8 +107,6 @@ pub struct Settings {
     /// Extra host names the web UI answers to, separated by `;`. `*` allows any name.
     /// IP addresses and `localhost` are always accepted.
     pub web_ui_domain_list: str = "",
-    pub anonymous_mode: bool = false,
-    pub enable_piece_extent_affinity: bool = false,
     /// Keep incomplete torrents in `temp_path`, moving them to the save path when finished.
     pub temp_path_enabled: bool = false,
     pub temp_path: str = "",
@@ -76,8 +117,7 @@ pub struct Settings {
 pub struct TrackerRec {
     pub url: str,
     pub tier: u64,
-    /// 0 disabled, 1 not contacted, 2 working, 3 updating, 4 not working (qBittorrent codes).
-    pub status: u64 = 1,
+    pub status: TrackerStatus = .NotContacted,
     pub msg: str = "",
     pub next_ns: u64 = 0,
     pub busy: bool = false,
@@ -97,9 +137,13 @@ pub struct PeerRec {
     pub client: str = "",
     pub connected: bool = false,
     pub have: wire.Bitfield = wire.Bitfield.new(0),
-    /// Bitfield bytes received before metadata was known.
-    pub raw_have: Vec<u8> = [],
+    /// Bitfield bytes received before metadata was known (bounded).
+    pub raw_bitfield: Vec<u8> = [],
+    /// Individual `Have` piece indices received before metadata was known (bounded).
+    pub raw_haves: Vec<u32> = [],
     pub has_all: bool = false,
+    /// Whether this peer's piece set is currently counted in `picker.availability`.
+    pub avail_added: bool = false,
     pub am_choking: bool = true,
     pub am_interested: bool = false,
     pub peer_choking: bool = true,
@@ -140,14 +184,40 @@ pub struct PeerRec {
 @derive(std.Default)
 pub struct PieceJob {
     pub index: u64,
-    /// Per block: 0 free, 1 requested, 2 received.
-    pub blocks: Vec<u8>,
+    pub len: u64 = 0,
+    pub blocks: Vec<BlockState> = [],
     /// Per block: the peer it was requested from, then the peer that delivered it.
-    pub owner: Vec<u64>,
-    pub data: Vec<u8>,
+    pub owner: Vec<u64> = [],
+    /// Per-block buffers allocated lazily on arrival (avoids zeroing 256 MiB under lock).
+    pub block_data: Vec<Vec<u8>> = [],
     pub received: u64 = 0,
     /// When not 0, only this peer may request or deliver blocks of the piece.
     pub solo: u64 = 0,
+}
+
+/// State held only while fetching metadata (magnet links); freed automatically on `Ready`.
+pub struct MetaFetch {
+    pub size: u64 = 0,
+    pub pieces: Vec<Vec<u8>> = [],
+    /// For each metadata piece, who was asked for it and when: (peer id, time); 0 = nobody.
+    pub asked: Vec<(u64, u64)> = [],
+    /// Peers that refused a metadata request; they are not asked again.
+    pub refused: Vec<u64> = [],
+    /// File priorities / magnet `so` selection queued before metadata arrived.
+    pub file_prio: Vec<u8> = [],
+    pub select_only: Vec<u64> = [],
+}
+
+/// State present once metadata is known.
+pub struct ReadyTorrent {
+    pub meta: metainfo.Info,
+    pub layout: storage.Layout,
+    pub picker: PiecePicker,
+}
+
+pub enum TorrentBody {
+    Pending(MetaFetch),
+    Ready(ReadyTorrent),
 }
 
 pub struct TorrentRec {
@@ -158,59 +228,26 @@ pub struct TorrentRec {
     pub save_path: str,
     pub category: str = "",
     pub tags: Vec<str> = [],
-    pub meta: Option<metainfo.Info> = .None,
+    pub body: TorrentBody = .Pending(MetaFetch {}),
     /// Raw .torrent bytes (when added from a file), kept for export and resume.
     pub torrent_file: Vec<u8> = [],
-    pub layout: Option<storage.Layout> = .None,
+    pub comment: str = "",
+    pub created_by: str = "",
+    pub creation_date: i64 = 0,
     pub trackers: Vec<TrackerRec> = [],
     pub web_seeds: Vec<str> = [],
     pub state: State = .Metadata,
     pub paused: bool = false,
     pub force_start: bool = false,
     pub error_msg: str = "",
-    pub have: wire.Bitfield = wire.Bitfield.new(0),
-    pub have_log: Vec<u32> = [],
-    pub jobs: Vec<PieceJob> = [],
-    pub writing: Vec<u64> = [],
-    /// Cached highest file priority per piece (0 = not wanted); rebuilt by `refresh_prio`.
-    pub piece_prio: Vec<u8> = [],
-    /// Pieces with an open job or being written.
-    pub inflight: Vec<bool> = [],
-    /// Pieces that failed their hash with several senders: the retry must come from one peer.
-    pub exclusive: Set<u64> = Set.new(),
-    /// Addresses that sent a whole bad piece; never dialled again for this torrent.
-    pub banned: Set<std.sys.SocketAddr> = Set.new(),
-    pub prio_ver: u64 = 0,
-    pub availability: Vec<u32> = [],
-    /// The picker's index: pieces that can be opened, grouped by urgency and rarity, most
-    /// urgent and rarest group first. Kept up to date as pieces and peers change.
-    pub pick_buckets: Vec<Vec<u32>> = [],
-    /// For each piece, its place in its group plus one; 0 when it is in none.
-    pub pick_slot: Vec<u32> = [],
-    /// For each piece in a group, which group.
-    pub pick_home: Vec<u16> = [],
-    /// First and last pieces of wanted files, when those go first.
-    pub pick_edge: Vec<bool> = [],
-    pub pick_count: u64 = 0,
-    /// The index must be rebuilt before its next use.
-    pub pick_dirty: bool = true,
-    pub pick_salt: u64 = 0,
-    /// Sequential mode: every wanted piece below this one is already here.
-    pub seq_hint: u64 = 0,
-    pub file_prio: Vec<u8> = [],
-    pub select_only: Vec<u64> = [],
     pub sequential: bool = false,
     pub first_last_first: bool = false,
     pub candidates: Vec<std.sys.SocketAddr> = [],
-    pub known: Set<std.sys.SocketAddr> = Set.new(),
-    pub failures: Map<std.sys.SocketAddr, u64> = Map.new(),
+    pub known: std.SecureMap<PeerAddr, bool> = std.SecureMap.with_key(default_sip_key()),
+    pub failures: std.SecureMap<PeerAddr, u64> = std.SecureMap.with_key(default_sip_key()),
+    /// Addresses that sent a whole bad piece; never dialled again for this torrent.
+    pub banned: std.SecureMap<PeerAddr, bool> = std.SecureMap.with_key(default_sip_key()),
     pub peers: Vec<PeerRec> = [],
-    pub meta_pieces: Vec<Vec<u8>> = [],
-    /// For each metadata piece, who was asked for it and when: (peer id, time); 0 = nobody.
-    pub meta_asked: Vec<(u64, u64)> = [],
-    /// Peers that refused a metadata request; they are not asked again.
-    pub meta_refused: Vec<u64> = [],
-    pub meta_size: u64 = 0,
     pub dl_limit: u64 = 0,
     pub up_limit: u64 = 0,
     pub dl_bucket: Bucket = Bucket {},
@@ -233,15 +270,17 @@ pub struct TorrentRec {
     pub queue_pos: u64 = 0,
     pub dht_next_ns: u64 = 0,
     pub check_requested: bool = false,
-    pub remove: u8 = 0,
+    pub remove: RemoveMode = .None,
     pub dirty: bool = true,
+    /// Whether the immutable `.info` file has already been saved to disk.
+    pub info_saved: bool = false,
     pub custom_name: bool = false,
     /// Files currently live under the incomplete (temp) folder instead of `save_path`.
     pub in_temp: bool = false,
     pub temp_dir: str = "",
-    /// Byte budget for open piece buffers; copied from settings by the manager.
+    /// Byte budget for open piece buffers; copied from settings on add and apply_limits.
     pub inflight_budget: u64 = 268435456,
-    /// Peers that may be unchoked at once; copied from the settings by the manager.
+    /// Peers that may be unchoked at once; copied from settings on add and apply_limits.
     pub upload_slots: u64 = 4,
     /// When the manager last took the one-second speed readings.
     pub rate_tick_ns: u64 = 0,
@@ -249,16 +288,14 @@ pub struct TorrentRec {
     /// for measuring transfer speed without startup and shutdown time.
     pub first_block_ns: u64 = 0,
     pub last_verified_ns: u64 = 0,
-    /// The files should move to `save_path`: finished in the incomplete folder, or relocated.
-    pub move_pending: bool = false,
-    /// The manager is moving the files; no disk reads or writes start until it is done.
-    pub moving: bool = false,
+    pub move_state: MoveState = .Idle,
 }
 
 pub struct Session {
     pub settings: Settings,
     pub state_dir: str,
     pub peer_id: Vec<u8>,
+    pub hash_key: std.crypto.SipKey = default_sip_key(),
     pub torrents: Vec<TorrentRec> = [],
     pub next_id: u64 = 1,
     pub next_peer: u64 = 1,
@@ -270,12 +307,11 @@ pub struct Session {
     pub ul_rate: u64 = 0,
     pub dl_total: u64 = 0,
     pub ul_total: u64 = 0,
-    pub incoming: Vec<u64> = [],
     pub log: Vec<str> = [],
     pub log_base: u64 = 0,
     pub shutdown: bool = false,
     pub dht_nodes: u64 = 0,
-    pub rid: u64 = 1,
+    pub dirty: bool = true,
     pub started_ns: u64 = 0,
     /// Round-robin cursor so outgoing connections are shared fairly across torrents.
     pub claim_cursor: u64 = 0,
@@ -294,7 +330,6 @@ pub struct Session {
 }
 
 pub struct UrlAdd { pub url: str, pub params: AddParams }
-
 
 pub fn Session.find(s: Session, hash: str) -> Option<u64> {
     for i in 0..s.torrents.len() {
@@ -323,55 +358,173 @@ pub fn TorrentRec.find_peer(t: TorrentRec, id: u64) -> Option<u64> {
     .None
 }
 
+pub fn TorrentRec.is_ready(t: TorrentRec) -> bool { t.body is .Ready(_) }
+
+pub fn TorrentRec.is_private(t: TorrentRec) -> bool {
+    if t.body is .Ready(rt) { return rt.meta.private }
+    false
+}
+
+pub fn TorrentRec.is_removing(t: TorrentRec) -> bool { t.remove != .None }
+
+pub fn TorrentRec.is_moving(t: TorrentRec) -> bool { t.move_state != .Idle }
+
 pub fn TorrentRec.piece_count(t: TorrentRec) -> u64 {
-    if t.meta is .Some(m) { return m.piece_count() }
+    if t.body is .Ready(rt) { return rt.picker.piece_count }
     0
 }
 
 pub fn TorrentRec.total_size(t: TorrentRec) -> u64 {
-    if t.meta is .Some(m) { return m.total_length }
+    if t.body is .Ready(rt) { return rt.meta.total_length }
     0
 }
 
-/// Bytes completed, counting only verified pieces.
+/// Bytes completed, counting only verified pieces (O(1)).
 pub fn TorrentRec.completed_bytes(t: TorrentRec) -> u64 {
-    let .Some(m) = t.meta else { return 0 }
-    let n: u64 = 0
-    for i in 0..m.piece_count() { if t.have.has(i) { n += m.piece_size(i) } }
-    n
+    if t.body is .Ready(rt) { return rt.picker.completed_bytes }
+    0
 }
 
-/// Bytes of wanted files still missing.
+/// Bytes of wanted files still missing (O(1)).
 pub fn TorrentRec.left_bytes(t: TorrentRec) -> u64 {
-    let .Some(m) = t.meta else { return 0 }
-    let n: u64 = 0
-    let cached = t.piece_prio.len() == m.piece_count()
-    for i in 0..m.piece_count() {
-        if t.have.has(i) { continue }
-        let wanted = if cached { t.piece_prio[i] > 0 } else if t.layout is .Some(l) { l.piece_wanted(i) } else { false }
-        if wanted { n += m.piece_size(i) }
-    }
-    n
+    if t.body is .Ready(rt) { return rt.picker.wanted_left_bytes }
+    0
 }
 
-pub fn TorrentRec.is_finished(t: TorrentRec) -> bool { t.meta.is_some() && t.left_bytes() == 0 }
+pub fn TorrentRec.is_finished(t: TorrentRec) -> bool {
+    if t.body is .Ready(rt) { return rt.picker.wanted_left_bytes == 0 }
+    false
+}
 
 pub fn TorrentRec.is_active(t: TorrentRec) -> bool {
     !t.paused && (t.state == .Downloading || t.state == .Seeding || t.state == .Metadata)
 }
 
-pub fn Bucket.take(mut b: Bucket, now: u64, n: u64) -> bool {
-    if b.rate == 0 { return true }
+pub fn TorrentRec.has_piece(t: TorrentRec, i: u64) -> bool {
+    if t.body is .Ready(rt) { return rt.picker.have.has(i) }
+    false
+}
+
+pub fn TorrentRec.in_flight(t: TorrentRec, i: u64) -> bool {
+    if t.body is .Ready(rt) { return rt.picker.in_flight(i) }
+    false
+}
+
+/// Per-piece qBittorrent state array: 0 missing, 1 downloading, 2 have.
+pub fn TorrentRec.piece_states(t: TorrentRec) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Ready(rt) = t.body else { return move out }
+    for i in 0..rt.picker.piece_count {
+        if rt.picker.have.has(i) { out.push(2) }
+        else if rt.picker.in_flight(i) { out.push(1) }
+        else { out.push(0) }
+    }
+    move out
+}
+
+pub fn TorrentRec.job_count(t: TorrentRec) -> u64 {
+    if t.body is .Ready(rt) { return rt.picker.jobs.len() }
+    0
+}
+
+pub fn TorrentRec.writing_count(t: TorrentRec) -> u64 {
+    if t.body is .Ready(rt) { return rt.picker.writing.len() }
+    0
+}
+
+/// Returns (free, requested, received) block counts across open piece jobs.
+pub fn TorrentRec.block_counts(t: TorrentRec) -> (u64, u64, u64) {
+    let .Ready(rt) = t.body else { return (0, 0, 0) }
+    let b0: u64 = 0
+    let b1: u64 = 0
+    let b2: u64 = 0
+    for j in rt.picker.jobs {
+        for b in j.blocks {
+            match b {
+                .Free => b0 += 1,
+                .Requested => b1 += 1,
+                .Received => b2 += 1,
+            }
+        }
+    }
+    (b0, b1, b2)
+}
+
+pub fn TorrentRec.raw_meta(t: TorrentRec) -> Option<Vec<u8>> {
+    if t.body is .Ready(rt) { return .Some(rt.meta.raw.clone()) }
+    .None
+}
+
+/// Exports the original .torrent bytes, or rebuilds a minimal .torrent around the raw info dict.
+pub fn TorrentRec.export_torrent(t: TorrentRec) -> Vec<u8> {
+    if !t.torrent_file.is_empty() { return t.torrent_file.clone() }
+    let .Ready(rt) = t.body else { return [] }
+    let b = std.bytes.Bytes.new()
+    b.push_str("d")
+    if !t.trackers.is_empty() {
+        let u = t.trackers[0].url
+        b.push_str("8:announce${u.len()}:$u")
+    }
+    b.push_str("4:info")
+    b.push_bytes(rt.meta.raw)
+    b.push_str("e")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Adds a peer address to `known` and `candidates` if not already known and within caps.
+pub fn TorrentRec.add_candidate(mut t: TorrentRec, a: std.sys.SocketAddr) {
+    let key = PeerAddr { addr: a }
+    if t.known.contains(key) { return }
+    if t.known.len() >= MAX_KNOWN_PEERS || t.candidates.len() >= MAX_CANDIDATES { return }
+    t.known.insert(key, true)
+    t.candidates.push(a)
+}
+
+pub fn TorrentRec.is_banned(t: TorrentRec, a: std.sys.SocketAddr) -> bool {
+    t.banned.contains(PeerAddr { addr: a })
+}
+
+pub fn TorrentRec.ban_addr(mut t: TorrentRec, a: std.sys.SocketAddr) {
+    let key = PeerAddr { addr: a }
+    if t.banned.len() < MAX_BANNED_PEERS || t.banned.contains(key) {
+        t.banned.insert(key, true)
+    }
+}
+
+/// Refills the bucket based on elapsed time without `u64` multiplication overflow.
+priv fn Bucket.refill(mut b: Bucket, now: u64) {
+    if b.rate == 0 { return }
+    let cap = std.num.min(b.rate, std.i64.MAX.to_u64()).to_i64()
     let elapsed = if now > b.last_ns { now - b.last_ns } else { 0 }
-    if b.last_ns == 0 || elapsed > 1_000_000_000 { b.tokens = b.rate.to_i64(); b.last_ns = now }
-    else if elapsed > 0 {
-        let add = (b.rate * elapsed / 1_000_000_000).to_i64()
-        if add > 0 {
-            b.tokens = std.num.min(b.tokens + add, b.rate.to_i64())
+    let ns_per_s: u64 = 1_000_000_000
+    if b.last_ns == 0 || elapsed >= ns_per_s {
+        b.tokens = cap
+        b.last_ns = now
+    } else if elapsed > 0 {
+        // elapsed < 1e9, so (rate / 1e9) * elapsed < rate <= u64::MAX and
+        // (rate % 1e9) * elapsed < 1e18 < u64::MAX. Exact with zero overflow.
+        let add_u = (b.rate / ns_per_s) * elapsed + (b.rate % ns_per_s) * elapsed / ns_per_s
+        if add_u > 0 {
+            let add = std.num.min(add_u, cap.to_u64()).to_i64()
+            b.tokens = if b.tokens > cap - add { cap } else { b.tokens + add }
             b.last_ns = now
         }
     }
+}
+
+pub fn Bucket.take(mut b: Bucket, now: u64, n: u64) -> bool {
+    if b.rate == 0 { return true }
+    b.refill(now)
     if b.tokens <= 0 { return false }
-    b.tokens -= n.to_i64()
+    let d = std.num.min(n, std.i64.MAX.to_u64()).to_i64()
+    if b.tokens < std.i64.MIN + d { b.tokens = std.i64.MIN } else { b.tokens -= d }
     true
+}
+
+/// Charges `n` bytes to the bucket after transfer; no-op when unlimited (`rate == 0`).
+pub fn Bucket.charge(mut b: Bucket, now: u64, n: u64) {
+    if b.rate == 0 || n == 0 { return }
+    b.refill(now)
+    let d = std.num.min(n, std.i64.MAX.to_u64()).to_i64()
+    if b.tokens < std.i64.MIN + d { b.tokens = std.i64.MIN } else { b.tokens -= d }
 }

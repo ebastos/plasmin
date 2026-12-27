@@ -1,0 +1,269 @@
+namespace engine
+
+@derive(Show, Eq)
+pub enum PeerError { Closed, Io { detail: str }, Protocol { detail: str }, Rejected }
+
+@derive(Copy, Show, Eq)
+priv enum WaitMode { None, Readable, Writable }
+
+/// How a peer connection waits for its socket: on the system's readiness queue when `on`,
+/// otherwise by short naps.
+@derive(Copy)
+priv struct Waiter { src: std.sync.WaitSource, mode: WaitMode = .None, on: bool }
+
+/// A frame waiting to be applied under the session lock.
+priv enum Incoming {
+    Msg { m: wire.Message },
+    /// A piece message left in the receive buffer at `at..at + len`, so its block is copied
+    /// once, straight into the piece being assembled.
+    Block { at: u64, len: u64 },
+}
+
+priv fn io(e: std.sys.IoError) -> PeerError { .Io { detail: "${e.kind}" } }
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Waits up to `ms` for the socket to be readable or writable. Returns false when this
+/// connection has no readiness queue, or the queue failed; the caller naps instead.
+priv fn wait_socket(mut slot: std.sync.IoSlot, mut w: Waiter, fd: std.os.Fd, want: WaitMode, ms: u64) -> bool needs { std.sys.Poll } {
+    if !w.on { return false }
+    if w.mode != want {
+        if w.mode != .None {
+            let removed = try slot.remove(w.src)
+            let _ = removed
+            w.mode = .None
+        }
+        let interest = if want == .Readable { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+        let made = try slot.io(fd.borrow(), interest)
+        match made {
+            .Ok(src) => { w.src = src; w.mode = want }
+            .Err(_) => { w.on = false; return false }
+        }
+    }
+    let until = std.sync.wait_clock_ns() + ms * 1_000_000
+    let r: Option<Option<u32>> = try std.sync.wait_any(mut slot, [w.src], .Some(until))
+    if r.is_none() { w.on = false; return false }
+    true
+}
+
+/// Writes all of `b` to a non-blocking socket, waiting while its buffer is full.
+priv fn send_all(fd: std.os.Fd, b: [u8], mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+    if b.is_empty() { return }
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(b)
+    send_bytes(fd, tx, mut slot, mut w)?
+}
+
+/// Sends all of `tx` without copying it.
+priv fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes, mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+    let start = std.sys.Clock.now()
+    let nap: i64 = 200_000
+    loop (at: u64 = 0) {
+        if at >= tx.len() { break }
+        let r = try std.sys.Net.send_from(fd, tx, at)
+        match r {
+            .Ok(n) => { nap = 200_000; continue(at + n) }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail io(e) }
+                if std.sys.Clock.now() - start > 60_000_000_000 { fail .Protocol { detail: "send stalled" } }
+                if wait_socket(mut slot, mut w, fd, .Writable, 100) { continue(at) }
+                std.sys.Clock.sleep(std.time.Duration { ns: nap })
+                nap = std.num.min(nap * 2, 5_000_000)
+                continue(at)
+            }
+        }
+    }
+}
+
+/// Reads whatever is available into `buf`, waiting up to `ms`. Returns false if nothing came.
+/// When `stop()` returns true while waiting, fails with `.Closed`.
+priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64, mut slot: std.sync.IoSlot, mut w: Waiter, stop: () -> bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+    let start = std.sys.Clock.now()
+    let limit = ms.to_u64() * 1_000_000
+    loop (nap: i64 = 1_000_000) {
+        let r = try std.sys.Net.recv_upto(fd, mut buf, 262144)
+        match r {
+            .Ok(n) => { if n == 0 { fail .Closed } ; return true }
+            .Err(e) => { if e.kind != .WouldBlock { fail io(e) } }
+        }
+        if stop() { fail .Closed }
+        let spent = std.sys.Clock.now() - start
+        if spent >= limit { return false }
+        if wait_socket(mut slot, mut w, fd, .Readable, (limit - spent) / 1_000_000 + 1) { continue(nap) }
+        std.sys.Clock.sleep(std.time.Duration { ns: nap })
+        continue(std.num.min(nap * 2, 25_000_000))
+    }
+    false
+}
+
+/// Reads until `buf` holds `n` bytes. Used for both outgoing and incoming handshakes.
+priv fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64, ms: i64, mut slot: std.sync.IoSlot, mut w: Waiter, stop: () -> bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+    let start = now_ns()
+    while buf.len() < n {
+        if stop() { fail .Closed }
+        if now_ns() - start > ms.to_u64() * 1_000_000 { fail .Protocol { detail: "handshake timeout" } }
+        let _ = recv_some(fd, mut buf, 250, mut slot, mut w, stop)?
+    }
+}
+
+/// Takes one of the limited readiness queues for a connection, if any is left. Each costs a
+/// file descriptor, and the usual limit on those is low, so only so many connections get one;
+/// the others wait by short naps. Windows always naps: its queue is untested here.
+priv fn take_wait_slot(mut st: Session) -> bool {
+    if std.os.target() is .Windows { return false }
+    if st.wait_used >= st.wait_slots { return false }
+    st.wait_used += 1
+    true
+}
+
+/// Runs one peer connection to completion.
+pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+    let on = std.sync.Shared.with_mutex(s, { mut st => take_wait_slot(mut st) })
+    let w = Waiter { src: std.sync.WaitSource.none(), on }
+    let slot = std.sync.IoSlot.new()
+    let r = try peer_session(s, files, disk, fd, hello, incoming, pre, mut slot, mut w)
+    // the socket must leave the queue before the caller closes it
+    if w.mode != .None {
+        let removed = try slot.remove(w.src)
+        let _ = removed
+    }
+    let closed = try std.sync.IoSlot.close(move slot)
+    let _ = closed
+    if on { std.sync.Shared.with_mutex(s, { mut st => if st.wait_used > 0 { st.wait_used -= 1 } }) }
+    if r is .Err(e) { fail e }
+}
+
+priv fn peer_session(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8], mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+    let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(pre)
+    if !incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id), mut slot, mut w)? }
+    read_exact(fd, mut buf, wire.HANDSHAKE_LEN, 10000, mut slot, mut w, { => is_shutdown(s) })?
+    let hs = wire.decode_handshake(buf.view_of()) catch { _ => fail .Protocol { detail: "bad handshake" } }
+    if hs.info_hash != hello.info_hash { fail .Protocol { detail: "info hash mismatch" } }
+    if hs.peer_id == peer_id { fail .Rejected }
+    if incoming { send_all(fd, wire.encode_handshake(hello.info_hash, peer_id), mut slot, mut w)? }
+    buf.consume(wire.HANDSHAKE_LEN)
+    // greet
+    let greet = std.sync.Shared.with_mutex(s, { mut st => greet_peer(mut st, hello.tid, hello.pid, hs.supports_extensions(), hs.supports_fast_ext()) })
+    for m in greet { send_all(fd, m, mut slot, mut w)? }
+    let last_send = now_ns()
+    let last_data = now_ns()
+    // bounded upload window cache (<= UPLOAD_WINDOW bytes) to avoid read amplification
+    let cache_index: u64 = std.u64.MAX
+    let cache_offset: u64 = 0
+    let cache_len: u64 = 0
+    let cache = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(1 << 20)
+    while true {
+        let now = now_ns()
+        let out = std.sync.Shared.with_mutex(s, { mut st => tick_peer(mut st, hello.tid, hello.pid, now) })
+        if out.stop { break }
+        tx.clear()
+        for m in out.msgs { tx.push_bytes(m) }
+        let sent_up: u64 = 0
+        for u in out.uploads {
+            let idx = u.index.to_u64()
+            let b = u.begin.to_u64()
+            let ul = u.length.to_u64()
+            let hit = idx == cache_index && b >= cache_offset && b + ul <= cache_offset + cache_len
+            if !hit {
+                cache_index = std.u64.MAX
+                cache_offset = 0
+                cache_len = 0
+                let pk = out.plans.find_index({ p => p.index == idx && b >= p.offset && b + ul <= p.offset + p.len })
+                let .Some(k) = pk else {
+                    if out.fast { tx.push_bytes(wire.encode(.Reject { index: u.index, begin: u.begin, length: u.length })) }
+                    continue
+                }
+                // strict: a file that is missing or short is an error, never zeros sent to a peer
+                let r = try storage.read_parts_into(files, out.plans[k].parts, out.plans[k].len, true, mut cache)
+                if r is .Err(e) {
+                    if out.fast { tx.push_bytes(wire.encode(.Reject { index: u.index, begin: u.begin, length: u.length })) }
+                    let msg = "upload read failed: ${e.kind.message()} ${e.path}"
+                    std.sync.Shared.with_mutex(s, { mut st => st.push_log(msg) })
+                    continue
+                }
+                cache_index = out.plans[k].index
+                cache_offset = out.plans[k].offset
+                cache_len = out.plans[k].len
+            }
+            let rel_b = b - cache_offset
+            let rel_e = rel_b + ul
+            if rel_e > cache.len() { continue }
+            tx.push_u32_be(9 + u.length)
+            tx.push_byte(7)
+            tx.push_u32_be(u.index)
+            tx.push_u32_be(u.begin)
+            tx.push_bytes(cache.view_of()[rel_b..rel_e])
+            sent_up += ul
+        }
+        if tx.len() > 0 { send_bytes(fd, tx, mut slot, mut w)?; last_send = now }
+        if sent_up > 0 { std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, sent_up) }) }
+        if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive), mut slot, mut w)?; last_send = now }
+        if out.throttle_dl {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+            continue
+        }
+        let buffered = (try wire.frame_len(buf.view_of())) is .Ok(.Some(_))
+        // waiting on the queue costs nothing, so it can be short: what other threads decide
+        // for this peer (an unchoke, new pieces to announce) then goes out within 50 ms
+        let wait: i64 = if out.more_uploads { 0 } else if w.on { 50 } else { 250 }
+        let got = buffered || recv_some(fd, mut buf, wait, mut slot, mut w, { => false })?
+        if !got {
+            if now - last_data > 180_000_000_000 { fail .Protocol { detail: "idle" } }
+            continue
+        }
+        last_data = now_ns()
+        // parse all complete frames
+        let finished: Vec<Finished> = []
+        let consumed: u64 = 0
+        let err: Option<str> = .None
+        let msgs: Vec<Incoming> = []
+        loop (pos: u64 = 0) {
+            let view = buf.view_of()[pos..buf.len()]
+            let fl = try wire.frame_len(view)
+            let n = match fl {
+                .Ok(.Some(n)) => n,
+                .Ok(.None) => break,
+                .Err(_) => { err = .Some("frame too large"); break }
+            }
+            if n >= 13 && view[4] == 7 { msgs.push(.Block { at: pos + 4, len: n - 4 }) }
+            else {
+                let msg = try wire.decode(view[4..n])
+                match move msg {
+                    .Ok(m) => msgs.push(.Msg(move m)),
+                    .Err(_) => { err = .Some("bad frame"); break }
+                }
+            }
+            consumed = pos + n
+            continue(pos + n)
+        }
+        if !msgs.is_empty() {
+            let got_ns = last_data
+            std.sync.Shared.with_mutex(s, { mut st =>
+                for m in move msgs {
+                    let fin = match move m {
+                        .Msg(x) => handle_msg(mut st, hello.tid, hello.pid, move x, got_ns),
+                        .Block { at, len } => handle_block(mut st, hello.tid, hello.pid, buf.view_of()[at..at + len], got_ns),
+                    }
+                    if fin is .Some(f) { finished.push(move f) }
+                }
+            })
+        }
+        // keeps the capacity; moves only an unfinished frame at the tail
+        if consumed > 0 { buf.consume(consumed) }
+        // hashing and writing happen on the disk workers, so this connection keeps reading.
+        // A full queue blocks here, which holds the peer back instead of piling pieces up in memory.
+        for f in move finished {
+            let sent = disk.send(move f)
+            // closed: the engine is shutting down and the piece is simply not kept
+            if sent.is_err() { return }
+        }
+        // only now: pieces completed before the bad frame are already with the disk workers
+        if err is .Some(e) { fail .Protocol { detail: move e } }
+    }
+}

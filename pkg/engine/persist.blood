@@ -11,11 +11,13 @@ pub struct SessionFile {
 pub struct ResumeFile {
     pub hash: str,
     pub name: str,
+    pub custom_name: bool = false,
     pub magnet: str,
     pub save_path: str,
     pub category: str = "",
     pub tags: Vec<str> = [],
     pub paused: bool = false,
+    pub force_start: bool = false,
     pub sequential: bool = false,
     pub first_last: bool = false,
     pub file_prio: Vec<u64> = [],
@@ -36,93 +38,147 @@ pub struct ResumeFile {
     pub web_seeds: Vec<str> = [],
     pub in_temp: bool = false,
     pub temp_dir: str = "",
+    pub comment: str = "",
+    pub created_by: str = "",
+    pub creation_date: i64 = 0,
 }
 
 priv fn tdir(st: Session) -> str { std.path.join(st.state_dir, "torrents") }
 
 pub fn resume_of(t: TorrentRec) -> ResumeFile {
     let prio: Vec<u64> = []
-    for p in t.file_prio { prio.push(p.to_u64()) }
+    let have_hex = ""
+    match t.body {
+        .Ready(rt) => {
+            for p in rt.picker.file_prio { prio.push(p.to_u64()) }
+            have_hex = metainfo.hex(rt.picker.have.bits)
+        }
+        .Pending(mf) => {
+            for p in mf.file_prio { prio.push(p.to_u64()) }
+        }
+    }
     let urls: Vec<str> = []
     let tiers: Vec<u64> = []
     for tr in t.trackers { urls.push(tr.url.clone()); tiers.push(tr.tier) }
     ResumeFile {
-        hash: t.hash_hex.clone(), name: t.name.clone(), magnet: magnet_of(t), save_path: t.save_path.clone(),
-        category: t.category.clone(), tags: t.tags.clone(), paused: t.paused, sequential: t.sequential, first_last: t.first_last_first,
-        file_prio: move prio, have: metainfo.hex(t.have.bits), downloaded: t.downloaded, uploaded: t.uploaded,
+        hash: t.hash_hex.clone(), name: t.name.clone(), custom_name: t.custom_name, magnet: magnet_of(t),
+        save_path: t.save_path.clone(), category: t.category.clone(), tags: t.tags.clone(),
+        paused: t.paused, force_start: t.force_start, sequential: t.sequential, first_last: t.first_last_first,
+        file_prio: move prio, have: move have_hex, downloaded: t.downloaded, uploaded: t.uploaded,
         added_on: t.added_on, completion_on: t.completion_on, seeding_secs: t.seeding_secs, active_secs: t.active_secs,
         queue_pos: t.queue_pos, dl_limit: t.dl_limit, up_limit: t.up_limit, ratio_limit: t.ratio_limit,
         seeding_time_limit: t.seeding_time_limit, trackers: move urls, tiers: move tiers, web_seeds: t.web_seeds.clone(),
         in_temp: t.in_temp, temp_dir: t.temp_dir.clone(),
+        comment: t.comment.clone(), created_by: t.created_by.clone(), creation_date: t.creation_date,
     }
 }
 
-/// Collects (path, bytes) pairs to write for dirty torrents; clears their dirty flags.
+/// Collects (path, bytes) pairs to write for dirty state; clears dirty flags.
+/// Immutable `.info` files are queued at most once per torrent (`info_saved`), and `session.json`
+/// is skipped when idle (`!st.dirty && !all`).
 pub fn collect_saves(mut st: Session, all: bool) -> Vec<(str, Vec<u8>)> {
     let out: Vec<(str, Vec<u8>)> = []
     let dir = tdir(st)
-    let cats: Vec<CategoryView> = []
-    st.categories.for_each { k, v => cats.push(CategoryView { name: k.clone(), save_path: v.clone() }) }
-    let sf = SessionFile { settings: st.settings.clone(), categories: move cats, tags: st.tags.clone() }
-    out.push((std.path.join(st.state_dir, "session.json"), std.bytes.of_str(std.json.encode(sf))))
+    if st.dirty || all {
+        st.dirty = false
+        let cats: Vec<CategoryView> = []
+        st.categories.for_each { k, v => cats.push(CategoryView { name: k.clone(), save_path: v.clone() }) }
+        let sf = SessionFile { settings: st.settings.clone(), categories: move cats, tags: st.tags.clone() }
+        out.push((std.path.join(st.state_dir, "session.json"), std.bytes.of_str(std.json.encode(sf))))
+    }
     for t in mut st.torrents {
         if !t.dirty && !all { continue }
         t.dirty = false
         out.push((std.path.join(dir, "${t.hash_hex}.json"), std.bytes.of_str(std.json.encode(resume_of(t)))))
-        if t.meta is .Some(m) {
-            let p = std.path.join(dir, "${t.hash_hex}.info")
-            out.push((move p, m.raw.clone()))
+        if !t.info_saved {
+            if t.body is .Ready(rt) {
+                t.info_saved = true
+                out.push((std.path.join(dir, "${t.hash_hex}.info"), rt.meta.raw.clone()))
+            }
         }
     }
     move out
 }
 
 pub fn write_saves(dir: str, move items: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(std.path.join(dir, "torrents")) ?? ()
+    if items.is_empty() { return }
+    let mk = try std.sys.Fs.make_dir_all(std.path.join(dir, "torrents"))
+    let _ = mk
     for it in move items {
         let tmp = "${it.0}.tmp"
         let ok = try std.sys.Fs.write(tmp, it.1)
-        if ok.is_ok() { std.sys.Fs.rename(tmp, it.0) ?? () }
+        if ok.is_ok() {
+            let mv = try std.sys.Fs.rename(tmp, it.0)
+            let _ = mv
+        }
     }
 }
 
 pub fn forget_files(dir: str, hash: str) needs { std.sys.Fs } {
-    std.sys.Fs.remove(std.path.join(std.path.join(dir, "torrents"), "$hash.json")) ?? ()
-    std.sys.Fs.remove(std.path.join(std.path.join(dir, "torrents"), "$hash.info")) ?? ()
+    let r1 = try std.sys.Fs.remove(std.path.join(std.path.join(dir, "torrents"), "$hash.json"))
+    let r2 = try std.sys.Fs.remove(std.path.join(std.path.join(dir, "torrents"), "$hash.info"))
+    let _ = (r1, r2)
 }
 
-/// Loads settings and every saved torrent.
+/// Loads settings and every saved torrent, logging warnings on corrupt state files.
 pub fn load_session(mut st: Session) needs { std.sys.Fs } {
     let sp = std.path.join(st.state_dir, "session.json")
     if (std.sys.Fs.exists(sp) ?? false) {
-        let txt_o: Option<str> = try std.sys.Fs.read_text(sp)
-        if txt_o is .Some(txt) {
-            if (try std.json.decode<SessionFile>(txt)) is .Ok(sf) {
-                st.settings = sf.settings.clone()
-                for c in sf.categories { st.categories.insert(c.name.clone(), c.save_path.clone()) }
-                st.tags = sf.tags.clone()
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(sp)?) } catch {
+            std.sys.IoError { kind, .. } => { st.push_log("warning: could not read session.json: ${kind.message()}"); .None }
+            std.Malformed { .. } => { st.push_log("warning: invalid UTF-8 in session.json"); .None }
+        }
+        if txt_opt is .Some(txt) {
+            match try std.json.decode<SessionFile>(txt) {
+                .Ok(sf) => {
+                    st.settings = sf.settings.clone()
+                    for c in sf.categories { st.categories.insert(c.name.clone(), c.save_path.clone()) }
+                    st.tags = sf.tags.clone()
+                    st.dirty = false
+                }
+                .Err(e) => st.push_log("warning: corrupt session.json: $e"),
             }
         }
     }
     let dir = tdir(st)
-    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => move es,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { st.push_log("warning: could not list $dir: ${e.kind.message()}") }
+            return
+        }
+    }
     for e in entries {
         if !e.name.ends_with(".json") { continue }
-        let txt = std.sys.Fs.read_text(std.path.join(dir, e.name)) catch { _ => continue }
-        let r = std.json.decode<ResumeFile>(txt) catch { _ => continue }
+        let full = std.path.join(dir, e.name)
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+            std.sys.IoError { kind, .. } => { st.push_log("warning: could not read ${e.name}: ${kind.message()}"); .None }
+            std.Malformed { .. } => { st.push_log("warning: invalid UTF-8 in ${e.name}"); .None }
+        }
+        let .Some(txt) = move txt_opt else { continue }
+        let r = match try std.json.decode<ResumeFile>(txt) {
+            .Ok(rf) => move rf,
+            .Err(err) => { st.push_log("warning: corrupt resume ${e.name}: $err"); continue }
+        }
         restore(mut st, r)
     }
 }
 
 priv fn restore(mut st: Session, r: ResumeFile) needs { std.sys.Fs } {
     let p = AddParams { magnet: r.magnet.clone(), save_path: r.save_path.clone(), category: r.category.clone(), tags: r.tags.clone(), paused: .Some(r.paused), sequential: r.sequential, first_last: r.first_last, dl_limit: r.dl_limit, up_limit: r.up_limit, ratio_limit: r.ratio_limit, seeding_time_limit: r.seeding_time_limit }
-    let hash = add_torrent(mut st, move p, r.added_on) catch { _ => return }
+    let hash = match try add_torrent(mut st, move p, r.added_on) {
+        .Ok(h) => move h,
+        .Err(e) => { st.push_log("warning: could not restore ${r.hash}: $e"); return }
+    }
     let .Some(i) = st.find(hash) else { return }
-    restore_t(mut st.torrents[i], r, st.state_dir)
+    let warn = restore_t(mut st.torrents[i], r, st.state_dir)
+    if !warn.is_empty() { st.push_log(warn) }
 }
 
-priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) needs { std.sys.Fs } {
+priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) -> str needs { std.sys.Fs } {
     t.name = r.name.clone()
+    t.custom_name = r.custom_name
+    t.force_start = r.force_start
     t.downloaded = r.downloaded
     t.uploaded = r.uploaded
     t.completion_on = r.completion_on
@@ -130,26 +186,56 @@ priv fn restore_t(mut t: TorrentRec, r: ResumeFile, state_dir: str) needs { std.
     t.active_secs = r.active_secs
     t.queue_pos = r.queue_pos
     t.web_seeds = r.web_seeds.clone()
+    t.comment = r.comment.clone()
+    t.created_by = r.created_by.clone()
+    t.creation_date = r.creation_date
     t.trackers = []
     for k in 0..r.trackers.len() { t.trackers.push(TrackerRec { url: r.trackers[k].clone(), tier: r.tiers.get_cloned(k) ?? k }) }
     let prio: Vec<u8> = []
     for x in r.file_prio { prio.push(std.num.min(x, 7).to_u8()) }
-    t.file_prio = move prio
+    let body = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+    match move body {
+        .Pending(mf) => { mf.file_prio = move prio; t.body = .Pending(move mf) }
+        .Ready(rt) => { t.body = .Ready(move rt) }
+    }
     // keep the folder the files were in when saved, whatever the current setting is
     t.in_temp = r.in_temp && !r.temp_dir.is_empty()
     t.temp_dir = if t.in_temp { r.temp_dir.clone() } else { "" }
     let info_path = std.path.join(std.path.join(state_dir, "torrents"), "${r.hash}.info")
-    let raw = std.sys.Fs.read(info_path) catch { _ => return }
-    let info = metainfo.parse_info(raw) catch { _ => return }
+    let raw = match try std.sys.Fs.read(info_path) {
+        .Ok(b) => move b,
+        .Err(e) => {
+            t.dirty = false
+            if e.kind is .NotFound { return "" }
+            return "warning: could not read ${r.hash}.info: ${e.kind.message()}"
+        }
+    }
+    let info = match try metainfo.parse_info(raw) {
+        .Ok(i) => move i,
+        .Err(e) => {
+            t.dirty = false
+            return "warning: corrupt ${r.hash}.info: $e"
+        }
+    }
     attach_meta(mut t, move info)
+    t.info_saved = true
     // fast resume: trust the saved bitfield
     let bits = metainfo.unhex(r.have) ?? []
     if !bits.is_empty() {
-        t.have = wire.Bitfield.from_bytes(bits, t.piece_count())
-        t.pick_dirty = true
+        let fl = t.first_last_first
+        let cur = std.mem.replace(mut t.body, .Pending(MetaFetch {}))
+        match move cur {
+            .Ready(rt) => {
+                let bf = wire.Bitfield.from_bytes(bits, rt.picker.piece_count)
+                rt.picker.reset_have(move bf, rt.layout, fl)
+                t.body = .Ready(move rt)
+            }
+            .Pending(mf) => { t.body = .Pending(move mf) }
+        }
         t.check_requested = false
     }
-    // finished in temp before the move ran: let the manager move it now
-    if t.in_temp && t.is_finished() { t.move_pending = true }
+    // finished in temp before the move ran: let the maintenance worker move it now
+    if t.in_temp && t.is_finished() && t.move_state == .Idle { t.move_state = .Draining }
     t.dirty = false
+    ""
 }

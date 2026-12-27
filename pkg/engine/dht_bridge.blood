@@ -4,8 +4,7 @@ priv fn due_lookup(mut st: Session, now: u64) -> Option<(u64, Vec<u8>)> {
     if !st.settings.dht { return .None }
     for t in mut st.torrents {
         if !t.is_active() || t.dht_next_ns > now { continue }
-        let private = if t.meta is .Some(m) { m.private } else { false }
-        if private { continue }
+        if t.is_private() { continue }
         t.dht_next_ns = now + 60_000_000_000
         return .Some((t.id, t.info_hash.clone()))
     }
@@ -14,14 +13,9 @@ priv fn due_lookup(mut st: Session, now: u64) -> Option<(u64, Vec<u8>)> {
 
 /// Hands newly found peers to their torrent. `done` closes the lookup: the next one is
 /// scheduled by how many peers it found in all (`total`).
-priv fn deliver(mut st: Session, tid: u64, peers: Vec<std.sys.SocketAddr>, done: bool, total: u64, now: u64) {
+priv fn deliver(mut st: Session, tid: u64, peers: [std.sys.SocketAddr], done: bool, total: u64, now: u64) {
     let .Some(ti) = st.find_id(tid) else { return }
-    for a in peers {
-        if !st.torrents[ti].known.contains(a) {
-            st.torrents[ti].known.insert(a)
-            st.torrents[ti].candidates.push(a)
-        }
-    }
+    for a in peers { st.torrents[ti].add_candidate(a) }
     if !done { return }
     // an empty answer usually means a thin routing table: retry soon
     let wait: u64 = if total == 0 { 20 } else if st.torrents[ti].candidates.len() + st.torrents[ti].peers.len() < 40 { 60 } else { 900 }
@@ -45,7 +39,8 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
             return
         }
     }
-    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = nb
     let last_boot: u64 = 0
     let started = std.sys.Clock.now()
     let searches: Vec<dht.Search> = []
@@ -71,7 +66,12 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
         let found: Vec<(u64, Vec<std.sys.SocketAddr>, bool, u64)> = []
         for sr in mut searches {
             if sr.fresh.is_empty() && !sr.done { continue }
-            if sr.done { for q in sr.announces(mut d, cfg.0) { let _ = try std.sys.Net.send_to(fd, q.0, q.1) } }
+            if sr.done {
+                for q in sr.announces(mut d, cfg.0) {
+                    let sent = try std.sys.Net.send_to(fd, q.0, q.1)
+                    let _ = sent
+                }
+            }
             found.push((sr.tag, std.mem.take(mut sr.fresh), sr.done, sr.peers.len()))
         }
         searches.retain { sr => !sr.done }
@@ -79,7 +79,7 @@ pub fn dht_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { std.
         let at = std.sys.Clock.now()
         std.sync.Shared.with_mutex(s, { mut st =>
             st.dht_nodes = n
-            for f in found { deliver(mut st, f.0, f.1.clone(), f.2, f.3, at) }
+            for f in found { deliver(mut st, f.0, f.1, f.2, f.3, at) }
         })
     }
     std.sys.Net.close_quiet(move fd)
