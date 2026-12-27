@@ -1,0 +1,154 @@
+namespace plasmin
+
+/// How many past answers are kept for clients to be compared against.
+pub const SNAPS_KEPT: u64 = 8
+/// A snapshot this young is reused instead of asking the engine again.
+pub const SNAP_MAX_AGE_NS: u64 = 400_000_000
+
+/// What the web UI shows, as JSON text, at one moment.
+pub struct Snap {
+    pub rid: u64,
+    /// info hash -> the torrent's JSON object
+    pub torrents: Map<str, str>,
+    /// category name -> its JSON object
+    pub categories: Map<str, str>,
+    pub tags: Vec<str>,
+    /// the `server_state` JSON object
+    pub server: str,
+}
+
+/// Snapshots behind `sync/maindata`. They are built outside the engine's lock, and a client
+/// that says which one it saw last (`rid`) is sent only what has changed since.
+pub struct WebSync {
+    pub next_rid: u64 = 1,
+    /// oldest first; the last one is current
+    pub snaps: Vec<Snap> = [],
+    pub built_ns: u64 = 0,
+    /// set when a request changed something, so the next poll shows it at once
+    pub stale: bool = true,
+}
+
+pub fn WebSync.fresh(w: WebSync, now: u64) -> bool {
+    !w.stale && !w.snaps.is_empty() && now >= w.built_ns && now - w.built_ns < SNAP_MAX_AGE_NS
+}
+
+priv fn same_map(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys() {
+        let x = a.lookup(k)
+        let y = b.lookup(k)
+        if x != y { return false }
+    }
+    true
+}
+
+priv fn same(a: Snap, b: Snap) -> bool {
+    a.server == b.server && a.tags == b.tags && same_map(a.categories, b.categories) && same_map(a.torrents, b.torrents)
+}
+
+/// Makes `cur` the current snapshot. Nothing new is stored, and `rid` does not move, when it
+/// says the same as the one before.
+pub fn WebSync.keep(mut w: WebSync, move cur: Snap, now: u64) {
+    w.built_ns = now
+    w.stale = false
+    let n = w.snaps.len()
+    if n > 0 { if same(w.snaps[n - 1], cur) { return } }
+    let next = move cur
+    next.rid = w.next_rid
+    w.next_rid += 1
+    w.snaps.push(move next)
+    if w.snaps.len() > SNAPS_KEPT { let _ = try w.snaps.remove(0) }
+}
+
+priv fn fields_of(src: [u8]) -> Vec<(str, str)> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(src)
+    loop {
+        let next = c.next_field()?
+        let .Some(f) = next else { break }
+        out.push((f.key_str()?, std.bytes.to_str(f.value.raw()?)?))
+    }
+    move out
+}
+
+/// The members of JSON object `new` whose values differ from those in `old`, as the inside
+/// of an object: `"a":1,"b":"x"`. Empty when nothing differs; `.None` when `new` cannot be
+/// read as an object, in which case the caller sends it whole.
+pub fn changed_fields(old: str, new: str) -> Option<str> {
+    if old == new { return .Some("") }
+    let was: Option<Vec<(str, str)>> = try fields_of(std.bytes.of_str(old))
+    let now: Option<Vec<(str, str)>> = try fields_of(std.bytes.of_str(new))
+    let .Some(nf) = now else { return .None }
+    let before: Map<str, str> = Map.new()
+    if was is .Some(wf) { for f in wf { before.insert(f.0.clone(), f.1.clone()) } }
+    let parts: Vec<str> = []
+    for f in nf {
+        let unchanged = if before.lookup(f.0) is .Some(v) { v == f.1 } else { false }
+        if !unchanged { parts.push("${std.json.encode(f.0)}:${f.1}") }
+    }
+    .Some(std.text.join(parts, ","))
+}
+
+priv fn object_of(m: Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    for k in m.keys() { if m.lookup(k) is .Some(v) { parts.push("${std.json.encode(k)}:$v") } }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn full(s: Snap) -> str {
+    "{\"rid\":${s.rid},\"full_update\":true,\"torrents\":${object_of(s.torrents)},\"categories\":${object_of(s.categories)},\"tags\":${std.json.encode(s.tags)},\"server_state\":${s.server}}"
+}
+
+/// (changed or new entries as object members, names that are gone)
+priv fn map_delta(base: Map<str, str>, cur: Map<str, str>, by_field: bool) -> (Vec<str>, Vec<str>) {
+    let changed: Vec<str> = []
+    for k in cur.keys() {
+        let .Some(v) = cur.lookup(k) else { continue }
+        match base.lookup(k) {
+            .None => changed.push("${std.json.encode(k)}:$v"),
+            .Some(o) => {
+                if o == v { continue }
+                let d: Option<str> = if by_field { changed_fields(o, v) } else { Option.None }
+                match d {
+                    .Some(inner) => { if !inner.is_empty() { changed.push("${std.json.encode(k)}:{$inner}") } }
+                    .None => changed.push("${std.json.encode(k)}:$v"),
+                }
+            }
+        }
+    }
+    let gone: Vec<str> = []
+    for k in base.keys() { if cur.lookup(k).is_none() { gone.push(k.clone()) } }
+    (move changed, move gone)
+}
+
+priv fn delta(base: Snap, cur: Snap) -> str {
+    let parts: Vec<str> = ["\"rid\":${cur.rid}", "\"full_update\":false"]
+    let t = map_delta(base.torrents, cur.torrents, true)
+    if !t.0.is_empty() { parts.push("\"torrents\":{${std.text.join(t.0, ",")}}") }
+    if !t.1.is_empty() { parts.push("\"torrents_removed\":${std.json.encode(t.1)}") }
+    let c = map_delta(base.categories, cur.categories, false)
+    if !c.0.is_empty() { parts.push("\"categories\":{${std.text.join(c.0, ",")}}") }
+    if !c.1.is_empty() { parts.push("\"categories_removed\":${std.json.encode(c.1)}") }
+    let added: Vec<str> = []
+    for x in cur.tags { if !base.tags.contains(x) { added.push(x.clone()) } }
+    let dropped: Vec<str> = []
+    for x in base.tags { if !cur.tags.contains(x) { dropped.push(x.clone()) } }
+    if !added.is_empty() { parts.push("\"tags\":${std.json.encode(added)}") }
+    if !dropped.is_empty() { parts.push("\"tags_removed\":${std.json.encode(dropped)}") }
+    match changed_fields(base.server, cur.server) {
+        .Some(inner) => { if !inner.is_empty() { parts.push("\"server_state\":{$inner}") } }
+        .None => parts.push("\"server_state\":${cur.server}"),
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The `sync/maindata` answer for a client that last saw `client_rid` (0 = nothing yet).
+/// Everything is sent when that snapshot is no longer kept.
+pub fn WebSync.answer(w: WebSync, client_rid: u64) -> str {
+    let n = w.snaps.len()
+    if n == 0 { return "{\"rid\":0,\"full_update\":true,\"torrents\":{},\"categories\":{},\"tags\":[],\"server_state\":{}}" }
+    let cur = w.snaps[n - 1]
+    if client_rid == 0 { return full(cur) }
+    let .Some(bi) = w.snaps.find_index({ s => s.rid == client_rid }) else { return full(cur) }
+    delta(w.snaps[bi], cur)
+}

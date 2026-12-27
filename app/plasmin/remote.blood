@@ -31,7 +31,8 @@ pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, st
     std.sys.Stdio.eprintln("web UI: http://${if web_addr == "0.0.0.0" { "localhost" } else { web_addr }}:$web_port/")
     let s = std.sync.Shared.new_mutex(move st)
     let failed = ""
-    provide { PlasminWeb(s) } {
+    let w = std.sync.Shared.new_mutex(WebSync {})
+    provide { PlasminWeb(s, w) } {
         scope {
             let eng = fork {
                 let r = try engine.run(s, engine.RunOptions {})
@@ -51,6 +52,7 @@ pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, st
             if er is .Err(e) { failed = "engine: ${e.kind}" }
         }
     }
+    std.sync.Shared.release_mutex(move w)
     std.sync.Shared.release_mutex(move s)
     if !failed.is_empty() { fail .Usage { msg: move failed } }
 }

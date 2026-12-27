@@ -41,3 +41,49 @@ test "only reads are allowed over GET" {
     assert !read_only("app/setPreferences")
     assert !read_only("auth/login")
 }
+
+priv fn snap(ts: [(str, str)], tags: [str], server: str) -> Snap {
+    let m: Map<str, str> = Map.new()
+    for t in ts { m.insert(t.0.clone(), t.1.clone()) }
+    Snap { rid: 0, torrents: move m, categories: Map.new(), tags: tags.to_vec(), server: server.clone() }
+}
+
+test "changed_fields names only what differs" {
+    assert changed_fields("{\"a\":1,\"b\":\"x\"}", "{\"a\":1,\"b\":\"x\"}") == .Some("")
+    assert changed_fields("{\"a\":1,\"b\":\"x\"}", "{\"a\":2,\"b\":\"x\"}") == .Some("\"a\":2")
+    assert changed_fields("{\"a\":1}", "{\"a\":1,\"c\":[1,{\"d\":\"},\"}]}") == .Some("\"c\":[1,{\"d\":\"},\"}]")
+    assert changed_fields("{\"a\":1}", "not json") == .None
+}
+
+test "maindata sends everything first, then only changes" {
+    let w = WebSync {}
+    assert !w.fresh(10)
+    w.keep(snap([("aa", "{\"name\":\"one\",\"dlspeed\":0}"), ("bb", "{\"name\":\"two\",\"dlspeed\":5}")], ["x"], "{\"dl\":1,\"up\":2}"), 100)
+    assert w.fresh(200)
+    assert !w.fresh(100 + SNAP_MAX_AGE_NS)
+    let first = w.answer(0)
+    assert first.contains("\"rid\":1") && first.contains("\"full_update\":true")
+    assert first.contains("\"aa\":{\"name\":\"one\",\"dlspeed\":0}") && first.contains("\"tags\":[\"x\"]")
+    // nothing changed: the same rid, and a client that has it gets an empty answer
+    w.keep(snap([("aa", "{\"name\":\"one\",\"dlspeed\":0}"), ("bb", "{\"name\":\"two\",\"dlspeed\":5}")], ["x"], "{\"dl\":1,\"up\":2}"), 300)
+    assert w.snaps.len() == 1
+    assert w.answer(1) == "{\"rid\":1,\"full_update\":false}"
+    // one field of one torrent, one torrent gone, one new, a tag swapped, one server field
+    w.keep(snap([("aa", "{\"name\":\"one\",\"dlspeed\":9}"), ("cc", "{\"name\":\"three\"}")], ["y"], "{\"dl\":7,\"up\":2}"), 400)
+    let d = w.answer(1)
+    assert d.contains("\"rid\":2") && d.contains("\"full_update\":false")
+    assert d.contains("\"aa\":{\"dlspeed\":9}")
+    assert d.contains("\"cc\":{\"name\":\"three\"}")
+    assert !d.contains("\"name\":\"one\"")
+    assert d.contains("\"torrents_removed\":[\"bb\"]")
+    assert d.contains("\"tags\":[\"y\"]") && d.contains("\"tags_removed\":[\"x\"]")
+    assert d.contains("\"server_state\":{\"dl\":7}")
+    // an rid we never gave out, or one that is no longer kept, gets everything
+    assert w.answer(77).contains("\"full_update\":true")
+    for i in 0..SNAPS_KEPT { w.keep(snap([("aa", "{\"n\":$i}")], [], "{}"), 500 + i) }
+    assert w.snaps.len() == SNAPS_KEPT
+    assert w.answer(2).contains("\"full_update\":true")
+    // a change made through the API makes the snapshot stale at once
+    w.stale = true
+    assert !w.fresh(501)
+}
