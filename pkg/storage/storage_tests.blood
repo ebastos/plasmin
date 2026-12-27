@@ -55,19 +55,37 @@ test "write read verify" {
     }
 }
 
-test "first_file and piece_priority without allocation" {
-    let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
-    let info = two_file_info(data)?
+test "first_file and parts skip padding files" {
+    let data = std.bytes.of_str("abcdefg")
+    // files: a (3), pad (1), b (3); piece length 4
+    let pieces = std.bytes.Bytes.new()
+    pieces.push_bytes(std.crypto.sha1(data.view_of()[0..4]))
+    pieces.push_bytes(std.crypto.sha1(data.view_of()[4..7]))
+    let files: bencode.Value = .List([
+        .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("a")]))]),
+        .Dict([
+            bencode.entry("attr", bencode.str_value("p")),
+            bencode.entry("length", .Int(1)),
+            bencode.entry("path", .List([bencode.str_value(".pad"), bencode.str_value("1")])),
+        ]),
+        .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("b")]))]),
+    ])
+    let info_val: bencode.Value = .Dict([
+        bencode.entry("files", move files),
+        bencode.entry("name", bencode.str_value("t")),
+        bencode.entry("piece length", .Int(4)),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ])
+    let info = metainfo.parse_info(bencode.encode(info_val))?
     let l = Layout.new(info, "/tmp/x")
     assert l.first_file(0) == 0
     assert l.first_file(3) == 1
-    assert l.first_file(7) == 1
-    l.priority[1] = 0
-    assert l.piece_wanted(0)
-    assert !l.piece_wanted(1)
-    l.priority[0] = 0
-    l.priority[1] = 6
-    assert l.piece_priority(0) == 6
+    assert l.first_file(4) == 2
+    assert l.first_file(6) == 2
+    let p = l.parts(0, 7)
+    assert p.len() == 2
+    assert p[0].path == "/tmp/x/t/a" && p[0].buf_offset == 0 && p[0].len == 3
+    assert p[1].path == "/tmp/x/t/b" && p[1].buf_offset == 4 && p[1].len == 3
 }
 
 test "writes refuse a symlink in place of a file, reads follow it" {
@@ -195,5 +213,177 @@ test "move_to puts every file back when one cannot be moved" {
         assert l.root == to
         assert l.read(files, 0, 8)? == data
         assert !(std.sys.Fs.exists(before[0])?)
+    }
+}
+
+priv fn three_file_info(data: [u8]) -> metainfo.Info fails { metainfo.Error } {
+    // files: a (3), b (2), sub/c (3); piece length 4
+    let pieces = std.bytes.Bytes.new()
+    pieces.push_bytes(std.crypto.sha1(data[0..4]))
+    pieces.push_bytes(std.crypto.sha1(data[4..8]))
+    let files: bencode.Value = .List([
+        .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("a")]))]),
+        .Dict([bencode.entry("length", .Int(2)), bencode.entry("path", .List([bencode.str_value("b")]))]),
+        .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("sub"), bencode.str_value("c")]))]),
+    ])
+    let info: bencode.Value = .Dict([
+        bencode.entry("files", move files),
+        bencode.entry("name", bencode.str_value("t")),
+        bencode.entry("piece length", .Int(4)),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ])
+    metainfo.parse_info(bencode.encode(info))?
+}
+
+test "move_to rollback ignores pre-existing destination files for missing sources" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let data = std.bytes.of_str("abcdefgh")
+        let info = three_file_info(data)?
+        let from = std.path.join(dir.path(), "from")
+        let to = std.path.join(dir.path(), "to")
+        let l = Layout.new(info, from)
+        // only b and sub/c exist at `from`; a is missing
+        std.sys.Fs.make_dir_all(std.path.join(from, "t/sub"))?
+        std.sys.Fs.write(l.paths[1], std.bytes.of_str("de"))?
+        std.sys.Fs.write(l.paths[2], std.bytes.of_str("fgh"))?
+        // an unrelated file already lives at to/t/a, and to/t/sub blocks sub/c
+        let keep = std.path.join(to, "t/a")
+        std.sys.Fs.make_dir_all(std.path.join(to, "t"))?
+        std.sys.Fs.write(keep, std.bytes.of_str("UNRELATED"))?
+        std.sys.Fs.write(std.path.join(to, "t/sub"), std.bytes.of_str("blocker"))?
+        let before = l.paths.clone()
+        let r = try l.move_to(to)
+        assert r.is_err()
+        assert l.root == from && l.paths == before
+        // pre-existing file at to/t/a must stay untouched, and from/t/a must stay absent
+        assert std.sys.Fs.read(keep)? == std.bytes.of_str("UNRELATED")
+        assert !(std.sys.Fs.exists(l.paths[0])?)
+        // file b was moved and then rolled back; sub/c never moved
+        assert std.sys.Fs.read(l.paths[1])? == std.bytes.of_str("de")
+        assert !(std.sys.Fs.exists(std.path.join(to, "t/b"))?)
+        assert std.sys.Fs.read(l.paths[2])? == std.bytes.of_str("fgh")
+    }
+}
+
+priv layer CrossFsRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EXDEV, from)
+    }
+    ..
+}
+
+priv layer FailWriteAt: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_fd: std.os.Fd, _at: u64, _data: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+test "copy_file and cross-fs move_to handle incomplete and empty files and clean partial dst" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        // shorter-than-declared file copied directly
+        let short_src = std.path.join(dir.path(), "short.src")
+        let short_dst = std.path.join(dir.path(), "short.dst")
+        std.sys.Fs.write(short_src, std.bytes.of_str("hi"))?
+        // pre-populate longer dst to verify truncation to actual copied bytes
+        std.sys.Fs.write(short_dst, std.bytes.of_str("0123456789"))?
+        copy_file(short_src, short_dst, 100)?
+        assert std.sys.Fs.read(short_dst)? == std.bytes.of_str("hi")
+        // 0-byte file with len == 0 and len > 0
+        let empty_src = std.path.join(dir.path(), "empty.src")
+        let empty_dst0 = std.path.join(dir.path(), "empty0.dst")
+        let empty_dst1 = std.path.join(dir.path(), "empty1.dst")
+        std.sys.Fs.write(empty_src, [])?
+        copy_file(empty_src, empty_dst0, 0)?
+        copy_file(empty_src, empty_dst1, 50)?
+        assert std.sys.Fs.read(empty_dst0)?.is_empty()
+        assert std.sys.Fs.read(empty_dst1)?.is_empty()
+        // copy_file removes partial dst on write error
+        let partial_dst = std.path.join(dir.path(), "partial.dst")
+        let fail_r = provide { std.sys.Fs = FailWriteAt } {
+            try copy_file(short_src, partial_dst, 100)
+        }
+        assert fail_r.is_err()
+        assert !(std.sys.Fs.exists(partial_dst)?)
+        // move_to across filesystems (rename fails with EXDEV) moves incomplete shorter file
+        let data = std.bytes.of_str("abcdefgh")
+        let info = two_file_info(data)?
+        let from = std.path.join(dir.path(), "from")
+        let to = std.path.join(dir.path(), "to")
+        let l = Layout.new(info, from)
+        std.sys.Fs.make_dir_all(std.path.join(from, "t/sub"))?
+        // a is declared 3 bytes, write only 1 byte; b is declared 5 bytes, write 0 bytes
+        std.sys.Fs.write(l.paths[0], std.bytes.of_str("a"))?
+        std.sys.Fs.write(l.paths[1], [])?
+        let old0 = l.paths[0].clone()
+        let old1 = l.paths[1].clone()
+        provide { std.sys.Fs = CrossFsRename } {
+            l.move_to(to)?
+        }
+        assert l.root == to
+        assert std.sys.Fs.read(l.paths[0])? == std.bytes.of_str("a")
+        assert std.sys.Fs.read(l.paths[1])?.is_empty()
+        assert !(std.sys.Fs.exists(old0)?)
+        assert !(std.sys.Fs.exists(old1)?)
+    }
+}
+
+test "move_to ignores padding files on move and rollback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let data = std.bytes.of_str("abcdefg")
+        let pieces = std.bytes.Bytes.new()
+        pieces.push_bytes(std.crypto.sha1(data.view_of()[0..4]))
+        pieces.push_bytes(std.crypto.sha1(data.view_of()[4..7]))
+        let files: bencode.Value = .List([
+            .Dict([
+                bencode.entry("attr", bencode.str_value("p")),
+                bencode.entry("length", .Int(1)),
+                bencode.entry("path", .List([bencode.str_value(".pad"), bencode.str_value("1")])),
+            ]),
+            .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("a")]))]),
+            .Dict([bencode.entry("length", .Int(3)), bencode.entry("path", .List([bencode.str_value("sub"), bencode.str_value("b")]))]),
+        ])
+        let info_val: bencode.Value = .Dict([
+            bencode.entry("files", move files),
+            bencode.entry("name", bencode.str_value("t")),
+            bencode.entry("piece length", .Int(4)),
+            bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+        ])
+        let info = metainfo.parse_info(bencode.encode(info_val))?
+        let from = std.path.join(dir.path(), "from")
+        let to = std.path.join(dir.path(), "to")
+        let l = Layout.new(info, from)
+        // put a stray file at the padding path in `from`, a real file at `a`, and another at `sub/b`
+        std.sys.Fs.make_dir_all(std.path.join(from, "t/.pad"))?
+        std.sys.Fs.make_dir_all(std.path.join(from, "t/sub"))?
+        std.sys.Fs.write(l.paths[0], std.bytes.of_str("PAD_SRC"))?
+        std.sys.Fs.write(l.paths[1], std.bytes.of_str("abc"))?
+        std.sys.Fs.write(l.paths[2], std.bytes.of_str("efg"))?
+        // pre-existing file at padding path in `to`, and block `sub/b` to trigger rollback
+        let dst_pad = std.path.join(to, "t/.pad/1")
+        std.sys.Fs.make_dir_all(std.path.join(to, "t/.pad"))?
+        std.sys.Fs.write(dst_pad, std.bytes.of_str("PAD_DST"))?
+        std.sys.Fs.write(std.path.join(to, "t/sub"), std.bytes.of_str("blocker"))?
+        let r = try l.move_to(to)
+        assert r.is_err()
+        assert std.sys.Fs.read(l.paths[0])? == std.bytes.of_str("PAD_SRC")
+        assert std.sys.Fs.read(dst_pad)? == std.bytes.of_str("PAD_DST")
+        assert std.sys.Fs.read(l.paths[1])? == std.bytes.of_str("abc")
+        assert !(std.sys.Fs.exists(std.path.join(to, "t/a"))?)
+        // remove blocker and succeed: padding file must still not be moved
+        std.sys.Fs.remove(std.path.join(to, "t/sub"))?
+        let src_pad = l.paths[0].clone()
+        l.move_to(to)?
+        assert l.root == to
+        assert std.sys.Fs.read(src_pad)? == std.bytes.of_str("PAD_SRC")
+        assert std.sys.Fs.read(dst_pad)? == std.bytes.of_str("PAD_DST")
+        assert std.sys.Fs.read(l.paths[1])? == std.bytes.of_str("abc")
+        assert std.sys.Fs.read(l.paths[2])? == std.bytes.of_str("efg")
     }
 }

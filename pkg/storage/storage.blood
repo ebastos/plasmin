@@ -11,15 +11,13 @@ pub struct Layout {
     pub lengths: Vec<u64>,
     pub offsets: Vec<u64>,
     pub pads: Vec<bool>,
-    /// Per-file priority: 0 = skip, 1 = normal, 6 = high, 7 = maximum (qBittorrent scale).
-    pub priority: Vec<u8>,
     pub total: u64,
     pub piece_length: u64,
 }
 
 pub fn Layout.new(info: metainfo.Info, save_dir: str) -> Layout {
     let single = info.files.len() == 1 && info.files[0].path.len() == 1 && info.files[0].path[0] == info.name
-    let l = Layout { root: save_dir.clone(), paths: [], lengths: [], offsets: [], pads: [], priority: [], total: info.total_length, piece_length: info.piece_length }
+    let l = Layout { root: save_dir.clone(), paths: [], lengths: [], offsets: [], pads: [], total: info.total_length, piece_length: info.piece_length }
     for f in info.files {
         let p = if single { std.path.join(save_dir, info.name) } else {
             let acc = std.path.join(save_dir, info.name)
@@ -30,7 +28,6 @@ pub fn Layout.new(info: metainfo.Info, save_dir: str) -> Layout {
         l.lengths.push(f.length)
         l.offsets.push(f.offset)
         l.pads.push(f.pad)
-        l.priority.push(if f.pad { 0 } else { 1 })
     }
     move l
 }
@@ -68,24 +65,6 @@ pub fn Layout.piece_offset(l: Layout, index: u64) -> u64 { index * l.piece_lengt
 
 pub fn Layout.piece_len(l: Layout, index: u64) -> u64 {
     std.num.min(l.piece_length, l.total - index * l.piece_length)
-}
-
-/// Whether any byte of the piece belongs to a wanted file.
-pub fn Layout.piece_wanted(l: Layout, index: u64) -> bool { l.piece_priority(index) > 0 }
-
-/// Highest priority among the files a piece touches.
-pub fn Layout.piece_priority(l: Layout, index: u64) -> u8 {
-    // no allocation: walk the files overlapping the piece directly
-    let p: u8 = 0
-    let start = l.piece_offset(index)
-    let end = start + l.piece_len(index)
-    for i in l.first_file(start)..l.paths.len() {
-        let fs = l.offsets[i]
-        if fs >= end { break }
-        if l.lengths[i] == 0 || fs + l.lengths[i] <= start { continue }
-        if l.priority[i] > p { p = l.priority[i] }
-    }
-    p
 }
 
 /// One contiguous run of torrent bytes inside one file, with everything needed to read or
@@ -354,53 +333,57 @@ priv fn move_file(src: str, dst: str, len: u64) needs { std.sys.Fs } fails { std
     if (try std.path.parent(dst)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
     let r = try std.sys.Fs.rename(src, dst)
     if r.is_ok() { return }
-    let copied = try copy_file(src, dst, len)
-    if copied is .Err(e) {
-        // never leave half a copy behind as if it were the file
-        std.sys.Fs.remove(dst) ?? ()
-        fail e
-    }
+    copy_file(src, dst, len)?
     std.sys.Fs.remove(src) ?? ()
 }
 
 /// Moves the files to a new save directory. All or nothing: if one file cannot be moved,
 /// those already moved are put back and the layout is left as it was.
 pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let moved: Vec<(u64, str)> = []
+    let new_paths: Vec<str> = Vec.with_capacity(l.paths.len())
+    let relocated: Vec<u64> = []
     let failure: Option<std.sys.IoError> = .None
     for i in 0..l.paths.len() {
         let dst = std.path.join(new_root, std.path.relative(l.root, l.paths[i]))
-        let there: Option<bool> = try std.sys.Fs.exists(l.paths[i])
-        if (there ?? false) && dst != l.paths[i] {
-            let r = try move_file(l.paths[i], dst, l.lengths[i])
-            if r is .Err(e) { failure = .Some(e.with_path(l.paths[i])); break }
+        if !l.pads[i] {
+            let there: Option<bool> = try std.sys.Fs.exists(l.paths[i])
+            if (there ?? false) && dst != l.paths[i] {
+                let r = try move_file(l.paths[i], dst, l.lengths[i])
+                if r is .Err(e) { failure = .Some(e.with_path(l.paths[i])); break }
+                relocated.push(i)
+            }
         }
-        moved.push((i, move dst))
+        new_paths.push(move dst)
     }
     if failure is .Some(e) {
-        for m in moved {
-            let back = try move_file(m.1, l.paths[m.0], l.lengths[m.0])
+        for i in relocated {
+            let back = try move_file(new_paths[i], l.paths[i], l.lengths[i])
             let _ = back
         }
         fail e
     }
-    for m in move moved { l.paths[m.0] = move m.1 }
+    l.paths = move new_paths
     l.root = new_root.clone()
 }
 
-/// Copies `len` bytes from `src` to `dst` in 4 MiB chunks.
+/// Copies up to `len` bytes from `src` to `dst` in 4 MiB chunks, stopping at EOF.
+/// Removes any partial `dst` if copying fails after opening `dst`.
 pub fn copy_file(src: str, dst: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fi = std.sys.Fs.open(src, .Read)?
     defer std.sys.Fs.close_quiet(move fi)
     let fo = std.sys.Fs.open(dst, .ReadWriteCreateNoFollow)?
+    errdefer { std.sys.Fs.remove(dst) ?? () }
     defer std.sys.Fs.close_quiet(move fo)
-    let buf = std.bytes.Bytes.with_capacity(std.num.min(len, 4194304))
+    let chunk: u64 = 4194304
+    let on_disk = if (try std.sys.Fs.stat(src)) is .Ok(st) { st.len } else { len }
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(std.num.min(len, on_disk), chunk))
     let at: u64 = 0
     while at < len {
         buf.clear()
-        let n = std.sys.Fs.read_at(fi, at, std.num.min(len - at, 4194304), mut buf)?
-        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: src.clone() } }
+        let n = std.sys.Fs.read_at(fi, at, std.num.min(len - at, chunk), mut buf)?
+        if n == 0 { break }
         write_all(fo, at, buf.view_of())?
         at += n
     }
+    std.sys.Fs.truncate(fo, at)?
 }
