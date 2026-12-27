@@ -261,6 +261,7 @@ pub fn encode_torrent_with_raw_info(raw_info: [u8], tiers: [Vec<str>]) -> Vec<u8
     b.push_byte('d')
     // canonical key order: "announce" < "announce-list" < "info"
     let first = ""
+    let first_tier_len: u64 = 0
     let non_empty: Vec<bencode.Value> = []
     for tier in tiers {
         let urls: Vec<bencode.Value> = []
@@ -268,13 +269,16 @@ pub fn encode_torrent_with_raw_info(raw_info: [u8], tiers: [Vec<str>]) -> Vec<u8
             if first.is_empty() { first = u.clone() }
             urls.push(bencode.str_value(u))
         }
-        if !urls.is_empty() { non_empty.push(.List(move urls)) }
+        if !urls.is_empty() {
+            if non_empty.is_empty() { first_tier_len = urls.len() }
+            non_empty.push(.List(move urls))
+        }
     }
     if !first.is_empty() {
         bencode.encode_into(bencode.str_value("announce"), mut b)
         bencode.encode_into(bencode.str_value(first), mut b)
     }
-    if non_empty.len() > 1 || (non_empty.len() == 1 && tiers[0].len() > 1) {
+    if non_empty.len() > 1 || (non_empty.len() == 1 && first_tier_len > 1) {
         bencode.encode_into(bencode.str_value("announce-list"), mut b)
         bencode.encode_into(.List(move non_empty), mut b)
     }

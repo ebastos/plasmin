@@ -173,3 +173,32 @@ test "windows naming rules apply only on windows" {
     assert !check_rejected(info_of("t", 16384, [(["console.txt"], 10), (["com10"], 10), (["nulls"], 10)]), win)
     assert check_rejected(info_of("AUX", 16384, [(["x"], 10)]), win)
 }
+
+test "encode_torrent_with_raw_info preserves trackers after empty leading tiers" {
+    let raw = info_of("t", 16384, [(["x"], 10)])
+    let expected_hash = std.crypto.sha1(raw).to_vec()
+
+    let leading_empty: Vec<Vec<str>> = [[], [], ["http://t1.example/announce", "http://t2.example/announce"]]
+    let p1 = parse_torrent(encode_torrent_with_raw_info(raw, leading_empty))?
+    assert p1.info.info_hash == expected_hash
+    assert p1.info.raw == raw
+    assert p1.trackers == [["http://t1.example/announce", "http://t2.example/announce"]]
+
+    let single_after_empty: Vec<Vec<str>> = [[], ["http://t1.example/announce"]]
+    let p2 = parse_torrent(encode_torrent_with_raw_info(raw, single_after_empty))?
+    assert p2.trackers == [["http://t1.example/announce"]]
+
+    let multi_after_empty: Vec<Vec<str>> = [[], ["http://t1.example/announce"], ["http://t2.example/announce"]]
+    let p3 = parse_torrent(encode_torrent_with_raw_info(raw, multi_after_empty))?
+    assert p3.trackers == [["http://t1.example/announce"], ["http://t2.example/announce"]]
+
+    let no_leading_empty: Vec<Vec<str>> = [["http://t1.example/announce", "http://t2.example/announce"]]
+    let p4 = parse_torrent(encode_torrent_with_raw_info(raw, no_leading_empty))?
+    assert p4.trackers == [["http://t1.example/announce", "http://t2.example/announce"]]
+
+    let all_empty: Vec<Vec<str>> = [[], []]
+    let p5 = parse_torrent(encode_torrent_with_raw_info(raw, all_empty))?
+    assert p5.info.info_hash == expected_hash
+    assert p5.info.raw == raw
+    assert p5.trackers.is_empty()
+}
