@@ -154,7 +154,10 @@ priv fn finish_announce_t(mut t: TorrentRec, k: u64, now: u64, event: tracker.Ev
             t.trackers[k].seeds = r.seeders
             t.trackers[k].leechers = r.leechers
             t.trackers[k].peers = r.peers.len()
-            t.trackers[k].next_ns = now + r.interval * 1_000_000_000
+            // re-announce sooner while the swarm looks thin
+            let thin = t.peers.len() + t.candidates.len() < 30 && t.left_bytes() > 0
+            let secs = if thin { std.num.clamp(r.interval, 30, 120) } else { r.interval }
+            t.trackers[k].next_ns = now + secs * 1_000_000_000
             if event == .Started { t.trackers[k].started_sent = true }
             if event == .Stopped { t.trackers[k].started_sent = false; t.trackers[k].next_ns = std.u64.MAX }
             for a in r.peers { if !t.known.contains(a) { t.known.insert(a); t.candidates.push(a) } }

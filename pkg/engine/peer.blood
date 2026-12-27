@@ -45,14 +45,15 @@ priv fn send_all(fd: std.os.Fd, b: [u8]) needs { std.sys.Net, std.sys.Clock } fa
 /// Reads whatever is available into `buf`, waiting up to `ms`. Returns false if nothing came.
 priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     let start = std.sys.Clock.now()
-    while true {
+    loop (nap: i64 = 1_000_000) {
         let r = try std.sys.Net.recv_upto(fd, mut buf, 262144)
         match r {
             .Ok(n) => { if n == 0 { fail .Closed } ; return true }
             .Err(e) => { if e.kind != .WouldBlock { fail io(e) } }
         }
         if std.sys.Clock.now() - start >= ms.to_u64() * 1_000_000 { return false }
-        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        std.sys.Clock.sleep(std.time.Duration { ns: nap })
+        continue(std.num.min(nap * 2, 25_000_000))
     }
     false
 }
@@ -370,9 +371,11 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
     out.throttle_dl = !dl_ok
     // requests
     if dl_ok && !t.peers[pi].peer_choking && t.peers[pi].am_interested {
-        let cap = t.peers[pi].max_outstanding
+        // keep about 2 seconds of data in flight, based on measured speed
+        let by_rate = t.peers[pi].dl_rate * 2 / 16384
+        let cap = std.num.clamp(std.num.max(t.peers[pi].max_outstanding, by_rate), 16, 500)
         let have_n = t.peers[pi].outstanding.len()
-        if have_n < cap / 2 {
+        if have_n < cap * 3 / 4 {
             let reqs = t.pick(pi, cap - have_n)
             for r in move reqs {
                 out.msgs.push(wire.encode(.Request { index: r.index, begin: r.begin, length: r.length }))
