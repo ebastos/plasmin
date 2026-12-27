@@ -98,6 +98,12 @@ test "incomplete folder is used for new downloads" {
     if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/inc" } else { assert false }
 }
 
+test "bucket tolerates out-of-order timestamps" {
+    let b = Bucket { rate: 1000, tokens: 1000, last_ns: 2_000_000_000 }
+    assert b.take(1_500_000_000, 100)
+    assert b.tokens == 900
+}
+
 /// A two-piece torrent (32 KiB pieces) with peers `ids` connected, all holding every piece.
 priv fn swarm(data: [u8], ids: [u64]) -> TorrentRec fails { AddError } {
     let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }

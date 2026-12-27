@@ -362,7 +362,7 @@ pub fn TorrentRec.is_active(t: TorrentRec) -> bool {
 
 pub fn Bucket.take(mut b: Bucket, now: u64, n: u64) -> bool {
     if b.rate == 0 { return true }
-    let elapsed = now - b.last_ns
+    let elapsed = if now > b.last_ns { now - b.last_ns } else { 0 }
     if b.last_ns == 0 || elapsed > 1_000_000_000 { b.tokens = b.rate.to_i64(); b.last_ns = now }
     else if elapsed > 0 {
         let add = (b.rate * elapsed / 1_000_000_000).to_i64()
