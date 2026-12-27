@@ -147,8 +147,9 @@ pub fn Dht.answer(mut d: Dht, from: std.sys.SocketAddr, move m: Msg, now: u64) -
     }
     if q == "announce_peer" {
         if token != d.token_for(from) || info_hash.len() != 20 { return .None }
-        d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
         let p: std.sys.SocketAddr = match from { .V4 { ip, port: src } => .V4 { ip, port: if implied_port { src } else { port } }, other => other }
+        if p is .V4 { port: pport, .. } { if pport == 0 { return .None } }
+        d.add_node(Node { id: id.clone(), addr: from, seen_ns: now })
         let existing = d.store.get_cloned(info_hash)
         let is_new = existing.is_none()
         let list = existing ?? []

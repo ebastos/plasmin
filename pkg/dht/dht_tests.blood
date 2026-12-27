@@ -252,3 +252,44 @@ test "malformed short target or info_hash does not trap and unsolicited response
     let .Some(.Query { implied_port, port, .. }) = decode(ann_pkt) else { assert false; return }
     assert !implied_port && port == 6881
 }
+
+test "announce_peer rejects effective port zero and accepts implied_port with nonzero source port" {
+    let d = Dht.new(Vec.filled(20, 9), [1, 2, 3, 4])
+    let from: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020304 }, port: 6881 }
+    let from_zero: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x01020305 }, port: 0 }
+    let other: Vec<u8> = Vec.filled(20, 3)
+    let other_zero: Vec<u8> = Vec.filled(20, 4)
+    let ih: Vec<u8> = Vec.filled(20, 5)
+
+    let q = decode(get_peers([1, 1], other, ih)) ?? Msg.Error { t: [], code: 0 }
+    let r = d.answer(from, move q, 1) ?? []
+    let .Some(.Response { token, .. }) = decode(r) else { assert false; return }
+
+    // explicit port 0 with implied_port = false must be rejected without mutating d.store
+    let ann_zero = d.answer(from, .Query { t: [2, 1], q: "announce_peer", id: other.clone(), target: [], info_hash: ih.clone(), port: 0, token: token.clone(), implied_port: false }, 2)
+    assert ann_zero.is_none()
+    assert d.store.is_empty()
+    assert d.store.get_cloned(ih).is_none()
+
+    // implied_port = true with source port 0 must also be rejected without mutating d.store or d.nodes
+    let q_zero = decode(get_peers([1, 2], other_zero, ih)) ?? Msg.Error { t: [], code: 0 }
+    let r_zero = d.answer(from_zero, move q_zero, 3) ?? []
+    let .Some(.Response { token: token_zero, .. }) = decode(r_zero) else { assert false; return }
+    assert d.nodes.len() == 1
+    let ann_src_zero = d.answer(from_zero, .Query { t: [2, 2], q: "announce_peer", id: other_zero, target: [], info_hash: ih.clone(), port: 6881, token: move token_zero, implied_port: true }, 4)
+    assert ann_src_zero.is_none()
+    assert d.store.is_empty()
+    assert d.nodes.len() == 1
+
+    // implied_port = true with non-zero source port must be accepted and stored using source port
+    let ann_implied = d.answer(from, .Query { t: [2, 3], q: "announce_peer", id: other.clone(), target: [], info_hash: ih.clone(), port: 0, token: move token, implied_port: true }, 5)
+    assert ann_implied.is_some()
+    let .Some(stored) = d.store.get_cloned(ih) else { assert false; return }
+    assert stored.len() == 1 && stored[0] == from
+
+    // get_peers must return the exact stored peer
+    let q2 = decode(get_peers([1, 3], other, ih)) ?? Msg.Error { t: [], code: 0 }
+    let r2 = d.answer(from, move q2, 6) ?? []
+    let .Some(.Response { values, .. }) = decode(r2) else { assert false; return }
+    assert values.len() == 1 && values[0] == from
+}
