@@ -1,6 +1,6 @@
 namespace metainfo
 
-@derive(Show, Eq)
+@derive(Copy, Show, Eq)
 pub enum MagnetError { NotMagnet, NoInfoHash, BadInfoHash, Codec { inner: CodecError } }
 
 /// A parsed magnet URI (BEP 9, plus BEP 53 `so=` file selection).

@@ -2,14 +2,34 @@ namespace wire
 
 test "bitfield" {
     let b = Bitfield.new(10)
+    assert b.count() == 0 && b.have_count == 0 && !b.is_complete()
     b.set(0)
     b.set(9)
+    // idempotent set and out-of-range set
+    b.set(0)
+    b.set(9)
+    b.set(10)
+    b.set(99)
     assert b.has(0) && b.has(9) && !b.has(5)
     assert b.bits == [0x80, 0x40]
+    assert b.count() == 2 && b.have_count == 2 && !b.is_complete()
+    // idempotent clear and out-of-range clear
+    b.clear(5)
+    b.clear(10)
     assert b.count() == 2
+    b.clear(0)
+    b.clear(0)
+    assert !b.has(0) && b.count() == 1 && b.have_count == 1
+    b.clear(9)
+    assert b.count() == 0 && b.have_count == 0
+    // from_bytes with spare bits set in input must ignore spare bits in have_count
     let c = Bitfield.from_bytes([0xff, 0xff], 10)
     assert c.bits == [0xff, 0xc0]
+    assert c.count() == 10 && c.have_count == 10
     assert c.is_complete()
+    let d = Bitfield.from_bytes([0x80, 0x3f], 10)
+    assert d.bits == [0x80, 0x00]
+    assert d.count() == 1 && d.have_count == 1 && !d.is_complete()
 }
 
 test "handshake round trip" {
@@ -17,7 +37,7 @@ test "handshake round trip" {
     let pid: Vec<u8> = Vec.filled(20, 9)
     let h = decode_handshake(encode_handshake(ih, pid))?
     assert h.info_hash == ih
-    assert h.supports_extensions() && h.supports_fast() && h.supports_dht()
+    assert h.supports_extensions() && h.supports_fast_ext() && h.supports_fast() && h.supports_dht()
 }
 
 test "message round trip" {
@@ -36,9 +56,18 @@ test "message round trip" {
 test "ext handshake" {
     let h = decode_ext_handshake(encode_ext_handshake(1234, 6881, "plasmin"))?
     assert h.ut_metadata == UT_METADATA
+    assert h.ut_pex == UT_PEX
     assert h.metadata_size == 1234
     assert h.listen_port == 6881
     assert h.client == "plasmin"
+    let raw_no_pex = encode_ext_handshake(1234, 6881, "plasmin", false)
+    let v_no_pex = bencode.decode(raw_no_pex)?
+    let .Some(m_no_pex) = v_no_pex.lookup("m") else { assert false; return }
+    assert m_no_pex.lookup("ut_pex").is_none()
+    let no_pex = decode_ext_handshake(raw_no_pex)?
+    assert no_pex.ut_metadata == UT_METADATA
+    assert no_pex.ut_pex == 0
+    assert no_pex.metadata_size == 1234
 }
 
 test "metadata data message" {
@@ -62,4 +91,60 @@ test "piece_block borrows the block from a piece message" {
     assert p.2.len() == 3 && p.2[0] == 9 && p.2[2] == 7
     let other = encode(.Have { index: 3 })
     assert piece_block(other.view_of()[4..other.len()]).is_none()
+}
+
+test "parse ipv4 addresses" {
+    let .Some(ip) = parse_ipv4("1.2.3.4") else { assert false; return }
+    assert ip.addr == 0x01020304
+    let .Some(lo) = parse_ipv4("127.0.0.1") else { assert false; return }
+    assert lo.addr == 0x7f000001
+    let .Some(zero) = parse_ipv4("0.0.0.0") else { assert false; return }
+    assert zero.addr == 0
+    let .Some(hi) = parse_ipv4("255.255.255.255") else { assert false; return }
+    assert hi.addr == 0xffffffff
+    assert parse_ipv4("").is_none()
+    assert parse_ipv4("1.2.3").is_none()
+    assert parse_ipv4("1.2.3.4.5").is_none()
+    assert parse_ipv4("1.2.3.256").is_none()
+    assert parse_ipv4("1.2.3.-1").is_none()
+    assert parse_ipv4("1.2.3.+4").is_none()
+    assert parse_ipv4("1.2.3.a").is_none()
+    assert parse_ipv4("1..3.4").is_none()
+}
+
+test "parse host and port" {
+    assert host_port("udp://tracker.opentrackr.org:1337/announce", 80) == .Some(("tracker.opentrackr.org", 1337))
+    assert host_port("http://example.com/announce", 80) == .Some(("example.com", 80))
+    assert host_port("https://example.com:443/path?a=1", 80) == .Some(("example.com", 443))
+    assert host_port("1.2.3.4:6881", 80) == .Some(("1.2.3.4", 6881))
+    assert host_port("example.com", 6881) == .Some(("example.com", 6881))
+    assert host_port("1.2.3.4:65535", 80) == .Some(("1.2.3.4", 65535))
+    assert host_port("1.2.3.4:0", 80) == .Some(("1.2.3.4", 0))
+    assert host_port("[::1]:6881", 80) == .Some(("::1", 6881))
+    assert host_port("[::1]", 6881) == .Some(("::1", 6881))
+    // invalid host or port
+    assert host_port("", 80).is_none()
+    assert host_port("http://", 80).is_none()
+    assert host_port("http:///path", 80).is_none()
+    assert host_port(":8080", 80).is_none()
+    assert host_port("host:", 80).is_none()
+    assert host_port("host:abc", 80).is_none()
+    assert host_port("host:65536", 80).is_none()
+    assert host_port("host:99999999999999999999", 80).is_none()
+    assert host_port("[]:6881", 80).is_none()
+    assert host_port("[::1]:65536", 80).is_none()
+    assert host_port("[::1", 80).is_none()
+}
+
+test "ip_str and addr_str" {
+    let v4: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 6881 }
+    let p = ip_str(v4)
+    assert p.0 == "127.0.0.1" && p.1 == 6881
+    assert addr_str(v4) == "127.0.0.1:6881"
+    let v4b: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 0xc0a8010a }, port: 51413 }
+    assert addr_str(v4b) == "192.168.1.10:51413"
+    let v6: std.sys.SocketAddr = .V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port: 8080 }
+    let p6 = ip_str(v6)
+    assert p6.0 == "ipv6" && p6.1 == 8080
+    assert addr_str(v6) == "ipv6:8080"
 }

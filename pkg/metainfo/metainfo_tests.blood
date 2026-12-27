@@ -31,7 +31,7 @@ test "hex and base32" {
     assert unhex("AB01")? == [0xab, 0x01]
     // "MZXW6===" is "foo"
     assert unbase32("MZXW6")? == std.bytes.of_str("foo")
-    assert url_encode(std.bytes.of_str("a b/")) == "a%20b%2f"
+    assert url_encode(std.bytes.of_str("a b/")) == "a%20b%2F"
     assert url_decode("a%20b+c")? == std.bytes.of_str("a b c")
 }
 
@@ -78,62 +78,68 @@ priv fn info_of(name: str, plen: i64, files: Vec<(Vec<str>, i64)>) -> Vec<u8> {
     ]))
 }
 
-priv fn check_rejected(raw: Vec<u8>, windows: bool, fold_case: bool) -> bool { (try parse_info_for(raw, windows, fold_case)).is_err() }
+priv fn check_rejected(raw: Vec<u8>, rules: PathRules) -> bool { (try parse_info_for(raw, rules)).is_err() }
 
 test "ordinary multi-file torrents still parse" {
-    let i = parse_info_for(info_of("album", 16384, [(["cd1", "01 - Intro: Part 1?.flac"], 20000), (["cover.jpg"], 500)]), false, false)?
+    let i = parse_info_for(info_of("album", 16384, [(["cd1", "01 - Intro: Part 1?.flac"], 20000), (["cover.jpg"], 500)]), PathRules {})?
     assert i.files.len() == 2
     assert i.total_length == 20500
     assert i.piece_count() == 2
 }
 
 test "unsafe path components are rejected" {
-    assert check_rejected(info_of("t", 16384, [(["..", "x"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [([".", "x"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["", "x"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["a/b"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["a\\b"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["a\nb"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["a\0b"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [([], 10)]), false, false)
+    let posix = PathRules {}
+    assert check_rejected(info_of("t", 16384, [(["..", "x"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [([".", "x"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["", "x"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a/b"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a\\b"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a\nb"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a\0b"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [([], 10)]), posix)
     // the torrent name becomes a folder, so it gets the same rules
-    assert check_rejected(info_of("..", 16384, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of(".", 16384, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of("", 16384, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of("a\\b", 16384, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of("a/b", 16384, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("..", 16384, [(["x"], 10)]), posix)
+    assert check_rejected(info_of(".", 16384, [(["x"], 10)]), posix)
+    assert check_rejected(info_of("", 16384, [(["x"], 10)]), posix)
+    assert check_rejected(info_of("a\\b", 16384, [(["x"], 10)]), posix)
+    assert check_rejected(info_of("a/b", 16384, [(["x"], 10)]), posix)
 }
 
 test "size limits are enforced without overflow" {
-    assert check_rejected(info_of("t", 0, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of("t", -5, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of("t", 1 << 40, [(["x"], 10)]), false, false)
-    assert !check_rejected(info_of("t", 256 * 1024 * 1024, [(["x"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["x"], -1)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["x"], 0)]), false, false)
+    let posix = PathRules {}
+    assert check_rejected(info_of("t", 0, [(["x"], 10)]), posix)
+    assert check_rejected(info_of("t", -5, [(["x"], 10)]), posix)
+    assert check_rejected(info_of("t", 1 << 40, [(["x"], 10)]), posix)
+    assert !check_rejected(info_of("t", 256 * 1024 * 1024, [(["x"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["x"], -1)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["x"], 0)]), posix)
     // two lengths that would overflow a 64-bit sum
     let big: i64 = 9_223_372_036_854_775_807
-    assert check_rejected(info_of("t", 16384, [(["x"], big), (["y"], big), (["z"], big)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["x"], big), (["y"], big), (["z"], big)]), posix)
 }
 
 test "duplicate and clashing paths are rejected" {
-    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a"], 10)]), false, false)
-    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a", "b"], 10)]), false, false)
-    assert !check_rejected(info_of("t", 16384, [(["a"], 10), (["a.b"], 10), (["a0", "b"], 10)]), false, false)
+    let posix = PathRules {}
+    let folded = PathRules { fold_case: true }
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a"], 10)]), posix)
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a", "b"], 10)]), posix)
+    assert !check_rejected(info_of("t", 16384, [(["a"], 10), (["a.b"], 10), (["a0", "b"], 10)]), posix)
     // case-only differences matter only where the filesystem folds case
     let mixed = info_of("t", 16384, [(["README"], 10), (["readme"], 10)])
-    assert !check_rejected(mixed, false, false)
-    assert check_rejected(mixed, false, true)
-    assert check_rejected(info_of("t", 16384, [(["Dir", "x"], 10), (["dir", "X"], 10)]), false, true)
+    assert !check_rejected(mixed, posix)
+    assert check_rejected(mixed, folded)
+    assert check_rejected(info_of("t", 16384, [(["Dir", "x"], 10), (["dir", "X"], 10)]), folded)
 }
 
 test "windows naming rules apply only on windows" {
+    let posix = PathRules {}
+    let win = PathRules { windows: true, fold_case: true }
     let names: Vec<str> = ["CON", "nul.txt", "COM1", "lpt9.log", "trailing.", "trailing ", "a:b", "what?", "a*b", "a|b", "q\"q", "a<b"]
     for n in names {
         let raw = info_of("t", 16384, [([n.clone()], 10)])
-        assert check_rejected(raw, true, true)
-        assert !check_rejected(raw, false, false)
+        assert check_rejected(raw, win)
+        assert !check_rejected(raw, posix)
     }
-    assert !check_rejected(info_of("t", 16384, [(["console.txt"], 10), (["com10"], 10), (["nulls"], 10)]), true, true)
-    assert check_rejected(info_of("AUX", 16384, [(["x"], 10)]), true, true)
+    assert !check_rejected(info_of("t", 16384, [(["console.txt"], 10), (["com10"], 10), (["nulls"], 10)]), win)
+    assert check_rejected(info_of("AUX", 16384, [(["x"], 10)]), win)
 }

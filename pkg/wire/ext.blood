@@ -16,11 +16,10 @@ pub struct ExtHandshake {
     pub reqq: u64 = 0,
 }
 
-pub fn encode_ext_handshake(metadata_size: u64, listen_port: u16, client: str) -> Vec<u8> {
-    let m: bencode.Value = .Dict([
-        bencode.entry("ut_metadata", .Int(UT_METADATA.to_i64())),
-        bencode.entry("ut_pex", .Int(UT_PEX.to_i64())),
-    ])
+pub fn encode_ext_handshake(metadata_size: u64, listen_port: u16, client: str, pex: bool = true) -> Vec<u8> {
+    let m_entries: Vec<bencode.Entry> = [bencode.entry("ut_metadata", .Int(UT_METADATA.to_i64()))]
+    if pex { m_entries.push(bencode.entry("ut_pex", .Int(UT_PEX.to_i64()))) }
+    let m: bencode.Value = .Dict(move m_entries)
     let items: Vec<bencode.Entry> = [bencode.entry("m", move m), bencode.entry("v", bencode.str_value(client)), bencode.entry("reqq", .Int(500))]
     if metadata_size > 0 { items.push(bencode.entry("metadata_size", .Int(metadata_size.to_i64()))) }
     if listen_port > 0 { items.push(bencode.entry("p", .Int(listen_port.to_i64()))) }

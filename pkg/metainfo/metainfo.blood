@@ -100,21 +100,25 @@ pub fn windows_segment_ok(seg: str) -> bool {
     true
 }
 
-/// Checks every file path. `windows` adds the Windows naming rules; `fold_case` also refuses
-/// two paths that differ only by letter case, which would share one file on a
+/// Platform-specific path validation rules.
+@derive(Copy, Show, Eq)
+pub struct PathRules { pub windows: bool = false, pub fold_case: bool = false }
+
+/// Checks every file path. `rules.windows` adds the Windows naming rules; `rules.fold_case` also
+/// refuses two paths that differ only by letter case, which would share one file on a
 /// case-insensitive filesystem and overwrite each other.
-pub fn check_paths(name: str, files: [FileEntry], windows: bool, fold_case: bool) fails { Error } {
-    if !segment_ok(name) || (windows && !windows_segment_ok(name)) { fail .Invalid { field: "name" } }
+pub fn check_paths(name: str, files: [FileEntry], rules: PathRules) fails { Error } {
+    if !segment_ok(name) || (rules.windows && !windows_segment_ok(name)) { fail .Invalid { field: "name" } }
     let keys: Vec<str> = []
     for f in files {
         if f.path.is_empty() || f.path.len() > MAX_PATH_DEPTH { fail .Invalid { field: "path" } }
         for part in f.path {
-            if !segment_ok(part) || (windows && !windows_segment_ok(part)) { fail .Invalid { field: "path" } }
+            if !segment_ok(part) || (rules.windows && !windows_segment_ok(part)) { fail .Invalid { field: "path" } }
         }
         // padding files are never written, so their names cannot collide on disk
         if f.pad { continue }
         let joined = std.text.join(f.path, "/")
-        keys.push(if fold_case { std.text.lower(joined) } else { move joined })
+        keys.push(if rules.fold_case { std.text.lower(joined) } else { move joined })
     }
     // sorted neighbours instead of a hash set: the names are untrusted input
     keys.sort()
@@ -129,11 +133,11 @@ pub fn check_paths(name: str, files: [FileEntry], windows: bool, fold_case: bool
 /// Parses a bencoded info dictionary (from a .torrent or a BEP 9 metadata exchange).
 pub fn parse_info(raw: [u8]) -> Info fails { Error } {
     let os = std.os.target()
-    parse_info_for(raw, os is .Windows, !(os is .Linux))?
+    parse_info_for(raw, PathRules { windows: os is .Windows, fold_case: !(os is .Linux) })?
 }
 
 /// `parse_info` with the platform rules spelled out, so each can be tested anywhere.
-pub fn parse_info_for(raw: [u8], windows: bool, fold_case: bool) -> Info fails { Error } {
+pub fn parse_info_for(raw: [u8], rules: PathRules) -> Info fails { Error } {
     if raw.len() > MAX_TORRENT_BYTES { fail .Invalid { field: "size" } }
     let v = bdecode(raw)?
     let name = if opt_str(v.lookup("name.utf-8")) is .Some(n) { n } else { need(opt_str(v.lookup("name")), "name")? }
@@ -166,7 +170,7 @@ pub fn parse_info_for(raw: [u8], windows: bool, fold_case: bool) -> Info fails {
         total = len.to_u64()
     }
     if total == 0 || total > MAX_TOTAL_LENGTH { fail .Invalid { field: "length" } }
-    check_paths(name, files, windows, fold_case)?
+    check_paths(name, files, rules)?
     let count = pieces.len() / 20
     let pl = plen.to_u64()
     if count != (total + pl - 1) / pl { fail .Invalid { field: "pieces" } }

@@ -15,6 +15,7 @@ pub enum Value {
 pub enum Error { Truncated, Unexpected { at: u64 }, BadInt { at: u64 }, Trailing { at: u64 }, TooDeep }
 
 /// A decoded value plus the byte span [start, end) it came from.
+@derive(Copy)
 pub struct Span { pub start: u64, pub end: u64 }
 
 const MAX_DEPTH: u64 = 64
@@ -35,21 +36,28 @@ priv fn read_int(data: [u8], pos: u64, stop: u8) -> (i64, u64) fails { Error } {
     let neg = pos < data.len() && data[pos] == '-'
     let p: u64 = if neg { pos + 1 } else { pos }
     let first = p
-    let n: i64 = 0
+    let max_mag: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let n: u64 = 0
     let i = p
     while true {
         if i >= data.len() { fail .Truncated }
         let c = data[i]
         if c == stop { break }
         if c < '0' || c > '9' { fail .BadInt { at: i } }
-        if n > 922337203685477580 { fail .BadInt { at: i } }
-        n = n * 10 + (c - '0').to_i64()
+        let d = (c - '0').to_u64()
+        if n > (max_mag - d) / 10 { fail .BadInt { at: i } }
+        n = n * 10 + d
         i += 1
     }
     if i == first { fail .BadInt { at: start } }
     // canonical: no leading zeros, no -0
     if data[first] == '0' && (i - first > 1 || neg) { fail .BadInt { at: start } }
-    (if neg { 0 - n } else { n }, i + 1)
+    let val: i64 = if neg {
+        if n == 9223372036854775808 { std.i64.MIN } else { 0 - n.to_i64() }
+    } else {
+        n.to_i64()
+    }
+    (val, i + 1)
 }
 
 priv fn decode_at(data: [u8], pos: u64, depth: u64) -> (Value, u64) fails { Error } {

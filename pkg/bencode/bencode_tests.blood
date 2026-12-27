@@ -27,3 +27,25 @@ test "info span" {
     assert s.start == 22
     assert s.end == src.len() - 1
 }
+
+test "boundary integers" {
+    let max_v = decode(std.bytes.of_str("i9223372036854775807e"))?
+    assert max_v.as_int() == .Some(9223372036854775807)
+    assert encode(max_v) == std.bytes.of_str("i9223372036854775807e")
+
+    let neg_max_v = decode(std.bytes.of_str("i-9223372036854775807e"))?
+    assert neg_max_v.as_int() == .Some(-9223372036854775807)
+
+    let min_v = decode(std.bytes.of_str("i-9223372036854775808e"))?
+    assert min_v.as_int() == .Some(std.i64.MIN)
+    assert encode(min_v) == std.bytes.of_str("i-9223372036854775808e")
+
+    let r8 = try decode(std.bytes.of_str("i9223372036854775808e"))
+    assert r8 is .Err(.BadInt { .. })
+
+    let r9 = try decode(std.bytes.of_str("i9223372036854775809e"))
+    assert r9 is .Err(.BadInt { .. })
+
+    let rmin = try decode(std.bytes.of_str("i-9223372036854775809e"))
+    assert rmin is .Err(.BadInt { .. })
+}

@@ -1,0 +1,72 @@
+namespace wire
+
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let r: Option<u64> = try std.num.parse_u64(s)
+    r
+}
+
+/// Parses a dotted-quad IPv4 address.
+pub fn parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let addr: u32 = 0
+    for p in parts {
+        let .Some(x) = parse_ascii_u64(p) else { return .None }
+        if x > 255 { return .None }
+        addr = (addr << 8) | x.to_u32()
+    }
+    .Some(std.sys.Ipv4Addr { addr })
+}
+
+/// Splits "scheme://host:port/path" or "host:port" into host and port.
+/// Rejects empty hosts and ports outside 0..=65535.
+pub fn host_port(url: str, default_port: u16) -> Option<(str, u16)> {
+    let rest: str = if (try url.find("://")) is .Ok(i) { url[i + 3..url.len()].clone() } else { url.clone() }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' { end = i; break }
+    }
+    let hostport: str = rest[0..end].clone()
+    if hostport.is_empty() { return .None }
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") catch { NotFound { .. } => return .None }
+        let host: str = hostport[1..close].clone()
+        if host.is_empty() { return .None }
+        if close + 1 == hostport.len() { return .Some((move host, default_port)) }
+        if hostport.byte(close + 1) != ':' { return .None }
+        let .Some(port) = parse_ascii_u64(hostport[close + 2..hostport.len()]) else { return .None }
+        if port > 65535 { return .None }
+        return .Some((move host, port.to_u16()))
+    }
+    if (try hostport.find(":")) is .Ok(i) {
+        let host: str = hostport[0..i].clone()
+        if host.is_empty() { return .None }
+        let .Some(port) = parse_ascii_u64(hostport[i + 1..hostport.len()]) else { return .None }
+        if port > 65535 { return .None }
+        return .Some((move host, port.to_u16()))
+    }
+    .Some((move hostport, default_port))
+}
+
+/// Formats a socket address into its IP string and port.
+pub fn ip_str(a: std.sys.SocketAddr) -> (str, u64) {
+    match a {
+        .V4 { ip, port } => {
+            let x = ip.addr
+            ("${(x >> 24) & 255}.${(x >> 16) & 255}.${(x >> 8) & 255}.${x & 255}", port.to_u64())
+        }
+        .V6 { port, .. } => ("ipv6", port.to_u64()),
+    }
+}
+
+/// Formats a socket address as "ip:port".
+pub fn addr_str(a: std.sys.SocketAddr) -> str {
+    let p = ip_str(a)
+    "${p.0}:${p.1}"
+}

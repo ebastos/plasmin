@@ -4,6 +4,7 @@ namespace metainfo
 pub enum CodecError { BadHex, BadBase32, BadPercent }
 
 const HEX: str = "0123456789abcdef"
+const HEX_UPPER: str = "0123456789ABCDEF"
 
 pub fn hex(b: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(b.len() * 2)
@@ -61,8 +62,8 @@ pub fn url_encode(b: [u8]) -> str {
     for c in b {
         if unreserved(c) { out.push_byte(c) } else {
             out.push_byte('%')
-            out.push_byte(HEX.byte((c >> 4).to_u64()))
-            out.push_byte(HEX.byte((c & 15).to_u64()))
+            out.push_byte(HEX_UPPER.byte((c >> 4).to_u64()))
+            out.push_byte(HEX_UPPER.byte((c & 15).to_u64()))
         }
     }
     out.to_str() ?? ""
