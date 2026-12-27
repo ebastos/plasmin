@@ -28,11 +28,10 @@ priv fn authority_of(url: str) -> str {
     let u = std.text.ascii_lower_str(url.trim())
     let start: u64 = 0
     if (try u.find("://")) is .Ok(i) {
-        let has_delim = false
-        for k in 0..i {
+        let has_delim = for k in 0..i {
             let c = u.byte(k)
-            if c == '/' || c == '\\' || c == '?' || c == '#' { has_delim = true; break }
-        }
+            if c == '/' || c == '\\' || c == '?' || c == '#' { break true }
+        } else { false }
         if !has_delim { start = i + 3 }
     }
     let end = u.len()
