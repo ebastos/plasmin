@@ -49,3 +49,78 @@ test "boundary integers" {
     let rmin = try decode(std.bytes.of_str("i-9223372036854775809e"))
     assert rmin is .Err(.BadInt { .. })
 }
+
+priv fn span_error(src: [u8], key: str) -> Option<Error> {
+    let err: Option<Error> = .None
+    let _ = dict_value_span(src, key) catch {
+        NotFound { .. } => Span { start: 0, end: 0 },
+        e => {
+            err = .Some(e)
+            Span { start: 0, end: 0 }
+        }
+    }
+    err
+}
+
+priv fn extract_error(src: [u8], key: str) -> Option<Error> {
+    let err: Option<Error> = .None
+    let _ = decode_dict_extract(src, key) catch {
+        NotFound { .. } => (Value.Int(0), Span { start: 0, end: 0 }),
+        e => {
+            err = .Some(e)
+            (Value.Int(0), Span { start: 0, end: 0 })
+        }
+    }
+    err
+}
+
+test "duplicate info key span matches first entry" {
+    let src = std.bytes.of_str("d1:ai0e4:infod4:name1:ae4:infod4:name1:bee")
+    let sp = dict_value_span(src, "info")?
+    let ext = decode_dict_extract(src, "info")?
+    assert sp.start == 13
+    assert sp.end == 24
+    assert ext.1.start == sp.start
+    assert ext.1.end == sp.end
+    assert ext.0.lookup("a").is_some()
+    let info = decode(src.view_of()[ext.1.start..ext.1.end])?
+    assert info.lookup("name") is .Some(n) && n.as_str() == .Some("a")
+
+    // Nested "info" inside first top-level "info" with a later duplicate top-level "info".
+    let nested = std.bytes.of_str("d4:infod5:innerd4:infoi1eee4:infoi2ee")
+    let nsp = dict_value_span(nested, "info")?
+    let next = decode_dict_extract(nested, "info")?
+    assert nsp.start == 7
+    assert nsp.end == 27
+    assert next.1.start == nsp.start
+    assert next.1.end == nsp.end
+    let ninfo = decode(nested.view_of()[nsp.start..nsp.end])?
+    assert ninfo.lookup("inner") is .Some(inner) && inner.lookup("info") is .Some(v) && v.as_int() == .Some(1)
+}
+
+test "dict_value_span and decode_dict_extract reject the same malformed dicts" {
+    let bad_dup = std.bytes.of_str("d4:infoi1e4:infoi03ee")
+    let e_dup = span_error(bad_dup, "info")
+    assert e_dup is .Some(.BadInt { .. })
+    assert e_dup == extract_error(bad_dup, "info")
+
+    let unclosed = std.bytes.of_str("d4:infoi1e")
+    let e_unc = span_error(unclosed, "info")
+    assert e_unc is .Some(.Truncated)
+    assert e_unc == extract_error(unclosed, "info")
+
+    let trailing = std.bytes.of_str("d4:infod4:name1:xeeX")
+    let e_trl = span_error(trailing, "info")
+    assert e_trl is .Some(.Trailing { .. })
+    assert e_trl == extract_error(trailing, "info")
+
+    let missing_trailing = std.bytes.of_str("d3:fooi1eeX")
+    let e_mtrl = span_error(missing_trailing, "info")
+    assert e_mtrl is .Some(.Trailing { .. })
+    assert e_mtrl == extract_error(missing_trailing, "info")
+
+    let bad_after = std.bytes.of_str("d4:infoi1e3:fooi03ee")
+    let e_aft = span_error(bad_after, "info")
+    assert e_aft is .Some(.BadInt { .. })
+    assert e_aft == extract_error(bad_after, "info")
+}

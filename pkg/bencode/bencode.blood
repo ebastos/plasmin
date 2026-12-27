@@ -149,24 +149,36 @@ priv fn skip_value(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
 }
 
 /// Finds the raw span of the value under `key` in a top-level dictionary without allocating
-/// the dictionary's value tree.
+/// the dictionary's value tree. Validates the whole dictionary and keeps the first span if `key`
+/// repeats, matching `decode_dict_extract` and `Value.lookup`.
 pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
     if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
     let want = std.bytes.of_str(key)
+    let found: Option<Span> = .None
     let p: u64 = 1
     while true {
         if p >= data.len() { fail .Truncated }
-        if data[p] == 'e' { fail NotFound {} }
-        let k = read_bytes(data, p)?
-        let end = skip_value(data, k.1, 1)?
-        if k.0 == want { return Span { start: k.1, end } }
-        p = end
+        if data[p] == 'e' {
+            if p + 1 != data.len() { fail .Trailing { at: p + 1 } }
+            break
+        }
+        if found.is_none() {
+            let k = read_bytes(data, p)?
+            let end = skip_value(data, k.1, 1)?
+            if k.0 == want { found = .Some(Span { start: k.1, end }) }
+            p = end
+        } else {
+            let k_end = skip_bytes(data, p)?
+            p = skip_value(data, k_end, 1)?
+        }
     }
-    fail NotFound {}
+    let .Some(span) = found else { fail NotFound {} }
+    span
 }
 
 /// Decodes a top-level dictionary in one pass while skipping `raw_key` (returning its raw byte
-/// span instead of allocating its value tree twice).
+/// span instead of allocating its value tree twice). Keeps the first span if `raw_key` repeats,
+/// matching `dict_value_span` and `Value.lookup`.
 pub fn decode_dict_extract(data: [u8], raw_key: str) -> (Value, Span) fails { Error, NotFound } {
     if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
     let want = std.bytes.of_str(raw_key)
@@ -182,7 +194,7 @@ pub fn decode_dict_extract(data: [u8], raw_key: str) -> (Value, Span) fails { Er
         let k = read_bytes(data, p)?
         if k.0 == want {
             let end = skip_value(data, k.1, 1)?
-            found = .Some(Span { start: k.1, end })
+            if found.is_none() { found = .Some(Span { start: k.1, end }) }
             p = end
         } else {
             let v = decode_at(data, k.1, 1)?
