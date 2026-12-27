@@ -6,29 +6,47 @@ priv fn block_count(len: u64) -> u64 { (len + wire.BLOCK_SIZE - 1) / wire.BLOCK_
 
 pub fn TorrentRec.peer_has(t: TorrentRec, p: PeerRec, i: u64) -> bool { p.has_all || p.have.has(i) }
 
-pub fn TorrentRec.in_flight(t: TorrentRec, i: u64) -> bool {
-    if t.writing.contains(i) { return true }
-    for j in t.jobs { if j.index == i { return true } }
-    false
+pub fn TorrentRec.in_flight(t: TorrentRec, i: u64) -> bool { i < t.inflight.len() && t.inflight[i] }
+
+/// Rebuilds the per-piece priority cache from file priorities.
+pub fn TorrentRec.refresh_prio(mut t: TorrentRec) {
+    let n = t.piece_count()
+    let pp: Vec<u8> = Vec.filled(n, 0)
+    if t.layout is .Some(l) {
+        for f in 0..l.paths.len() {
+            let pr = l.priority[f]
+            if pr == 0 || l.lengths[f] == 0 { continue }
+            let first = l.offsets[f] / l.piece_length
+            let last = (l.offsets[f] + l.lengths[f] - 1) / l.piece_length
+            for i in first..=std.num.min(last, n - 1) { if pr > pp[i] { pp[i] = pr } }
+        }
+    }
+    t.piece_prio = move pp
+    if t.inflight.len() != n { t.inflight = Vec.filled(n, false) }
+}
+
+priv fn TorrentRec.ensure_cache(mut t: TorrentRec) {
+    if t.piece_prio.len() != t.piece_count() || t.inflight.len() != t.piece_count() { t.refresh_prio() }
 }
 
 /// Whether we want anything the peer has.
 pub fn TorrentRec.interesting(t: TorrentRec, p: PeerRec) -> bool {
-    let .Some(l) = t.layout else { return false }
-    for i in 0..t.piece_count() {
-        if !t.have.has(i) && t.peer_has(p, i) && l.piece_wanted(i) { return true }
+    let n = t.piece_count()
+    if t.piece_prio.len() != n { return false }
+    for i in 0..n {
+        if t.piece_prio[i] > 0 && !t.have.has(i) && (p.has_all || p.have.has(i)) { return true }
     }
     false
 }
 
-priv fn TorrentRec.score(t: TorrentRec, i: u64, n: u64) -> u64 {
-    let .Some(l) = t.layout else { return std.u64.MAX }
-    // lower is better
-    let prio = l.piece_priority(i).to_u64()
-    let base: u64 = if t.sequential { i } else { t.availability[i].to_u64() * n + i % n }
-    let edge = t.first_last_first && edge_piece(l, i)
-    let tier: u64 = if edge { 0 } else { 8 - std.num.min(prio, 7) }
-    tier * n * 100000 + base
+/// Interest, recomputed only when our pieces or the peer's pieces changed.
+pub fn TorrentRec.interest_of(mut t: TorrentRec, pi: u64) -> bool {
+    let ours = t.have_log.len() + t.prio_ver
+    let theirs = t.peers[pi].have_ver
+    if t.peers[pi].interest_ours == ours && t.peers[pi].interest_theirs == theirs { return t.peers[pi].am_interested }
+    t.peers[pi].interest_ours = ours
+    t.peers[pi].interest_theirs = theirs
+    t.interesting(t.peers[pi])
 }
 
 /// First or last piece of any wanted file.
@@ -42,16 +60,32 @@ priv fn edge_piece(l: storage.Layout, i: u64) -> bool {
     false
 }
 
+priv fn TorrentRec.open_job(mut t: TorrentRec, index: u64, pid: u64, want: u64, mut out: Vec<BlockReq>) {
+    let plen = if t.meta is .Some(m) { m.piece_size(index) } else { 0 }
+    let nb = block_count(plen)
+    let job = PieceJob { index, blocks: Vec.filled(nb, 0), owner: Vec.filled(nb, 0), data: Vec.filled(plen, 0) }
+    for b in 0..nb {
+        if out.len() >= want { break }
+        job.blocks[b] = 1
+        job.owner[b] = pid
+        let begin = b * wire.BLOCK_SIZE
+        out.push(BlockReq { index: index.to_u32(), begin: begin.to_u32(), length: std.num.min(wire.BLOCK_SIZE, plen - begin).to_u32() })
+    }
+    t.jobs.push(move job)
+    t.inflight[index] = true
+}
+
 /// Picks up to `want` block requests for peer at index `pi`. Marks them requested.
 pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
     let out: Vec<BlockReq> = []
     if t.meta.is_none() || t.layout.is_none() { return move out }
+    t.ensure_cache()
     let pid = t.peers[pi].id
-    // 1. continue existing jobs
+    let all = t.peers[pi].has_all
+    // 1. continue open pieces, fewest missing blocks first, so pieces finish fast
     for j in mut t.jobs {
         if out.len() >= want { break }
-        let has = t.peers[pi].has_all || t.peers[pi].have.has(j.index)
-        if !has { continue }
+        if !(all || t.peers[pi].have.has(j.index)) { continue }
         for b in 0..j.blocks.len() {
             if out.len() >= want { break }
             if j.blocks[b] == 0 {
@@ -63,44 +97,41 @@ pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
             }
         }
     }
-    // 2. start new pieces; allow more open pieces when more peers are sending
-    let n = std.num.max(t.piece_count(), 1)
+    // 2. open new pieces: one scored pass, then take the best
     let senders: u64 = 0
     for p in t.peers { if !p.peer_choking { senders += 1 } }
-    let cap = std.num.min(MAX_JOBS + senders * 6, 600)
-    while out.len() < want && t.jobs.len() < cap {
-        let best: u64 = std.u64.MAX
-        let best_score: u64 = std.u64.MAX
-        let layout_ok = t.layout.is_some()
-        if !layout_ok { break }
-        for i in 0..t.piece_count() {
-            if t.have.has(i) || t.in_flight(i) { continue }
-            if !(t.peers[pi].has_all || t.peers[pi].have.has(i)) { continue }
-            let wanted = if t.layout is .Some(l) { l.piece_wanted(i) } else { false }
-            if !wanted { continue }
-            let sc = t.score(i, n)
-            if sc < best_score { best_score = sc; best = i }
+    let cap = std.num.min(MAX_JOBS + senders * 8, 1000)
+    if out.len() < want && t.jobs.len() < cap {
+        let n = t.piece_count()
+        let need_pieces = (want - out.len()) / 16 + 1
+        let first_last = t.first_last_first
+        let seq = t.sequential
+        let cands: Vec<(u64, u64)> = []
+        let have_layout = t.layout is .Some(_)
+        for i in 0..n {
+            let pr = t.piece_prio[i]
+            if pr == 0 || t.inflight[i] || t.have.has(i) { continue }
+            if !(all || t.peers[pi].have.has(i)) { continue }
+            let tier: u64 = 8 - std.num.min(pr.to_u64(), 7)
+            let edge = first_last && have_layout && (if t.layout is .Some(l) { edge_piece(l, i) } else { false })
+            let base: u64 = if seq { i } else { (if i < t.availability.len() { t.availability[i].to_u64() } else { 0 }) * 1_000_000 + ((i * 2654435761) % 1_000_000) }
+            cands.push(((if edge { 0 } else { tier }) * 1_000_000_000_000 + base, i))
+            // sequential mode only needs the lowest few
+            if seq && cands.len() >= need_pieces * 4 && !first_last { break }
         }
-        if best == std.u64.MAX { break }
-        let plen = if t.meta is .Some(m) { m.piece_size(best) } else { 0 }
-        let nb = block_count(plen)
-        let job = PieceJob { index: best, blocks: Vec.filled(nb, 0), owner: Vec.filled(nb, 0), data: Vec.filled(plen, 0) }
-        for b in 0..nb {
-            if out.len() >= want { break }
-            job.blocks[b] = 1
-            job.owner[b] = pid
-            let begin = b * wire.BLOCK_SIZE
-            out.push(BlockReq { index: best.to_u32(), begin: begin.to_u32(), length: std.num.min(wire.BLOCK_SIZE, plen - begin).to_u32() })
+        cands.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+        for c in cands {
+            if out.len() >= want || t.jobs.len() >= cap { break }
+            t.open_job(c.1, pid, want, mut out)
         }
-        t.jobs.push(move job)
     }
     // 3. endgame: everything left is in flight, duplicate requests owned by other peers
     if out.is_empty() && t.peers[pi].outstanding.is_empty() {
         for j in t.jobs {
-            if out.len() >= std.num.min(want, 8) { break }
-            if !(t.peers[pi].has_all || t.peers[pi].have.has(j.index)) { continue }
+            if out.len() >= std.num.min(want, 16) { break }
+            if !(all || t.peers[pi].have.has(j.index)) { continue }
             for b in 0..j.blocks.len() {
-                if out.len() >= std.num.min(want, 8) { break }
+                if out.len() >= std.num.min(want, 16) { break }
                 if j.blocks[b] == 1 && j.owner[b] != pid {
                     let begin = b * wire.BLOCK_SIZE
                     out.push(BlockReq { index: j.index.to_u32(), begin: begin.to_u32(), length: std.num.min(wire.BLOCK_SIZE, j.data.len() - begin).to_u32() })
@@ -154,6 +185,7 @@ pub fn TorrentRec.store_block(mut t: TorrentRec, index: u32, begin: u32, block: 
 /// Marks a verified piece as had and logs it for HAVE broadcasts.
 pub fn TorrentRec.piece_done(mut t: TorrentRec, index: u64, ok: bool) {
     t.writing.retain { w => w != index }
+    if index < t.inflight.len() { t.inflight[index] = false }
     if ok {
         t.have.set(index)
         t.have_log.push(index.to_u32())

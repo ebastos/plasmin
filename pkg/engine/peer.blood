@@ -11,6 +11,8 @@ pub struct TickOut {
     pub uploads: Vec<BlockReq> = [],
     pub layout: Option<storage.Layout> = .None,
     pub throttle_dl: bool = false,
+    /// Uploads are still queued after this batch.
+    pub more_uploads: bool = false,
 }
 
 priv fn io(e: std.sys.IoError) -> PeerError { .Io { detail: "${e.kind}" } }
@@ -135,25 +137,46 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
     for m in greet { send_all(fd, m)? }
     let last_send = now_ns()
     let last_data = now_ns()
+    // the piece most recently read from disk, to serve consecutive blocks without re-reading
+    let cache_index: u64 = std.u64.MAX
+    let cache: Vec<u8> = []
+    let tx = std.bytes.Bytes.with_capacity(1 << 20)
     while true {
         let now = now_ns()
         let out = std.sync.Shared.with_mutex(s, { mut st => tick_peer(mut st, hello.tid, hello.pid, now) })
         if out.stop { break }
-        for m in out.msgs { send_all(fd, m)?; last_send = now }
+        tx.clear()
+        for m in out.msgs { tx.push_bytes(m) }
+        let sent_up: u64 = 0
         if out.layout is .Some(l) {
             for u in out.uploads {
-                let block = l.read(u.index.to_u64() * l.piece_length + u.begin.to_u64(), u.length.to_u64()) catch { _ => continue }
-                send_all(fd, wire.encode(.Piece { index: u.index, begin: u.begin, block: move block }))?
-                last_send = now
-                std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, u.length.to_u64()) })
+                let idx = u.index.to_u64()
+                if idx != cache_index {
+                    let plen = std.num.min(l.piece_length, l.total - idx * l.piece_length)
+                    cache = l.read(idx * l.piece_length, plen) catch { _ => continue }
+                    cache_index = idx
+                }
+                let b = u.begin.to_u64()
+                let e = b + u.length.to_u64()
+                if e > cache.len() { continue }
+                tx.push_u32_be(9 + u.length)
+                tx.push_byte(7)
+                tx.push_u32_be(u.index)
+                tx.push_u32_be(u.begin)
+                tx.push_bytes(cache.view_of()[b..e])
+                sent_up += u.length.to_u64()
             }
         }
+        if tx.len() > 0 { send_all(fd, tx.view_of())?; last_send = now }
+        if sent_up > 0 { std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, sent_up) }) }
         if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive))?; last_send = now }
         if out.throttle_dl {
             std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
             continue
         }
-        let got = recv_some(fd, mut buf, 250)?
+        let buffered = (try wire.frame_len(buf.view_of())) is .Ok(.Some(_))
+        let wait: i64 = if out.more_uploads { 0 } else { 250 }
+        let got = buffered || recv_some(fd, mut buf, wait)?
         if !got {
             if now - last_data > 180_000_000_000 { fail .Protocol { detail: "idle" } }
             continue
@@ -163,23 +186,27 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
         let finished: Vec<Finished> = []
         let consumed: u64 = 0
         let err: Option<str> = .None
-        std.sync.Shared.with_mutex(s, { mut st =>
-            loop (pos: u64 = 0) {
-                let view = buf.view_of()[pos..buf.len()]
-                let fl = try wire.frame_len(view)
-                let n = match fl {
-                    .Ok(.Some(n)) => n,
-                    .Ok(.None) => break,
-                    .Err(_) => { err = .Some("frame too large"); break }
-                }
-                let msg = try wire.decode(view[4..n])
-                if msg is .Ok(m) {
+        let msgs: Vec<wire.Message> = []
+        loop (pos: u64 = 0) {
+            let view = buf.view_of()[pos..buf.len()]
+            let fl = try wire.frame_len(view)
+            let n = match fl {
+                .Ok(.Some(n)) => n,
+                .Ok(.None) => break,
+                .Err(_) => { err = .Some("frame too large"); break }
+            }
+            let msg = try wire.decode(view[4..n])
+            if msg is .Ok(m) { msgs.push(move m) }
+            consumed = pos + n
+            continue(pos + n)
+        }
+        if !msgs.is_empty() {
+            std.sync.Shared.with_mutex(s, { mut st =>
+                for m in move msgs {
                     if handle_msg(mut st, hello.tid, hello.pid, move m) is .Some(f) { finished.push(move f) }
                 }
-                consumed = pos + n
-                continue(pos + n)
-            }
-        })
+            })
+        }
         if err is .Some(e) { fail .Protocol { detail: move e } }
         if consumed > 0 { drop_front(mut buf, consumed) }
         for f in move finished {
@@ -289,6 +316,7 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
         let n = t.piece_count()
         let bf = wire.Bitfield.from_bytes(t.peers[pi].raw_have, n)
         t.peers[pi].have = move bf
+        t.peers[pi].have_ver += 1
         let snapshot = t.peers[pi].have.clone()
         let all = t.peers[pi].has_all
         t.add_availability(PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, have: move snapshot, has_all: all }, 1)
@@ -296,7 +324,7 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
     let p_out = std.mem.take(mut t.peers[pi].outbox)
     for m in move p_out { out.msgs.push(move m) }
     // interest
-    let want = t.interesting(t.peers[pi])
+    let want = t.interest_of(pi)
     if want != t.peers[pi].am_interested {
         t.peers[pi].am_interested = want
         out.msgs.push(wire.encode(if want { .Interested } else { .NotInterested }))
@@ -374,14 +402,18 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
     }
     // uploads
     if !t.peers[pi].am_choking && !t.peers[pi].uploads.is_empty() && ul_global_ok && t.ul_bucket.take(now, 0) {
-        let n = std.num.min(t.peers[pi].uploads.len(), 8)
-        for k in 0..n {
-            let u = t.peers[pi].uploads[k]
-            let _ = t.ul_bucket.take(now, u.length.to_u64())
+        // up to 2 MiB per batch, while the rate limits allow
+        let n: u64 = 0
+        let total = t.peers[pi].uploads.len()
+        while n < total && n < 128 {
+            let u = t.peers[pi].uploads[n]
+            n += 1
             out.uploads.push(u)
+            if !t.ul_bucket.take(now, u.length.to_u64()) { break }
         }
-        let rest = t.peers[pi].uploads.slice(n, t.peers[pi].uploads.len())
+        let rest = t.peers[pi].uploads.slice(n, total)
         t.peers[pi].uploads = move rest
+        out.more_uploads = !t.peers[pi].uploads.is_empty()
         if t.layout is .Some(l) { out.layout = .Some(l.clone()) }
     }
     move out
@@ -420,6 +452,7 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
             if has_meta {
                 if !t.peers[pi].have.has(i) && i < t.piece_count() {
                     t.peers[pi].have.set(i)
+                    t.peers[pi].have_ver += 1
                     if t.availability.len() == t.piece_count() { t.availability[i] += 1 }
                 }
             } else {
@@ -432,12 +465,14 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
             if has_meta {
                 let bf = wire.Bitfield.from_bytes(bits, t.piece_count())
                 t.peers[pi].have = move bf
+                t.peers[pi].have_ver += 1
                 let snapshot = t.peers[pi].have.clone()
                 t.add_availability(PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, have: move snapshot }, 1)
             } else { t.peers[pi].raw_have = move bits }
         }
         .HaveAll => {
             t.peers[pi].has_all = true
+            t.peers[pi].have_ver += 1
             if has_meta { t.add_availability(PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, has_all: true }, 1) }
         }
         .HaveNone => {}
@@ -546,6 +581,8 @@ pub fn attach_meta(mut t: TorrentRec, move info: metainfo.Info) {
     t.availability = Vec.filled(n, 0)
     t.layout = .Some(move layout)
     t.meta = .Some(move info)
+    t.refresh_prio()
+    t.prio_ver += 1
     t.meta_pieces = []
     t.check_requested = true
     t.dirty = true

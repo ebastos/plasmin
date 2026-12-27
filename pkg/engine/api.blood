@@ -210,6 +210,8 @@ priv fn set_layout_prio(mut t: TorrentRec, f: u64, prio: u8) {
         let nl = l.clone()
         nl.priority[f] = prio
         t.layout = .Some(move nl)
+        t.refresh_prio()
+        t.prio_ver += 1
     }
 }
 

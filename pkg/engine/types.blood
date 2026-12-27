@@ -112,6 +112,10 @@ pub struct PeerRec {
     pub optimistic: bool = false,
     pub kill: bool = false,
     pub outbox: Vec<Vec<u8>> = [],
+    /// Bumped whenever the peer's piece set changes.
+    pub have_ver: u64 = 1,
+    pub interest_ours: u64 = std.u64.MAX,
+    pub interest_theirs: u64 = 0,
     pub last_recv_ns: u64 = 0,
     pub last_piece_ns: u64 = 0,
     pub choked_since_ns: u64 = 0,
@@ -149,6 +153,11 @@ pub struct TorrentRec {
     pub have_log: Vec<u32> = [],
     pub jobs: Vec<PieceJob> = [],
     pub writing: Vec<u64> = [],
+    /// Cached highest file priority per piece (0 = not wanted); rebuilt by `refresh_prio`.
+    pub piece_prio: Vec<u8> = [],
+    /// Pieces with an open job or being written.
+    pub inflight: Vec<bool> = [],
+    pub prio_ver: u64 = 0,
     pub availability: Vec<u32> = [],
     pub file_prio: Vec<u8> = [],
     pub select_only: Vec<u64> = [],
@@ -261,10 +270,12 @@ pub fn TorrentRec.completed_bytes(t: TorrentRec) -> u64 {
 /// Bytes of wanted files still missing.
 pub fn TorrentRec.left_bytes(t: TorrentRec) -> u64 {
     let .Some(m) = t.meta else { return 0 }
-    let .Some(l) = t.layout else { return 0 }
     let n: u64 = 0
+    let cached = t.piece_prio.len() == m.piece_count()
     for i in 0..m.piece_count() {
-        if !t.have.has(i) && l.piece_wanted(i) { n += m.piece_size(i) }
+        if t.have.has(i) { continue }
+        let wanted = if cached { t.piece_prio[i] > 0 } else if t.layout is .Some(l) { l.piece_wanted(i) } else { false }
+        if wanted { n += m.piece_size(i) }
     }
     n
 }

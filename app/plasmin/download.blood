@@ -74,6 +74,7 @@ pub fn cmd_download(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, 
         let p = source_params(src)?
         p.sequential = a.flag("sequential")
         p.first_last = a.flag("first-last")
+        p.skip_check = a.flag("skip-check")
         let h = engine.add_torrent(mut st, move p, engine.unix_now()) catch { e => fail .Usage { msg: "$e" } }
         std.sys.Stdio.eprintln("added $h")
     }

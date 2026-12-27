@@ -177,6 +177,8 @@ pub fn claim_check(mut st: Session) -> Option<(u64, metainfo.Info, storage.Layou
         t.check_requested = false
         t.state = .Checking
         t.jobs.clear()
+        t.writing.clear()
+        t.inflight = Vec.filled(t.piece_count(), false)
         return .Some((t.id, m.clone(), l.clone()))
     }
     .None
