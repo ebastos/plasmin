@@ -30,16 +30,24 @@ priv fn send_all(fd: std.os.Fd, b: [u8]) needs { std.sys.Net, std.sys.Clock } fa
     if b.is_empty() { return }
     let tx = std.bytes.Bytes.new()
     tx.push_bytes(b)
+    send_bytes(fd, tx)?
+}
+
+/// Sends all of `tx` without copying it. A full socket is retried after a short nap that
+/// grows from 0.2 ms to 5 ms: a fixed long nap caps a fast link at one socket buffer per nap.
+priv fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     let start = std.sys.Clock.now()
+    let nap: i64 = 200_000
     loop (at: u64 = 0) {
         if at >= tx.len() { break }
         let r = try std.sys.Net.send_from(fd, tx, at)
         match r {
-            .Ok(n) => continue(at + n),
+            .Ok(n) => { nap = 200_000; continue(at + n) }
             .Err(e) => {
                 if e.kind != .WouldBlock { fail io(e) }
                 if std.sys.Clock.now() - start > 60_000_000_000 { fail .Protocol { detail: "send stalled" } }
-                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                std.sys.Clock.sleep(std.time.Duration { ns: nap })
+                nap = std.num.min(nap * 2, 5_000_000)
                 continue(at)
             }
         }
@@ -187,7 +195,7 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Sha
             tx.push_bytes(cache.view_of()[b..e])
             sent_up += u.length.to_u64()
         }
-        if tx.len() > 0 { send_all(fd, tx.view_of())?; last_send = now }
+        if tx.len() > 0 { send_bytes(fd, tx)?; last_send = now }
         if sent_up > 0 { std.sync.Shared.with_mutex(s, { mut st => count_upload(mut st, hello.tid, hello.pid, sent_up) }) }
         if now - last_send > 90_000_000_000 { send_all(fd, wire.encode(.KeepAlive))?; last_send = now }
         if out.throttle_dl {
