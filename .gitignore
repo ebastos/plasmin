@@ -1,3 +1,7 @@
 bin/
 .blood/
 *.tmp
+AGENTS.md
+agony/
+faults/
+agony_tests.blood
