@@ -51,6 +51,7 @@ usage: plasmin <command> [options]
 Local commands:
   download <magnet|hash|url|file>...  download now, exit when done (--seed keeps seeding)
         -o DIR  --port N  --sequential  --first-last  --max-peers N  --quiet
+        --state DIR  --skip-check  --no-dht
   daemon                         run the engine with the web UI and Web API
         --state DIR  --port N  --web-port N  --web-address ADDR  -o DIR
   info <file.torrent>            show torrent contents

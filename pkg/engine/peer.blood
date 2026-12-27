@@ -215,9 +215,10 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
             continue(pos + n)
         }
         if !msgs.is_empty() {
+            let got_ns = last_data
             std.sync.Shared.with_mutex(s, { mut st =>
                 for m in move msgs {
-                    if handle_msg(mut st, hello.tid, hello.pid, move m) is .Some(f) { finished.push(move f) }
+                    if handle_msg(mut st, hello.tid, hello.pid, move m, got_ns) is .Some(f) { finished.push(move f) }
                 }
             })
         }
@@ -228,7 +229,8 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
             if ok { f.layout.write(f.index * f.layout.piece_length, f.data) catch { e => {
                 std.sync.Shared.with_mutex(s, { mut st => set_error(mut st, hello.tid, "write failed: ${e.kind}") })
             } } }
-            std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, f.index, ok, f.data.len(), f.senders) })
+            let done_ns = now_ns()
+            std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, f.index, ok, f.data.len(), f.senders, done_ns) })
         }
     }
 }
@@ -261,8 +263,9 @@ priv fn count_upload_t(mut t: TorrentRec, pid: u64, n: u64) {
     if t.find_peer(pid) is .Some(pi) { t.peers[pi].uploaded += n; t.peers[pi].ul_window += n }
 }
 
-priv fn finish_piece(mut st: Session, tid: u64, index: u64, ok: bool, len: u64, senders: Vec<u64>) {
+priv fn finish_piece(mut st: Session, tid: u64, index: u64, ok: bool, len: u64, senders: Vec<u64>, now: u64) {
     let .Some(ti) = st.find_id(tid) else { return }
+    if ok { st.torrents[ti].last_verified_ns = now }
     let note = finish_piece_t(mut st.torrents[ti], index, ok, len, senders)
     if !note.is_empty() { st.push_log(note) }
 }
@@ -471,9 +474,10 @@ priv fn remove_outstanding(mut p: PeerRec, index: u32, begin: u32) -> u32 {
 }
 
 /// Applies one message. Returns a finished piece to verify and write.
-priv fn handle_msg(mut st: Session, tid: u64, pid: u64, move m: wire.Message) -> Option<Finished> {
+priv fn handle_msg(mut st: Session, tid: u64, pid: u64, move m: wire.Message, now: u64) -> Option<Finished> {
     let .Some(ti) = st.find_id(tid) else { return .None }
     let r = handle_msg_t(mut st.torrents[ti], pid, move m)
+    if r.1 > 0 && st.torrents[ti].first_block_ns == 0 { st.torrents[ti].first_block_ns = now }
     st.dl_total += r.1
     st.dl_bucket.tokens -= r.1.to_i64()
     move r.0

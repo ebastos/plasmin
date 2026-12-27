@@ -1,29 +1,139 @@
-#!/bin/bash
-# Loopback throughput benchmark: one seeder, one leecher, a 1 GiB file.
+#!/usr/bin/env bash
+# Loopback throughput benchmark: N Plasmin seeders -> one Plasmin leecher.
+#
+#   tools/bench.sh                          one seeder, 1 GiB of random data, 3 runs
+#   N=8 tools/bench.sh                      eight seeders
+#   SIZE_MB=256 PIECE=262144 RUNS=5 tools/bench.sh
+#
+# Speed is read from the leecher's own "done:" line, which runs from the first block received
+# to the last piece written. Process startup, peer discovery and shutdown are not counted.
+# CPU time is for the whole leecher process. Every run compares the result with the source
+# byte for byte, and the script exits non-zero if any run fails.
+#
+# Variables: B (binary), D (work dir), N (seeders), SIZE_MB, PIECE (bytes, default automatic),
+# RUNS, T (seconds allowed per run), BASE (first TCP port; the leecher uses BASE, seeders BASE+1..).
 set -u
-B=${B:-/Users/main/src/plasmin/bin/plasmin}
-D=/tmp/bench
-pkill -f "plasmin-bench" 2>/dev/null; sleep 1
-rm -rf $D/leech $D/state; mkdir -p $D/leech $D/state
-(set -m; exec -a plasmin-bench-seed $B download $D/${TOR:-big.torrent} -o $D/seed --seed --port 52001 --state $D/state/s1 --skip-check > $D/seed.log 2>&1 &)
-# wait for the seeder's hash check
-for i in $(seq 1 120); do grep -q "stalledUP\|uploading" $D/seed.log && break; sleep 0.5; done
-start=$(date +%s.%N 2>/dev/null || python3 -c 'import time;print(time.time())')
-start=$(python3 -c 'import time;print(time.time())')
-timeout_s=${T:-120}
-( exec -a plasmin-bench-leech $B download "magnet:?xt=urn:btih:${IH:-226768fa3533d4e76c1be82c3a0a28065de81bec}&x.pe=127.0.0.1:52001" -o $D/leech --port 52002 --state $D/state/s2 > $D/leech.log 2>&1 ) &
-lp=$!
-for i in $(seq 1 $((timeout_s*2))); do kill -0 $lp 2>/dev/null || break; sleep 0.5; done
-end=$(python3 -c 'import time;print(time.time())')
-kill $lp 2>/dev/null
-pkill -f plasmin-bench-seed
-size=$(stat -f %z $D/leech/big.bin 2>/dev/null || echo 0)
-python3 - "$start" "$end" <<PY
-import sys,re
-s,e=float(sys.argv[1]),float(sys.argv[2])
-log=open("$D/leech.log").read()
-m=re.findall(r'(\d+\.\d)% ',log)
-pct=float(m[-1]) if m else 0
-mib=1024*pct/100
-print(f"done {pct}% in {e-s:.1f}s -> {mib/(e-s):.1f} MiB/s")
-PY
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+B=${B:-$ROOT/bin/plasmin}
+D=${D:-/tmp/plasmin-bench}
+N=${N:-1}
+SIZE_MB=${SIZE_MB:-1024}
+PIECE=${PIECE:-}
+RUNS=${RUNS:-3}
+T=${T:-120}
+BASE=${BASE:-52100}
+
+[ -x "$B" ] || { echo "bench: no binary at $B (build it, or set B=)" >&2; exit 2; }
+
+DATA=$D/seed/bench-$SIZE_MB.bin
+TOR=$D/bench-$SIZE_MB-${PIECE:-auto}.torrent
+pids=""
+
+cleanup() {
+  for p in $pids; do
+    pkill -P "$p" 2>/dev/null
+    kill "$p" 2>/dev/null
+  done
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+mkdir -p "$D/seed" "$D/state"
+
+# test data and its torrent, made once and reused
+want=$((SIZE_MB * 1048576))
+have=$({ wc -c < "$DATA"; } 2>/dev/null | tr -d ' ')
+if [ "${have:-0}" != "$want" ]; then
+  echo "bench: writing $SIZE_MB MiB of random data to $DATA"
+  dd if=/dev/urandom of="$DATA" bs=1048576 count="$SIZE_MB" 2>/dev/null || { echo "bench: cannot write $DATA" >&2; exit 2; }
+  rm -f "$TOR"
+fi
+if [ ! -f "$TOR" ] || [ "$DATA" -nt "$TOR" ]; then
+  if [ -n "$PIECE" ]; then
+    "$B" create "$DATA" -o "$TOR" --piece-size "$PIECE" > /dev/null || { echo "bench: cannot create $TOR" >&2; exit 2; }
+  else
+    "$B" create "$DATA" -o "$TOR" > /dev/null || { echo "bench: cannot create $TOR" >&2; exit 2; }
+  fi
+fi
+IH=$("$B" magnet "$TOR" | sed -n 's/.*btih:\([0-9a-fA-F]\{40\}\).*/\1/p' | head -1)
+[ -n "$IH" ] || { echo "bench: cannot read the info hash of $TOR" >&2; exit 2; }
+
+# seeders
+magnet="magnet:?xt=urn:btih:$IH"
+i=1
+while [ "$i" -le "$N" ]; do
+  port=$((BASE + i))
+  rm -rf "$D/state/seed$i"
+  "$B" download "$TOR" -o "$D/seed" --seed --skip-check --no-dht --port "$port" --state "$D/state/seed$i" > "$D/seed$i.log" 2>&1 &
+  pids="$pids $!"
+  magnet="$magnet&x.pe=127.0.0.1:$port"
+  i=$((i + 1))
+done
+i=1
+while [ "$i" -le "$N" ]; do
+  tries=0
+  until grep -q "stalledUP\|uploading" "$D/seed$i.log" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 300 ]; then
+      echo "bench: seeder $i did not start; last lines of $D/seed$i.log:" >&2
+      tr '\r' '\n' < "$D/seed$i.log" | tail -3 >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+  i=$((i + 1))
+done
+
+echo "bench: $SIZE_MB MiB, $N seeder(s), $RUNS run(s), $("$B" info "$TOR" 2>/dev/null | grep -i 'piece' | head -1 | sed 's/^ *//')"
+
+field() { printf '%s\n' "$1" | sed -n "s/$2/\\1/p"; }
+
+rates=""
+failed=0
+run=1
+while [ "$run" -le "$RUNS" ]; do
+  rm -rf "$D/leech" "$D/state/leech"
+  mkdir -p "$D/leech"
+  TIMEFORMAT='%U %S'
+  ( { time "$B" download "$magnet" -o "$D/leech" --no-dht --port "$BASE" --state "$D/state/leech" > "$D/leech.log" 2>&1; } 2> "$D/time.txt" ) &
+  lp=$!
+  pids="$pids $lp"
+  waited=0
+  while kill -0 "$lp" 2>/dev/null; do
+    if [ "$waited" -ge $((T * 5)) ]; then
+      pkill -P "$lp" 2>/dev/null
+      kill "$lp" 2>/dev/null
+      break
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  wait "$lp" 2>/dev/null
+
+  line=$(tr '\r' '\n' < "$D/leech.log" | grep '^done: ' | tail -1)
+  rate=$(field "$line" '.* s, \([0-9.]*\) MiB\/s;.*')
+  secs=$(field "$line" '.* bytes in \([0-9.]*\) s, .*')
+  first=$(field "$line" '.*first data after \([0-9.]*\) s.*')
+  wasted=$(field "$line" '.*wasted \([0-9]*\) bytes.*')
+  mem=$(field "$line" '.*peak memory \([0-9]*\) MiB.*')
+  cpu=$(awk '{ printf "%.2f", $1 + $2 }' "$D/time.txt" 2>/dev/null)
+  per_gib=$(awk -v c="${cpu:-0}" -v m="$SIZE_MB" 'BEGIN { printf "%.2f", c * 1024 / m }')
+  if [ -z "$rate" ]; then
+    echo "run $run: FAILED, no completion within $T s; last lines of $D/leech.log:"
+    tr '\r' '\n' < "$D/leech.log" | tail -3 | cut -c1-200
+    failed=1
+  elif ! cmp -s "$DATA" "$D/leech/$(basename "$DATA")"; then
+    echo "run $run: FAILED, the downloaded file differs from the source"
+    failed=1
+  else
+    echo "run $run: $rate MiB/s  ($secs s, first data after $first s, cpu $cpu s = $per_gib s/GiB, peak memory $mem MiB, wasted $wasted bytes)  verified"
+    rates="$rates $rate"
+  fi
+  run=$((run + 1))
+done
+
+if [ "$failed" -ne 0 ]; then exit 1; fi
+count=$(printf '%s\n' $rates | wc -l | tr -d ' ')
+median=$(printf '%s\n' $rates | sort -n | sed -n "$(((count + 1) / 2))p")
+echo "median: $median MiB/s"

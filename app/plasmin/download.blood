@@ -31,6 +31,30 @@ priv fn progress_line(st: engine.Session) -> str {
     move out
 }
 
+/// Nanoseconds as seconds with three decimals: `1.632`.
+priv fn secs(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    let frac = ms % 1000
+    "${ms / 1000}.${if frac < 100 { "0" } else { "" }}${if frac < 10 { "0" } else { "" }}$frac"
+}
+
+/// One line per finished download, timed from the first block received to the last piece
+/// written, so startup and shutdown do not count. `tools/bench.sh` reads this line.
+pub fn summary_lines(st: engine.Session) -> Vec<str> {
+    let out: Vec<str> = []
+    let rss = (std.perf.peak_rss_bytes() ?? 0) / (1 << 20)
+    for t in st.torrents {
+        if !t.is_finished() || t.first_block_ns == 0 || t.last_verified_ns <= t.first_block_ns { continue }
+        let ns = t.last_verified_ns - t.first_block_ns
+        let bytes = t.downloaded_session
+        // tenths of a MiB per second
+        let rate10 = (bytes.to_f64() * 10.0 * 1_000_000_000.0 / (1048576.0 * ns.to_f64())).to_u64()
+        let wait = if t.first_block_ns > st.started_ns { t.first_block_ns - st.started_ns } else { 0 }
+        out.push("done: ${t.name}: $bytes bytes in ${secs(ns)} s, ${rate10 / 10}.${rate10 % 10} MiB/s; first data after ${secs(wait)} s; wasted ${t.wasted} bytes; peak memory $rss MiB")
+    }
+    move out
+}
+
 priv fn reporter(move s: std.sync.Shared<std.sync.Mutex<engine.Session>>, quiet: bool) needs { std.sys.Clock, std.sys.Stdio } {
     let last_log: u64 = 0
     while true {
@@ -68,6 +92,7 @@ pub fn cmd_download(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, 
     st.settings.save_path = a.opt("o") ?? a.opt("output") ?? "."
     st.settings.listen_port = (std.num.parse_u64(a.opt("port") ?? "6881") ?? 6881).to_u16()
     st.settings.queueing_enabled = false
+    if a.flag("no-dht") { st.settings.dht = false }
     if a.opt("max-peers") is .Some(m) { st.settings.max_connec_per_torrent = std.num.parse_u64(m) ?? 100 }
     let seed = a.flag("seed")
     for src in a.pos {
@@ -86,5 +111,7 @@ pub fn cmd_download(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, 
         if r is .Err(e) { std.sys.Stdio.eprintln("engine stopped: ${e.kind}") ; std.sync.Shared.with_mutex(s, { mut st => st.shutdown = true }) }
         rep.join_ok()
     }
+    let lines = std.sync.Shared.with_mutex(s, { st => summary_lines(st) })
+    for l in lines { std.sys.Stdio.eprintln(l) }
     std.sync.Shared.release_mutex(move s)
 }

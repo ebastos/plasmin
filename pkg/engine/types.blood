@@ -223,6 +223,10 @@ pub struct TorrentRec {
     pub temp_dir: str = "",
     /// Byte budget for open piece buffers; copied from settings by the manager.
     pub inflight_budget: u64 = 268435456,
+    /// Monotonic time of the first block received and of the latest piece verified and written,
+    /// for measuring transfer speed without startup and shutdown time.
+    pub first_block_ns: u64 = 0,
+    pub last_verified_ns: u64 = 0,
     /// Finished while in temp; the manager worker moves files to `save_path`.
     pub move_pending: bool = false,
 }
