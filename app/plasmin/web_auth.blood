@@ -23,11 +23,31 @@ priv fn host_name(authority: str) -> str {
 }
 
 /// Authority (`host[:port]`) of an `Origin` or `Referer` value, lowercased.
+/// Stops at `/`, `?`, or `#` and strips any RFC 3986 userinfo up to the last `@`.
 priv fn authority_of(url: str) -> str {
     let u = std.text.ascii_lower_str(url.trim())
-    let rest: str = if (try u.find("://")) is .Ok(i) { u[i + 3..u.len()].clone() } else { u.clone() }
-    if (try rest.find("/")) is .Ok(j) { return rest[0..j].clone() }
-    move rest
+    let start: u64 = 0
+    if (try u.find("://")) is .Ok(i) {
+        let has_delim = false
+        for k in 0..i {
+            let c = u.byte(k)
+            if c == '/' || c == '\\' || c == '?' || c == '#' { has_delim = true; break }
+        }
+        if !has_delim { start = i + 3 }
+    }
+    let end = u.len()
+    for i in start..u.len() {
+        let c = u.byte(i)
+        if c == '/' || c == '?' || c == '#' { end = i; break }
+    }
+    let at: Option<u64> = .None
+    for i in start..end {
+        let c = u.byte(i)
+        if c == '\\' { return "" }
+        if c == '@' { at = .Some(i) }
+    }
+    if at is .Some(p) { start = p + 1 }
+    u[start..end].clone()
 }
 
 /// Whether `name` is in the `;`-separated list. `*.example.com` matches subdomains;

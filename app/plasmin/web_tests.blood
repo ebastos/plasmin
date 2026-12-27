@@ -35,6 +35,56 @@ test "cross-origin requests are refused, tools without browser headers pass" {
     assert !same_origin("*", "127.0.0.1:8080", .Some("https://evil.example"), none, none)
 }
 
+test "authority_of and same_origin handle userinfo, query, fragment, and backslash tricks" {
+    let none: Option<str> = .None
+    let domains = "nas.lan; *.home.example"
+    let host = "127.0.0.1:8080"
+
+    // RFC 3986 authority extraction stops at `/`, `?`, `#`, strips userinfo up to last `@`, rejects `\`
+    assert authority_of("http://nas.lan:80@evil.example/p") == "evil.example"
+    assert authority_of("http://nas.lan@evil.example/p") == "evil.example"
+    assert authority_of("http://user:pass@nas.lan:80@evil.example/p") == "evil.example"
+    assert authority_of("http://127.0.0.1:8080@evil.example") == "evil.example"
+    assert authority_of("http://user:pass@127.0.0.1:8080?q=1#f") == "127.0.0.1:8080"
+    assert authority_of("http://nas.lan?evil.example") == "nas.lan"
+    assert authority_of("http://nas.lan#evil.example") == "nas.lan"
+    assert authority_of("http://evil.example?http://nas.lan") == "evil.example"
+    assert authority_of("http://evil.example#http://nas.lan") == "evil.example"
+    assert authority_of("http://evil.example?@127.0.0.1:8080") == "evil.example"
+    assert authority_of("http://evil.example#@127.0.0.1:8080") == "evil.example"
+    assert authority_of("evil.example?next=http://nas.lan") == "evil.example"
+    assert authority_of("http://nas.lan:80@") == ""
+    assert authority_of("http://evil.example\\@nas.lan") == ""
+    assert authority_of("http://nas.lan\\@evil.example") == ""
+
+    // CSRF bypasses via userinfo (`@`) must be refused in both Referer and Origin
+    for url in [
+        "http://nas.lan:80@evil.example/p",
+        "http://nas.lan@evil.example/p",
+        "http://user:pass@nas.lan:80@evil.example/p",
+        "https://box.home.example:443@evil.example",
+        "http://127.0.0.1:8080@evil.example",
+        "http://nas.lan:80@",
+        "http://evil.example?http://nas.lan",
+        "http://evil.example#http://nas.lan",
+        "http://evil.example?@127.0.0.1:8080",
+        "http://evil.example#@127.0.0.1:8080",
+        "evil.example?next=http://nas.lan",
+        "http://evil.example\\@nas.lan",
+        "http://nas.lan\\@evil.example",
+    ] {
+        assert !same_origin(domains, host, .Some(url.clone()), none, none)
+        assert !same_origin(domains, host, none, .Some(url.clone()), none)
+    }
+
+    // Valid authorities terminated by `?` or `#` without `/` still pass
+    assert same_origin(domains, host, .Some("http://127.0.0.1:8080?x=1"), none, none)
+    assert same_origin(domains, host, none, .Some("http://127.0.0.1:8080#frag"), none)
+    assert same_origin(domains, host, none, .Some("http://nas.lan?x=1"), none)
+    assert same_origin(domains, host, none, .Some("http://nas.lan#frag"), none)
+    assert same_origin(domains, host, .Some("http://evil.example@127.0.0.1:8080"), none, none)
+}
+
 test "only reads are allowed over GET" {
     assert read_only("torrents/info")
     assert read_only("sync/maindata")
