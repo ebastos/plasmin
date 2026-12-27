@@ -380,10 +380,10 @@ priv fn PiecePicker.next_in_order(mut pk: PiecePicker, has_all: bool, peer_have:
 /// Whether we want anything the peer has.
 pub fn PiecePicker.interesting(pk: PiecePicker, has_all: bool, peer_have: wire.Bitfield) -> bool {
     let n = pk.piece_count
-    if pk.piece_prio.len() != n { return false }
-    if has_all && !pk.pick_dirty && pk.pick_slot.len() == n { return pk.pick_count > 0 || !pk.jobs.is_empty() }
+    if pk.piece_prio.len() != n || pk.wanted_left_bytes == 0 { return false }
+    if has_all { return true }
     for i in 0..n {
-        if pk.piece_prio[i] > 0 && !pk.have.has(i) && (has_all || peer_have.has(i)) { return true }
+        if pk.piece_prio[i] > 0 && !pk.have.has(i) && peer_have.has(i) { return true }
     }
     false
 }

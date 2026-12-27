@@ -1,0 +1,140 @@
+namespace engine
+
+priv fn picker_test_info(lens: [u64], plen: u64) -> metainfo.Info fails { metainfo.Error } {
+    let total: u64 = 0
+    let files: Vec<bencode.Value> = []
+    for k in 0..lens.len() {
+        total += lens[k]
+        files.push(.Dict([
+            bencode.entry("length", .Int(lens[k].to_i64())),
+            bencode.entry("path", .List([bencode.str_value("p$k.bin")])),
+        ]))
+    }
+    let n_pieces = (total + plen - 1) / plen
+    let pieces: Vec<u8> = Vec.filled(n_pieces * 20, 3)
+    let info: bencode.Value = .Dict([
+        bencode.entry("files", .List(move files)),
+        bencode.entry("name", bencode.str_value("pkreg")),
+        bencode.entry("piece length", .Int(plen.to_i64())),
+        bencode.entry("pieces", .Bytes(move pieces)),
+    ])
+    metainfo.parse_info(bencode.encode(info))?
+}
+
+priv fn picker_test_ctx(pid: u64, has_all: bool) -> PickContext {
+    PickContext {
+        pid,
+        has_all,
+        parole: false,
+        outstanding_empty: true,
+        senders: 1,
+        inflight_budget: 1024 * 1024,
+        sequential: false,
+        first_last: false,
+    }
+}
+
+test "interesting is false when open job remains after skipping all files" {
+    let info = picker_test_info([3 * wire.BLOCK_SIZE, 3 * wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8, 0u8], false)
+    let empty = wire.Bitfield.new(pk.piece_count)
+    let full = wire.Bitfield.new(pk.piece_count)
+    for i in 0..pk.piece_count { full.set(i) }
+
+    // Open a piece job for file 0
+    let reqs = pk.pick(picker_test_ctx(1, true), empty, layout, 1)
+    assert reqs.len() == 1
+    assert !pk.jobs.is_empty()
+    assert pk.interesting(true, empty)
+
+    // Lower file 0 priority to 0 while the job is still open in pk.jobs
+    pk.set_file_prios(layout, [0u64], 0, false)
+    assert !pk.jobs.is_empty()
+    assert pk.wanted_left_bytes == 0
+    assert !pk.pick_dirty
+    assert !pk.interesting(true, empty)
+    assert !pk.interesting(true, full)
+    assert !pk.interesting(false, full)
+    assert !pk.interesting(false, empty)
+}
+
+test "interesting is false when open job remains after set_have marks last piece had" {
+    let info = picker_test_info([2 * wire.BLOCK_SIZE], 2 * wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8], false)
+    let empty = wire.Bitfield.new(pk.piece_count)
+    let full = wire.Bitfield.new(pk.piece_count)
+    full.set(0)
+
+    // Request only 1 of 2 blocks so the job stays open in pk.jobs
+    let reqs = pk.pick(picker_test_ctx(1, true), empty, layout, 1)
+    assert reqs.len() == 1
+    assert !pk.jobs.is_empty()
+    assert pk.interesting(true, empty)
+
+    // Mark piece 0 had while its job is still in pk.jobs
+    pk.set_have(0)
+    assert !pk.jobs.is_empty()
+    assert pk.wanted_left_bytes == 0
+    assert !pk.pick_dirty
+    assert !pk.interesting(true, empty)
+    assert !pk.interesting(true, full)
+    assert !pk.interesting(false, full)
+}
+
+test "interesting stays true while last wanted piece is in writing" {
+    let info = picker_test_info([wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8], false)
+    let empty = wire.Bitfield.new(pk.piece_count)
+    let full = wire.Bitfield.new(pk.piece_count)
+    full.set(0)
+
+    let reqs = pk.pick(picker_test_ctx(1, true), empty, layout, 1)
+    assert reqs.len() == 1
+    let payload: Vec<u8> = Vec.filled(wire.BLOCK_SIZE, 5)
+    let done = pk.store_block(1, 0, 0, payload)
+    assert done.is_some()
+
+    // Last wanted piece moved from jobs -> writing
+    assert pk.pick_count == 0
+    assert pk.jobs.is_empty()
+    assert pk.writing.len() == 1
+    assert !pk.pick_dirty
+    assert pk.wanted_left_bytes == wire.BLOCK_SIZE
+    assert pk.interesting(true, empty)
+    assert pk.interesting(false, full)
+    assert !pk.interesting(false, empty)
+
+    // Hash failure keeps the piece wanted
+    pk.piece_done(0, false)
+    assert pk.interesting(true, empty)
+
+    // Hash success marks piece had and drops interest to false
+    let reqs2 = pk.pick(picker_test_ctx(1, true), empty, layout, 1)
+    assert reqs2.len() == 1
+    let done2 = pk.store_block(1, 0, 0, payload)
+    assert done2.is_some()
+    pk.piece_done(0, true)
+    assert pk.wanted_left_bytes == 0
+    assert !pk.interesting(true, empty)
+    assert !pk.interesting(false, full)
+}
+
+test "interesting reflects wanted_left_bytes when pick_dirty is true" {
+    let info = picker_test_info([2 * wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8], false)
+    let empty = wire.Bitfield.new(pk.piece_count)
+
+    pk.refresh_prio(layout)
+    assert pk.pick_dirty
+    assert pk.interesting(true, empty)
+
+    pk.file_prio[0] = 0
+    pk.refresh_prio(layout)
+    assert pk.pick_dirty
+    assert pk.wanted_left_bytes == 0
+    assert !pk.interesting(true, empty)
+}
