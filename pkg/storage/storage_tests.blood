@@ -64,3 +64,23 @@ test "first_file and piece_priority without allocation" {
     l.priority[1] = 6
     assert l.piece_priority(0) == 6
 }
+
+test "writes refuse a symlink in place of a file, reads follow it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasmin")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let data = std.bytes.of_str("abcdefgh")
+        let info = two_file_info(data)?
+        let l = Layout.new(info, dir.path())
+        // "t/a" is a link to a file outside the torrent
+        let outside = std.path.join(dir.path(), "outside")
+        std.sys.Fs.write(outside, std.bytes.of_str("XYZ"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "t"))?
+        std.sys.Fs.symlink(outside, l.paths[0])?
+        let r = try l.write(0, data.view_of()[0..4])
+        assert r.is_err()
+        assert std.sys.Fs.read(outside)? == std.bytes.of_str("XYZ")
+        // linked data can still be read for seeding
+        assert l.read(0, 3)? == std.bytes.of_str("XYZ")
+    }
+}

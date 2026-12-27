@@ -34,7 +34,7 @@ test "pieces complete and jobs are removed" {
     let done: u64 = 0
     for r in reqs {
         let blk = data.view_of()[r.index.to_u64() * 32768 + r.begin.to_u64()..r.index.to_u64() * 32768 + r.begin.to_u64() + r.length.to_u64()]
-        if t.store_block(r.index, r.begin, blk) is .Some(fin) {
+        if t.store_block(9, r.index, r.begin, blk) is .Some(fin) {
             if t.meta is .Some(m) { assert sha1_eq(fin.1, m.piece_hash(fin.0)) }
             t.piece_done(fin.0, true)
             done += 1
@@ -96,4 +96,129 @@ test "incomplete folder is used for new downloads" {
     let i = st.find(h) ?? 0
     assert st.torrents[i].in_temp
     if st.torrents[i].layout is .Some(l) { assert l.root == "/tmp/inc" } else { assert false }
+}
+
+/// A two-piece torrent (32 KiB pieces) with peers `ids` connected, all holding every piece.
+priv fn swarm(data: [u8], ids: [u64]) -> TorrentRec fails { AddError } {
+    let st = Session { settings: Settings {}, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
+    let h = add_torrent(mut st, AddParams { torrent: tiny_torrent(data, 32768) }, 0)?
+    let t = st.torrents[st.find(h) ?? 0].clone()
+    t.check_requested = false
+    for id in ids { t.peers.push(PeerRec { id, addr: .V4 { ip: std.sys.Ipv4Addr { addr: id.to_u32() }, port: 6881 }, incoming: false, has_all: true, connected: true }) }
+    move t
+}
+
+/// Delivers `reqs` as peer `pid`, with correct data or zeros. Returns the pieces that completed.
+priv fn deliver_blocks(mut t: TorrentRec, pid: u64, reqs: [BlockReq], data: [u8], good: bool) -> Vec<(u64, bool, Vec<u64>)> {
+    let out: Vec<(u64, bool, Vec<u64>)> = []
+    for r in reqs {
+        let at = r.index.to_u64() * 32768 + r.begin.to_u64()
+        let blk: Vec<u8> = if good { data[at..at + r.length.to_u64()].to_vec() } else { Vec.filled(r.length.to_u64(), 0) }
+        if t.store_block(pid, r.index, r.begin, blk) is .Some(fin) {
+            let ok = if t.meta is .Some(m) { sha1_eq(fin.1, m.piece_hash(fin.0)) } else { false }
+            out.push((fin.0, ok, fin.2.clone()))
+        }
+    }
+    move out
+}
+
+test "a peer that sends a whole bad piece is banned" {
+    let data: Vec<u8> = Vec.filled(65536, 7)
+    let t = swarm(data, [5])?
+    let reqs = t.pick(0, 2)
+    assert reqs.len() == 2
+    let fin = deliver_blocks(mut t, 5, reqs, data, false)
+    assert fin.len() == 1
+    assert !fin[0].1
+    assert fin[0].2 == [5]
+    let note = finish_piece_t(mut t, fin[0].0, false, 32768, fin[0].2)
+    assert note.contains("banned")
+    assert t.peers[0].kill
+    assert t.banned.contains(t.peers[0].addr)
+    assert t.wasted == 32768
+    // the piece is free again and nobody is reserved for it
+    assert !t.have.has(fin[0].0)
+    assert !t.exclusive.contains(fin[0].0)
+}
+
+test "a bad piece with two senders is retried from one peer, senders go on parole" {
+    let data: Vec<u8> = Vec.filled(65536, 7)
+    let t = swarm(data, [5, 6, 7])?
+    // peer 5 takes the first block of a piece, peer 6 the second
+    let a = t.pick(0, 1)
+    let b = t.pick(1, 1)
+    assert a.len() == 1 && b.len() == 1
+    assert a[0].index == b[0].index
+    let piece = a[0].index.to_u64()
+    assert deliver_blocks(mut t, 5, a, data, true).is_empty()
+    let fin = deliver_blocks(mut t, 6, b, data, false)
+    assert fin.len() == 1 && !fin[0].1
+    assert fin[0].2.len() == 2
+    let note = finish_piece_t(mut t, piece, false, 32768, fin[0].2)
+    assert note.contains("2 senders")
+    // nobody is banned yet: we cannot tell which of the two lied
+    assert !t.peers[0].kill && !t.peers[1].kill
+    assert t.peers[0].parole && t.peers[1].parole && !t.peers[2].parole
+    assert t.exclusive.contains(piece)
+    // peer 7 opens the piece alone
+    let c = t.pick(2, 1)
+    assert c.len() == 1 && c[0].index.to_u64() == piece
+    assert t.jobs[0].solo == 7
+    // peers on parole may not join it, and blocks from them are refused
+    let other = t.pick(0, 4)
+    for r in other { assert r.index.to_u64() != piece }
+    let stray = BlockReq { index: piece.to_u32(), begin: 16384, length: 16384 }
+    assert deliver_blocks(mut t, 6, [stray], data, false).is_empty()
+    assert t.jobs.find_index({ j => j.index == piece && j.blocks[1] == 2 }).is_none()
+    // peer 7 finishes it cleanly
+    let rest = t.pick(2, 4)
+    let own: Vec<BlockReq> = [c[0]]
+    for r in rest { if r.index.to_u64() == piece { own.push(r) } }
+    let good = deliver_blocks(mut t, 7, own, data, true)
+    assert good.len() == 1 && good[0].1
+    assert good[0].2 == [7]
+    assert finish_piece_t(mut t, piece, true, 32768, good[0].2).is_empty()
+    assert t.have.has(piece)
+    assert !t.exclusive.contains(piece)
+}
+
+test "a peer on parole gets pieces of its own and is cleared by a clean one" {
+    let data: Vec<u8> = Vec.filled(65536, 7)
+    let t = swarm(data, [5, 6])?
+    t.peers[0].parole = true
+    let a = t.pick(0, 2)
+    assert a.len() == 2
+    assert t.jobs.len() == 1 && t.jobs[0].solo == 5
+    // the other peer opens a different piece and cannot help with the reserved one
+    let b = t.pick(1, 4)
+    for r in b { assert r.index != a[0].index }
+    let fin = deliver_blocks(mut t, 5, a, data, true)
+    assert fin.len() == 1 && fin[0].1
+    let _ = finish_piece_t(mut t, fin[0].0, true, 32768, fin[0].2)
+    assert !t.peers[0].parole
+}
+
+test "a reserved piece is dropped whole when its peer leaves" {
+    let data: Vec<u8> = Vec.filled(65536, 7)
+    let t = swarm(data, [5, 6])?
+    t.peers[0].parole = true
+    let a = t.pick(0, 1)
+    let piece = a[0].index.to_u64()
+    assert deliver_blocks(mut t, 5, a, data, true).is_empty()
+    t.release_peer(5)
+    assert t.jobs.is_empty()
+    assert !t.in_flight(piece)
+    // the next peer starts it from the first block
+    let b = t.pick(1, 4)
+    assert b.find_index({ r => r.index.to_u64() == piece && r.begin == 0 }).is_some()
+}
+
+test "a block of the wrong size is handed back" {
+    let data: Vec<u8> = Vec.filled(65536, 7)
+    let t = swarm(data, [5])?
+    let a = t.pick(0, 1)
+    let short: Vec<u8> = Vec.filled(100, 7)
+    assert t.store_block(5, a[0].index, a[0].begin, short).is_none()
+    assert t.jobs[0].blocks[0] == 0
+    assert t.jobs[0].received == 0
 }

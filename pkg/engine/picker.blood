@@ -63,7 +63,8 @@ priv fn edge_piece(l: storage.Layout, i: u64) -> bool {
 priv fn TorrentRec.open_job(mut t: TorrentRec, index: u64, pid: u64, want: u64, mut out: Vec<BlockReq>) {
     let plen = if t.meta is .Some(m) { m.piece_size(index) } else { 0 }
     let nb = block_count(plen)
-    let job = PieceJob { index, blocks: Vec.filled(nb, 0), owner: Vec.filled(nb, 0), data: Vec.filled(plen, 0) }
+    let alone = t.exclusive.contains(index) || (if t.find_peer(pid) is .Some(pi) { t.peers[pi].parole } else { false })
+    let job = PieceJob { index, blocks: Vec.filled(nb, 0), owner: Vec.filled(nb, 0), data: Vec.filled(plen, 0), solo: if alone { pid } else { 0 } }
     for b in 0..nb {
         if out.len() >= want { break }
         job.blocks[b] = 1
@@ -82,10 +83,13 @@ pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
     t.ensure_cache()
     let pid = t.peers[pi].id
     let all = t.peers[pi].has_all
+    let parole = t.peers[pi].parole
     // 1. continue open pieces, fewest missing blocks first, so pieces finish fast
     for j in mut t.jobs {
         if out.len() >= want { break }
         if !(all || t.peers[pi].have.has(j.index)) { continue }
+        // a reserved piece takes blocks from its one peer; a peer on parole joins no shared piece
+        if (j.solo != 0 && j.solo != pid) || (parole && j.solo != pid) { continue }
         for b in 0..j.blocks.len() {
             if out.len() >= want { break }
             if j.blocks[b] == 0 {
@@ -130,10 +134,11 @@ pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
         }
     }
     // 3. endgame: everything left is in flight, duplicate requests owned by other peers
-    if out.is_empty() && t.peers[pi].outstanding.is_empty() {
+    if out.is_empty() && t.peers[pi].outstanding.is_empty() && !parole {
         for j in t.jobs {
             if out.len() >= std.num.min(want, 16) { break }
             if !(all || t.peers[pi].have.has(j.index)) { continue }
+            if j.solo != 0 { continue }
             for b in 0..j.blocks.len() {
                 if out.len() >= std.num.min(want, 16) { break }
                 if j.blocks[b] == 1 && j.owner[b] != pid {
@@ -146,13 +151,19 @@ pub fn TorrentRec.pick(mut t: TorrentRec, pi: u64, want: u64) -> Vec<BlockReq> {
     move out
 }
 
-/// Returns blocks owned by peer `pid` to the free pool.
+/// Returns blocks owned by peer `pid` to the free pool. A piece reserved for that peer is
+/// dropped whole, so whoever takes it next sends all of it.
 pub fn TorrentRec.release_peer(mut t: TorrentRec, pid: u64) {
+    let dropped: Vec<u64> = []
     for j in mut t.jobs {
+        if j.solo == pid { dropped.push(j.index); continue }
         for b in 0..j.blocks.len() {
             if j.blocks[b] == 1 && j.owner[b] == pid { j.blocks[b] = 0; j.owner[b] = 0 }
         }
     }
+    if dropped.is_empty() { return }
+    t.jobs.retain { j => j.solo != pid }
+    for i in dropped { if i < t.inflight.len() { t.inflight[i] = false } }
 }
 
 pub fn TorrentRec.release_block(mut t: TorrentRec, pid: u64, index: u32, begin: u32) {
@@ -163,8 +174,9 @@ pub fn TorrentRec.release_block(mut t: TorrentRec, pid: u64, index: u32, begin: 
     }
 }
 
-/// Stores a received block. Returns the finished piece (index, data) when its last block lands.
-pub fn TorrentRec.store_block(mut t: TorrentRec, index: u32, begin: u32, block: [u8]) -> Option<(u64, Vec<u8>)> {
+/// Stores a block received from peer `pid`. When the last block lands, returns the finished
+/// piece: its index, its data, and every peer that delivered part of it.
+pub fn TorrentRec.store_block(mut t: TorrentRec, pid: u64, index: u32, begin: u32, block: [u8]) -> Option<(u64, Vec<u8>, Vec<u64>)> {
     let pos: u64 = std.u64.MAX
     for k in 0..t.jobs.len() { if t.jobs[k].index == index.to_u64() { pos = k } }
     if pos == std.u64.MAX { return .None }
@@ -173,17 +185,29 @@ pub fn TorrentRec.store_block(mut t: TorrentRec, index: u32, begin: u32, block: 
         let j = t.jobs.items.slice_mut(pos, pos + 1)
         if begin.to_u64() % wire.BLOCK_SIZE != 0 || b >= j[0].blocks.len() || begin.to_u64() + block.len() > j[0].data.len() { return .None }
         if j[0].blocks[b] == 2 { return .None }
+        if j[0].solo != 0 && j[0].solo != pid { return .None }
+        // a short block would leave a gap that is hashed as zeros and blamed on its sender anyway,
+        // but it must not count as the whole block
+        let want = std.num.min(wire.BLOCK_SIZE, j[0].data.len() - begin.to_u64())
+        if block.len() != want {
+            // hand the block back so it is requested again
+            if j[0].blocks[b] == 1 && j[0].owner[b] == pid { j[0].blocks[b] = 0; j[0].owner[b] = 0 }
+            return .None
+        }
         for i in 0..block.len() { j[0].data[begin.to_u64() + i] = block[i] }
         j[0].blocks[b] = 2
+        j[0].owner[b] = pid
         j[0].received += 1
         j[0].received == j[0].blocks.len()
     }
     if !done { return .None }
     let idx = t.jobs[pos].index
+    let senders: Vec<u64> = []
+    for o in t.jobs[pos].owner { if !senders.contains(o) { senders.push(o) } }
     let data = std.mem.take(mut t.jobs[pos].data)
     t.jobs.retain { j => j.index != idx }
     t.writing.push(idx)
-    .Some((idx, move data))
+    .Some((idx, move data, move senders))
 }
 
 /// Marks a verified piece as had and logs it for HAVE broadcasts.

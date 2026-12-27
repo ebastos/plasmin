@@ -3,7 +3,7 @@ namespace engine
 @derive(Show, Eq)
 pub enum PeerError { Closed, Io { detail: str }, Protocol { detail: str }, Rejected }
 
-pub struct Finished { pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub layout: storage.Layout }
+pub struct Finished { pub index: u64, pub data: Vec<u8>, pub hash: Vec<u8>, pub layout: storage.Layout, pub senders: Vec<u64> }
 
 pub struct TickOut {
     pub stop: bool = false,
@@ -99,7 +99,7 @@ pub fn claim_outgoing(mut s: Session, now: u64) -> Option<(Hello, std.sys.Socket
         for p in s.torrents[i].peers { if !p.incoming { outgoing += 1 } }
         if outgoing >= share { continue }
         let addr = s.torrents[i].candidates.pop() catch { NotFound { .. } => continue }
-        if banned_in(ban, addr) { continue }
+        if banned_in(ban, addr) || s.torrents[i].banned.contains(addr) { continue }
         let pid = s.next_peer
         s.next_peer += 1
         s.torrents[i].peers.push(PeerRec { id: pid, addr, incoming: false, last_recv_ns: now })
@@ -120,7 +120,7 @@ priv fn drop_peer_t(mut t: TorrentRec, pid: u64) {
     if !t.peers[pi].incoming {
         let fails = (t.failures.lookup(addr) ?? 0) + (if t.peers[pi].downloaded > 0 { 0 } else { 1 })
         t.failures.insert(addr, fails)
-        if fails < 3 { t.candidates.insert(0, addr) ?? () }
+        if fails < 3 && !t.banned.contains(addr) { t.candidates.insert(0, addr) ?? () }
     }
     if t.peers[pi].connected && t.meta.is_some() {
         let p = PeerRec { id: 0, addr: t.peers[pi].addr, incoming: false, have: t.peers[pi].have.clone(), has_all: t.peers[pi].has_all }
@@ -228,7 +228,7 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, fd: std.os.Fd, hell
             if ok { f.layout.write(f.index * f.layout.piece_length, f.data) catch { e => {
                 std.sync.Shared.with_mutex(s, { mut st => set_error(mut st, hello.tid, "write failed: ${e.kind}") })
             } } }
-            std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, hello.pid, f.index, ok, f.data.len()) })
+            std.sync.Shared.with_mutex(s, { mut st => finish_piece(mut st, hello.tid, f.index, ok, f.data.len(), f.senders) })
         }
     }
 }
@@ -261,20 +261,38 @@ priv fn count_upload_t(mut t: TorrentRec, pid: u64, n: u64) {
     if t.find_peer(pid) is .Some(pi) { t.peers[pi].uploaded += n; t.peers[pi].ul_window += n }
 }
 
-priv fn finish_piece(mut st: Session, tid: u64, pid: u64, index: u64, ok: bool, len: u64) {
+priv fn finish_piece(mut st: Session, tid: u64, index: u64, ok: bool, len: u64, senders: Vec<u64>) {
     let .Some(ti) = st.find_id(tid) else { return }
-    finish_piece_t(mut st.torrents[ti], pid, index, ok, len)
+    let note = finish_piece_t(mut st.torrents[ti], index, ok, len, senders)
+    if !note.is_empty() { st.push_log(note) }
 }
 
-priv fn finish_piece_t(mut t: TorrentRec, pid: u64, index: u64, ok: bool, len: u64) {
+/// Records a verified or failed piece and holds its senders to account. Returns a log line, or "".
+pub fn finish_piece_t(mut t: TorrentRec, index: u64, ok: bool, len: u64, senders: Vec<u64>) -> str {
     t.piece_done(index, ok)
-    if !ok {
-        t.wasted += len
-        if t.find_peer(pid) is .Some(pi) {
-            t.peers[pi].hash_fails += 1
-            if t.peers[pi].hash_fails >= 3 { t.peers[pi].kill = true }
-        }
+    if ok {
+        t.exclusive.remove(index)
+        // a clean piece sent alone ends a peer's parole
+        if senders.len() == 1 { if t.find_peer(senders[0]) is .Some(pi) { t.peers[pi].parole = false } }
+        return ""
     }
+    t.wasted += len
+    if senders.len() == 1 {
+        // every byte came from one peer, so the bad data is certainly its own
+        let .Some(pi) = t.find_peer(senders[0]) else { return "" }
+        let addr = t.peers[pi].addr
+        t.peers[pi].hash_fails += 1
+        t.peers[pi].kill = true
+        if !t.peers[pi].incoming { t.banned.insert(addr) }
+        return "banned ${addr_str(addr)}: sent a corrupt piece $index of ${t.name}"
+    }
+    // several senders and no way to tell which one lied: fetch the piece again from a single
+    // peer, and keep every sender to pieces of its own until it proves itself
+    t.exclusive.insert(index)
+    for pid in senders {
+        if t.find_peer(pid) is .Some(pi) { t.peers[pi].hash_fails += 1; t.peers[pi].parole = true }
+    }
+    "piece $index of ${t.name} failed its hash with ${senders.len()} senders; retrying from one peer"
 }
 
 priv fn greet_peer(mut st: Session, tid: u64, pid: u64, ext: bool, fast: bool, client: [u8]) -> Vec<Vec<u8>> {
@@ -443,8 +461,13 @@ priv fn tick_peer_t(mut t: TorrentRec, pid: u64, now: u64, pex_on: bool, dl_glob
     move out
 }
 
-priv fn remove_outstanding(mut p: PeerRec, index: u32, begin: u32) {
+/// Forgets a request we sent. Returns its length, or 0 when we had no such request open.
+priv fn remove_outstanding(mut p: PeerRec, index: u32, begin: u32) -> u32 {
+    let at = p.outstanding.find_index { r => r.index == index && r.begin == begin }
+    let .Some(i) = at else { return 0 }
+    let len = p.outstanding[i].length
     p.outstanding.retain { r => !(r.index == index && r.begin == begin) }
+    len
 }
 
 /// Applies one message. Returns a finished piece to verify and write.
@@ -507,12 +530,18 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
         }
         .Cancel { index, begin, length } => t.peers[pi].uploads.retain { u => !(u.index == index && u.begin == begin && u.length == length) },
         .Reject { index, begin, .. } => {
-            remove_outstanding(mut t.peers[pi], index, begin)
+            let _ = remove_outstanding(mut t.peers[pi], index, begin)
             t.release_block(pid, index, begin)
         }
         .Piece { index, begin, block } => {
             let n = block.len()
-            remove_outstanding(mut t.peers[pi], index, begin)
+            let asked = remove_outstanding(mut t.peers[pi], index, begin)
+            if asked != 0 && asked.to_u64() != n {
+                // not the block we asked for: drop the peer and request the block elsewhere
+                t.peers[pi].kill = true
+                t.release_block(pid, index, begin)
+                return (.None, n)
+            }
             t.peers[pi].last_piece_ns = 0
             t.peers[pi].downloaded += n
             t.peers[pi].dl_window += n
@@ -524,10 +553,10 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
             t.dl_bucket.tokens -= n.to_i64()
             // grow the pipeline for fast peers
             if t.peers[pi].max_outstanding < 256 && t.peers[pi].outstanding.len() < 2 { t.peers[pi].max_outstanding += 4 }
-            if t.store_block(index, begin, block) is .Some(done) {
+            if t.store_block(pid, index, begin, block) is .Some(done) {
                 let hash = if t.meta is .Some(meta) { meta.piece_hash(done.0) } else { [] }
                 if t.layout is .Some(l) {
-                    let fin = Finished { index: done.0, data: move done.1, hash: move hash, layout: l.clone() }
+                    let fin = Finished { index: done.0, data: move done.1, hash: move hash, layout: l.clone(), senders: move done.2 }
                     return (.Some(move fin), n)
                 }
             }
@@ -543,7 +572,7 @@ priv fn handle_msg_t(mut t: TorrentRec, pid: u64, move m: wire.Message) -> (Opti
                     t.peers[pi].ext_pex = h.ut_pex
                     t.peers[pi].client = h.client.clone()
                     if h.reqq > 0 { t.peers[pi].max_outstanding = std.num.clamp(h.reqq, 4, 256) }
-                    if h.metadata_size > 0 && h.metadata_size < 64 * 1024 * 1024 && t.meta_size == 0 { t.meta_size = h.metadata_size }
+                    if h.metadata_size > 0 && h.metadata_size <= metainfo.MAX_TORRENT_BYTES && t.meta_size == 0 { t.meta_size = h.metadata_size }
                 }
             } else if id == wire.UT_METADATA {
                 if (try wire.decode_meta(payload)) is .Ok(mm) { handle_meta(mut t, pi, pid, mm) }
@@ -585,7 +614,16 @@ priv fn handle_meta(mut t: TorrentRec, pi: u64, pid: u64, move mm: wire.MetaMsg)
                 t.meta_pieces = Vec.filled(t.meta_pieces.len(), [])
                 return
             }
-            if (try metainfo.parse_info(raw)) is .Ok(info) { attach_meta(mut t, move info) }
+            match try metainfo.parse_info(raw) {
+                .Ok(info) => attach_meta(mut t, move info),
+                .Err(e) => {
+                    // the hash matched, so every peer would send the same refused metadata
+                    t.state = .Error
+                    t.error_msg = "torrent refused: $e"
+                    t.paused = true
+                    t.dirty = true
+                }
+            }
         }
     }
 }

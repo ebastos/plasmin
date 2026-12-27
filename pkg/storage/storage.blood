@@ -89,13 +89,15 @@ pub fn Layout.piece_priority(l: Layout, index: u64) -> u8 {
 }
 
 /// Writes `data` at torrent offset `offset`. Padding files are never written.
+/// A symlink where a file should be is refused, not followed: the data would otherwise
+/// land on whatever the link points to. Reads still follow links, so linked data can be seeded.
 pub fn Layout.write(l: Layout, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     for s in l.spans(offset, data.len()) {
         if l.pads[s.file] { continue }
         let path = l.paths[s.file]
         let dir = std.path.parent(path) ?? l.root.clone()
         std.sys.Fs.make_dir_all(dir)?
-        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         let at: u64 = 0
         while at < s.len {
@@ -175,7 +177,7 @@ pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails {
 pub fn copy_file(src: str, dst: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fi = std.sys.Fs.open(src, .Read)?
     defer std.sys.Fs.close_quiet(move fi)
-    let fo = std.sys.Fs.open(dst, .ReadWriteCreate)?
+    let fo = std.sys.Fs.open(dst, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move fo)
     let at: u64 = 0
     while at < len {

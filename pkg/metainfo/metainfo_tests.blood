@@ -55,3 +55,85 @@ test "magnet rejects junk" {
     assert (try parse_magnet("http://x")).is_err()
     assert (try parse_magnet("magnet:?dn=x")).is_err()
 }
+
+/// An info dictionary with the given piece length and (path, length) files, hashes filled with 'x'.
+priv fn info_of(name: str, plen: i64, files: Vec<(Vec<str>, i64)>) -> Vec<u8> {
+    let total: i64 = 0
+    let fl: Vec<bencode.Value> = []
+    for f in files {
+        let parts: Vec<bencode.Value> = []
+        for p in f.0 { parts.push(bencode.str_value(p)) }
+        fl.push(.Dict([bencode.entry("length", .Int(f.1)), bencode.entry("path", .List(move parts))]))
+        // only the hash count depends on this, so huge lengths are clamped
+        if f.1 > 0 { total += std.num.min(f.1, 100_000) }
+    }
+    let count = if plen > 0 { (total + plen - 1) / plen } else { 0 }
+    let pieces = std.bytes.Bytes.new()
+    for _ in 0..count.to_u64() * 20 { pieces.push_byte('x') }
+    bencode.encode(.Dict([
+        bencode.entry("files", .List(move fl)),
+        bencode.entry("name", bencode.str_value(name)),
+        bencode.entry("piece length", .Int(plen)),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ]))
+}
+
+priv fn check_rejected(raw: Vec<u8>, windows: bool, fold_case: bool) -> bool { (try parse_info_for(raw, windows, fold_case)).is_err() }
+
+test "ordinary multi-file torrents still parse" {
+    let i = parse_info_for(info_of("album", 16384, [(["cd1", "01 - Intro: Part 1?.flac"], 20000), (["cover.jpg"], 500)]), false, false)?
+    assert i.files.len() == 2
+    assert i.total_length == 20500
+    assert i.piece_count() == 2
+}
+
+test "unsafe path components are rejected" {
+    assert check_rejected(info_of("t", 16384, [(["..", "x"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [([".", "x"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["", "x"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["a/b"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["a\\b"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["a\nb"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["a\0b"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [([], 10)]), false, false)
+    // the torrent name becomes a folder, so it gets the same rules
+    assert check_rejected(info_of("..", 16384, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of(".", 16384, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("", 16384, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("a\\b", 16384, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("a/b", 16384, [(["x"], 10)]), false, false)
+}
+
+test "size limits are enforced without overflow" {
+    assert check_rejected(info_of("t", 0, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("t", -5, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("t", 1 << 40, [(["x"], 10)]), false, false)
+    assert !check_rejected(info_of("t", 256 * 1024 * 1024, [(["x"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["x"], -1)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["x"], 0)]), false, false)
+    // two lengths that would overflow a 64-bit sum
+    let big: i64 = 9_223_372_036_854_775_807
+    assert check_rejected(info_of("t", 16384, [(["x"], big), (["y"], big), (["z"], big)]), false, false)
+}
+
+test "duplicate and clashing paths are rejected" {
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a"], 10)]), false, false)
+    assert check_rejected(info_of("t", 16384, [(["a"], 10), (["a", "b"], 10)]), false, false)
+    assert !check_rejected(info_of("t", 16384, [(["a"], 10), (["a.b"], 10), (["a0", "b"], 10)]), false, false)
+    // case-only differences matter only where the filesystem folds case
+    let mixed = info_of("t", 16384, [(["README"], 10), (["readme"], 10)])
+    assert !check_rejected(mixed, false, false)
+    assert check_rejected(mixed, false, true)
+    assert check_rejected(info_of("t", 16384, [(["Dir", "x"], 10), (["dir", "X"], 10)]), false, true)
+}
+
+test "windows naming rules apply only on windows" {
+    let names: Vec<str> = ["CON", "nul.txt", "COM1", "lpt9.log", "trailing.", "trailing ", "a:b", "what?", "a*b", "a|b", "q\"q", "a<b"]
+    for n in names {
+        let raw = info_of("t", 16384, [([n.clone()], 10)])
+        assert check_rejected(raw, true, true)
+        assert !check_rejected(raw, false, false)
+    }
+    assert !check_rejected(info_of("t", 16384, [(["console.txt"], 10), (["com10"], 10), (["nulls"], 10)]), true, true)
+    assert check_rejected(info_of("AUX", 16384, [(["x"], 10)]), true, true)
+}

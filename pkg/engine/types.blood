@@ -120,6 +120,9 @@ pub struct PeerRec {
     pub dl_window: u64 = 0,
     pub ul_window: u64 = 0,
     pub hash_fails: u64 = 0,
+    /// Sent part of a piece that failed its hash. Until it finishes a piece alone it may not
+    /// share a piece with other peers, so a second bad piece is provably its own.
+    pub parole: bool = false,
     pub last_pex_ns: u64 = 0,
     pub optimistic: bool = false,
     pub kill: bool = false,
@@ -137,10 +140,14 @@ pub struct PeerRec {
 @derive(std.Default)
 pub struct PieceJob {
     pub index: u64,
+    /// Per block: 0 free, 1 requested, 2 received.
     pub blocks: Vec<u8>,
+    /// Per block: the peer it was requested from, then the peer that delivered it.
     pub owner: Vec<u64>,
     pub data: Vec<u8>,
     pub received: u64 = 0,
+    /// When not 0, only this peer may request or deliver blocks of the piece.
+    pub solo: u64 = 0,
 }
 
 pub struct TorrentRec {
@@ -169,6 +176,10 @@ pub struct TorrentRec {
     pub piece_prio: Vec<u8> = [],
     /// Pieces with an open job or being written.
     pub inflight: Vec<bool> = [],
+    /// Pieces that failed their hash with several senders: the retry must come from one peer.
+    pub exclusive: Set<u64> = Set.new(),
+    /// Addresses that sent a whole bad piece; never dialled again for this torrent.
+    pub banned: Set<std.sys.SocketAddr> = Set.new(),
     pub prio_ver: u64 = 0,
     pub availability: Vec<u32> = [],
     pub file_prio: Vec<u8> = [],
