@@ -1,6 +1,6 @@
 # Plasmin
 
-BitTorrent client written in Blood 0.0.25 with a CLI, background daemon, browser UI, and qBittorrent-compatible Web API v2.
+BitTorrent client written in Blood 0.0.26 with a CLI, background daemon, browser UI, and qBittorrent-compatible Web API v2.
 
 ## Commands
 

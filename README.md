@@ -6,7 +6,7 @@ Status: early. It downloads and seeds real torrents and magnet links today, but 
 
 ## Build
 
-Needs Blood 0.0.25 and Clang 16+ (macOS 15+ arm64, Linux x86-64-v3 or arm64; Windows is experimental upstream).
+Needs Blood 0.0.26 and Clang 16+ (macOS 15+ arm64, Linux x86-64-v3 or arm64; Windows is experimental upstream).
 
 ```sh
 blood test                                  # unit tests for every package
