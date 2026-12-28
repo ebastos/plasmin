@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plasmin — a BitTorrent client built with Blood</title>
+<meta name="description" content="Plasmin is a BitTorrent client written in Blood: one binary with a CLI, a background daemon, a browser UI, and a qBittorrent-compatible Web API.">
+<link rel="icon" href="img/favicon.jpg">
+<link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=clash-display@600,700&f[]=satoshi@400,500,700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0c0d10; --bg2:#121318; --panel:#16171d; --line:#262730; --line2:#33343f;
+  --text:#ecebee; --muted:#9b9aa6; --dim:#6c6b77;
+  --red:#ef4444; --red2:#ff6b6b; --redbg:rgba(239,68,68,.10); --green:#22c55e;
+  --display:'Clash Display',system-ui,sans-serif; --body:'Satoshi',system-ui,sans-serif; --mono:'JetBrains Mono',ui-monospace,monospace;
+  --w:1160px;
+}
+*{box-sizing:border-box;margin:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:17px/1.6 var(--body);-webkit-font-smoothing:antialiased}
+a{color:inherit}
+img{max-width:100%;height:auto;display:block}
+.wrap{max-width:var(--w);margin:0 auto;padding:0 24px}
+.grid-bg{background-image:linear-gradient(rgba(239,68,68,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(239,68,68,.06) 1px,transparent 1px);background-size:56px 56px}
+code,pre,.mono{font-family:var(--mono)}
+
+/* nav */
+nav{position:sticky;top:0;z-index:10;background:rgba(12,13,16,.82);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;gap:28px;height:60px}
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;font:700 19px var(--display);letter-spacing:.04em;text-transform:uppercase}
+.brand img{width:30px;height:30px;border-radius:7px}
+nav .links{display:flex;gap:24px;margin-left:auto;font-size:15px;color:var(--muted)}
+nav .links a{text-decoration:none}
+nav .links a:hover{color:var(--text)}
+@media(max-width:720px){nav .links a:not(.keep){display:none}}
+
+/* hero */
+.hero{position:relative;overflow:hidden;border-bottom:1px solid var(--line)}
+.hero::before{content:"";position:absolute;inset:0;background:radial-gradient(60% 55% at 72% 30%,rgba(239,68,68,.22),transparent 70%)}
+.hero .wrap{position:relative;display:grid;grid-template-columns:1.15fr .85fr;gap:48px;align-items:center;padding-top:88px;padding-bottom:72px}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font:500 13px var(--mono);color:var(--red2);letter-spacing:.06em;text-transform:uppercase}
+.eyebrow::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--red);box-shadow:0 0 12px var(--red)}
+h1{font:700 clamp(44px,6.4vw,80px)/1.0 var(--display);letter-spacing:-.01em;margin:18px 0 22px}
+h1 em{font-style:normal;color:var(--red)}
+.lede{font-size:20px;color:var(--muted);max-width:34em}
+.cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:32px}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:12px 20px;border-radius:10px;font-weight:700;font-size:16px;text-decoration:none;border:1px solid var(--line2);transition:.15s}
+.btn.primary{background:var(--red);border-color:var(--red);color:#fff}
+.btn.primary:hover{background:var(--red2)}
+.btn:hover{border-color:var(--muted)}
+.hero-mark{justify-self:center;width:min(380px,80%);aspect-ratio:1;border-radius:28px;overflow:hidden;box-shadow:0 30px 90px -20px rgba(239,68,68,.45),0 0 0 1px var(--line2)}
+.hero-mark img{width:100%;height:100%;object-fit:cover}
+.status-note{margin-top:22px;font-size:14px;color:var(--dim)}
+@media(max-width:860px){.hero .wrap{grid-template-columns:1fr;padding-top:56px}.hero-mark{order:-1;width:180px;justify-self:start;border-radius:20px}}
+
+/* big screenshot */
+.shot{border-radius:14px;overflow:hidden;border:1px solid var(--line2);background:var(--panel);box-shadow:0 40px 120px -40px rgba(0,0,0,.8),0 0 0 1px rgba(255,255,255,.02)}
+.shot .bar{display:flex;align-items:center;gap:7px;height:34px;padding:0 14px;border-bottom:1px solid var(--line);font:12px var(--mono);color:var(--dim)}
+.shot .bar i{width:11px;height:11px;border-radius:50%;background:var(--line2)}
+.shot .bar span{margin-left:12px}
+.showcase{padding:72px 0 24px}
+.caption{margin-top:14px;font-size:14px;color:var(--dim);text-align:center}
+
+/* sections */
+section{padding:96px 0}
+.kicker{font:500 13px var(--mono);color:var(--red2);letter-spacing:.08em;text-transform:uppercase}
+h2{font:600 clamp(32px,4vw,48px)/1.08 var(--display);margin:12px 0 16px;max-width:18em}
+.sub{color:var(--muted);font-size:19px;max-width:38em}
+
+/* four faces */
+.faces{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-top:48px}
+.face{background:var(--bg2);padding:28px 24px}
+.face .n{font:500 12px var(--mono);color:var(--dim)}
+.face h3{font:600 22px var(--display);margin:14px 0 8px}
+.face p{color:var(--muted);font-size:15.5px}
+.face code{font-size:13px;color:var(--red2)}
+@media(max-width:900px){.faces{grid-template-columns:1fr 1fr}}
+@media(max-width:520px){.faces{grid-template-columns:1fr}}
+
+/* terminal */
+.split{display:grid;grid-template-columns:.9fr 1.1fr;gap:56px;align-items:center}
+@media(max-width:900px){.split{grid-template-columns:1fr}}
+.term{background:#0a0a0d;border:1px solid var(--line2);border-radius:14px;overflow:hidden}
+.term pre{padding:22px;font-size:13.5px;line-height:1.75;overflow-x:auto;color:#cfcfd6}
+.term .c{color:var(--dim)} .term .p{color:var(--red)} .term .o{color:#8b8a96} .term .g{color:var(--green)}
+ul.ticks{list-style:none;padding:0;margin-top:24px;display:grid;gap:12px}
+ul.ticks li{padding-left:28px;position:relative;color:var(--muted)}
+ul.ticks li::before{content:"";position:absolute;left:4px;top:.6em;width:10px;height:10px;border-radius:3px;background:var(--red);transform:rotate(45deg)}
+ul.ticks b{color:var(--text);font-weight:700}
+
+/* gallery */
+.gallery{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin-top:48px}
+.gallery figure{margin:0}
+.gallery figcaption{margin-top:14px}
+.gallery figcaption b{display:block;font:600 19px var(--display)}
+.gallery figcaption span{color:var(--muted);font-size:15.5px}
+@media(max-width:820px){.gallery{grid-template-columns:1fr}}
+
+/* protocol grid */
+.bep{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px;margin-top:44px}
+.bep div{border:1px solid var(--line);border-radius:12px;padding:18px 20px;background:var(--bg2)}
+.bep .tag{font:500 12px var(--mono);color:var(--red2)}
+.bep b{display:block;font-weight:700;margin:6px 0 2px}
+.bep span{font-size:15px;color:var(--muted)}
+
+/* security */
+.sec{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:44px}
+.sec div{border-top:2px solid var(--red);padding-top:18px}
+.sec h3{font:600 20px var(--display);margin-bottom:8px}
+.sec p{color:var(--muted);font-size:15.5px}
+@media(max-width:820px){.sec{grid-template-columns:1fr}}
+
+/* parity */
+.parity{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin-top:44px}
+.parity>div{border:1px solid var(--line);border-radius:14px;padding:28px;background:var(--bg2)}
+.parity h3{font:600 20px var(--display);margin-bottom:16px;display:flex;align-items:center;gap:10px}
+.dot{width:10px;height:10px;border-radius:50%}
+.parity ul{padding-left:18px;color:var(--muted);display:grid;gap:8px;font-size:15.5px}
+@media(max-width:820px){.parity{grid-template-columns:1fr}}
+
+/* build */
+.build{text-align:center}
+.build .term{max-width:760px;margin:36px auto 0;text-align:left}
+.build h2,.build .sub{margin-left:auto;margin-right:auto}
+
+footer{border-top:1px solid var(--line);padding:40px 0;color:var(--dim);font-size:14px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between}
+.alt{background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+</style>
+</head>
+<body>
+
+<nav><div class="wrap">
+  <a class="brand" href="#top"><img src="img/favicon.jpg" alt="">Plasmin</a>
+  <div class="links">
+    <a href="#tour">Tour</a><a href="#cli">CLI</a><a href="#protocol">Protocol</a><a href="#parity">Status</a><a class="keep" href="#build">Build</a>
+  </div>
+</div></nav>
+
+<header class="hero grid-bg" id="top"><div class="wrap">
+  <div>
+    <span class="eyebrow">BitTorrent client · built with Blood</span>
+    <h1>Torrents that <em>flow.</em></h1>
+    <p class="lede">Plasmin is one small binary that downloads and seeds torrents and magnet links. Use it from the terminal, leave it running as a daemon, drive it from your browser, or point any qBittorrent tool at it.</p>
+    <div class="cta">
+      <a class="btn primary" href="#build">Build it</a>
+      <a class="btn" href="#tour">See the web UI</a>
+    </div>
+    <p class="status-note">Early release. It works with real torrents today, but it does not do everything qBittorrent does yet.</p>
+  </div>
+  <div class="hero-mark"><img src="img/mark.jpg" alt="Plasmin logo: a red drop made of two looping arrows"></div>
+</div></header>
+
+<div class="wrap showcase">
+  <div class="shot">
+    <div class="bar"><i></i><i></i><i></i><span>127.0.0.1:8080</span></div>
+    <img src="img/ui-detail.png" alt="Plasmin web UI with four torrents; Big Buck Bunny is 98.3% done at 3.0 MiB/s from 7 seeds" width="1600" height="959">
+  </div>
+  <p class="caption">A real session: Big Buck Bunny at 98% from a live swarm, with a DHT of 1,054 nodes.</p>
+</div>
+
+<section id="faces"><div class="wrap">
+  <span class="kicker">One binary, four ways in</span>
+  <h2>Use it the way you already work.</h2>
+  <p class="sub">The command line, the daemon, the browser UI and the API are all the same program. They share one session and one Web API, so nothing gets out of sync.</p>
+  <div class="faces">
+    <div class="face"><span class="n">01</span><h3>Command line</h3><p>Grab one file and quit, or keep seeding with <code>--seed</code>. No setup needed.</p></div>
+    <div class="face"><span class="n">02</span><h3>Daemon</h3><p>Runs in the background with queueing, speed limits, share limits and resume data that survives a restart.</p></div>
+    <div class="face"><span class="n">03</span><h3>Browser UI</h3><p>Built into the binary. Filters, categories, tags, a piece map, peers, file priorities and dark mode.</p></div>
+    <div class="face"><span class="n">04</span><h3>Web API v2</h3><p>Speaks the qBittorrent API, so the scripts, mobile apps and *arr tools you already use can drive it.</p></div>
+  </div>
+</div></section>
+
+<section id="cli" class="alt"><div class="wrap split">
+  <div>
+    <span class="kicker">Terminal first</span>
+    <h2>One command from magnet link to finished file.</h2>
+    <p class="sub">Every remote command talks to the daemon over the same API as the browser. Set <code>PLASMIN_URL</code> and you can manage a server from your laptop.</p>
+    <ul class="ticks">
+      <li><b>Sequential download</b> and first and last piece first, so you can play a video while it downloads.</li>
+      <li><b>File priorities</b>: skip, normal, high or maximum, set per file.</li>
+      <li><b>Local tools</b> to inspect a .torrent, turn it into a magnet link, or create a new one.</li>
+    </ul>
+  </div>
+  <div class="term"><pre><span class="c"># one-shot download, exits when done</span>
+<span class="p">$</span> plasmin download "magnet:?xt=urn:btih:dd82…" -o ~/Downloads
+
+<span class="c"># or run the daemon with the web UI</span>
+<span class="p">$</span> plasmin daemon -o ~/Downloads --web-port 8080
+
+<span class="p">$</span> plasmin add ubuntu.torrent --category linux --tags iso
+<span class="p">$</span> plasmin list
+<span class="o">HASH     NAME              SIZE       DONE    STATE</span>
+<span class="o">dd8255ec Big Buck Bunny    263.6 MiB  </span><span class="g">100.0%</span><span class="o">  uploading</span>
+<span class="o">56ce63b2 blood-docs        65.8 MiB   41.2%   downloading</span>
+
+<span class="p">$</span> plasmin prio dd8255ec --files 0,2 --prio 0
+<span class="p">$</span> plasmin set-pref max_active_downloads=5 dl_limit=2000000
+<span class="p">$</span> plasmin create ./folder -o folder.torrent \
+    -t udp://tracker.opentrackr.org:1337/announce</pre></div>
+</div></section>
+
+<section id="tour"><div class="wrap">
+  <span class="kicker">Browser UI</span>
+  <h2>Everything you expect, nothing to install.</h2>
+  <p class="sub">Open <code>http://127.0.0.1:8080</code>. The page only asks the daemon what changed since last time, so a slow browser tab never holds up your downloads.</p>
+  <div class="gallery">
+    <figure><div class="shot"><img src="img/ui-content.png" alt="Content tab listing three files at 100% with priority menus" width="1600" height="959"></div>
+      <figcaption><b>Pick the files you want</b><span>Each file shows its own progress and priority. Skip the extras and get only what you need.</span></figcaption></figure>
+    <figure><div class="shot"><img src="img/ui-list-light.png" alt="Torrent list in light mode with status, category and tag filters" width="1600" height="959"></div>
+      <figcaption><b>Light or dark, your choice</b><span>Filter by status, category or tag, sort any column, drag and drop .torrent files, and right-click for actions.</span></figcaption></figure>
+  </div>
+</div></section>
+
+<section id="protocol" class="alt"><div class="wrap">
+  <span class="kicker">Under the hood</span>
+  <h2>A real BitTorrent engine, written from scratch.</h2>
+  <p class="sub">Each part is its own package with its own tests. The parsers that read untrusted data have no file or network access at all.</p>
+  <div class="bep">
+    <div><span class="tag">BEP 5</span><b>Mainline DHT</b><span>Finds peers with no tracker, running several lookups at once.</span></div>
+    <div><span class="tag">BEP 9 · 10</span><b>Magnet links</b><span>Gets the metadata from peers. Hex and base32 hashes, plus <code>tr</code>, <code>x.pe</code> and <code>so</code>.</span></div>
+    <div><span class="tag">BEP 11</span><b>Peer exchange</b><span>Peers tell each other about more peers.</span></div>
+    <div><span class="tag">BEP 6</span><b>Fast extension</b><span>Quicker start-up, with fewer wasted round trips.</span></div>
+    <div><span class="tag">BEP 15 · 12</span><b>UDP, HTTP and HTTPS trackers</b><span>Multi-tracker lists, with trackers you can add, edit or remove.</span></div>
+    <div><span class="tag">BEP 27 · 47</span><b>Private torrents and padding files</b><span>Padding files are never written to disk.</span></div>
+    <div><span class="tag">Picker</span><b>Rarest first and endgame</b><span>Handles snubbed peers, with tit-for-tat choking and an optimistic unchoke slot.</span></div>
+    <div><span class="tag">Disk</span><b>Off-lock hashing and writes</b><span>Two to four disk workers share a pool of open files. Every benchmark checks the result byte for byte.</span></div>
+  </div>
+</div></section>
+
+<section id="security"><div class="wrap">
+  <span class="kicker">Safe by default</span>
+  <h2>Other web pages can't take over your client.</h2>
+  <p class="sub">The web UI only listens on <code>127.0.0.1</code> unless you change it. Three more checks are on from the start.</p>
+  <div class="sec">
+    <div><h3>Host header check</h3><p>Requests must use an IP address, <code>localhost</code>, or a domain you allow. This blocks DNS rebinding attacks.</p></div>
+    <div><h3>CSRF protection</h3><p>Requests with an <code>Origin</code> or <code>Referer</code> from another site are refused, and any change must be a POST.</p></div>
+    <div><h3>Strict .torrent limits</h3><p>Rejects files over 64 MiB, <code>..</code> paths and absolute paths. Plasmin never writes through a symbolic link.</p></div>
+  </div>
+</div></section>
+
+<section id="parity" class="alt"><div class="wrap">
+  <span class="kicker">Honest status</span>
+  <h2>What works today, and what's next.</h2>
+  <p class="sub">Measured against qBittorrent 5. Plasmin downloads and seeds real torrents now, but some features are still missing.</p>
+  <div class="parity">
+    <div><h3><span class="dot" style="background:var(--green)"></span>Done</h3><ul>
+      <li>Magnet links, DHT, PEX, fast extension, UDP and HTTP(S) trackers</li>
+      <li>Global, per-torrent and alternative speed limits</li>
+      <li>Queueing, force start and share limits by ratio or seeding time</li>
+      <li>Categories, tags, move files, recheck and reannounce</li>
+      <li>Fast resume, a torrent creator, and adding .torrent files by URL</li>
+      <li>qBittorrent Web API v2: auth, sync, torrents, transfer and logs</li>
+    </ul></div>
+    <div><h3><span class="dot" style="background:var(--dim)"></span>Not yet</h3><ul>
+      <li>Protocol encryption and uTP (TCP only for now)</li>
+      <li>IPv6, local peer discovery, UPnP and NAT-PMP</li>
+      <li>Web seeds and BitTorrent v2 or hybrid torrents</li>
+      <li>RSS, search plugins and watched folders</li>
+      <li>IP filters, proxies and HTTPS for the web UI</li>
+      <li>Blood is pre-alpha, and its crypto and TLS have not been audited</li>
+    </ul></div>
+  </div>
+</div></section>
+
+<section id="build" class="build grid-bg"><div class="wrap">
+  <span class="kicker">Get started</span>
+  <h2>Build it in under a minute.</h2>
+  <p class="sub">You need Blood 0.0.25 and Clang 16 or newer. It runs on macOS 15+ on arm64 and on Linux x86-64-v3 or arm64.</p>
+  <div class="term"><pre><span class="p">$</span> blood test                               <span class="c"># unit tests for every package</span>
+<span class="p">$</span> blood build plasmin.main -o bin/plasmin
+<span class="p">$</span> bin/plasmin daemon --state ~/.config/plasmin -o ~/Downloads
+<span class="c">  → web UI on http://127.0.0.1:8080</span>
+<span class="p">$</span> tools/bench.sh                           <span class="c"># loopback speed test, checked byte for byte</span></pre></div>
+  <div class="cta" style="justify-content:center"><a class="btn primary" href="https://hol.org/blood-lang">Get Blood</a></div>
+</div></section>
+
+<footer><div class="wrap">
+  <a class="brand" href="#top"><img src="img/favicon.jpg" alt="">Plasmin</a>
+  <span>A BitTorrent client written in <a href="https://hol.org/blood-lang">Blood</a>. Share what you have the right to share.</span>
+</div></footer>
+</body>
+</html>
