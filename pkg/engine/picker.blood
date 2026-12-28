@@ -8,7 +8,7 @@ priv const AVAIL_CAP: u64 = 63
 priv const AVAIL_HIST_LEN: u64 = AVAIL_CAP + 2
 /// Nine urgency tiers (first/last pieces, then file priorities 7 down to 1) by rarity.
 priv const PICK_GROUPS: u64 = 9 * (AVAIL_CAP + 1)
-/// Threshold below which a sequential tier is scanned via its buckets rather than piece index.
+/// Maximum number of candidates to sort for a sparse, non-edge sequential tier.
 priv const SEQ_BUCKET_SCAN_LIMIT: u64 = 4096
 
 priv fn block_count(len: u64) -> u64 { (len + wire.BLOCK_SIZE - 1) / wire.BLOCK_SIZE }
@@ -351,7 +351,9 @@ priv fn PiecePicker.next_in_order(mut pk: PiecePicker, has_all: bool, peer_have:
         for off in 0..span { tier_total += pk.pick_buckets[base + off].len() }
         if tier_total == 0 { continue }
         let want = need - out.len()
-        if tier == 0 || tier_total <= SEQ_BUCKET_SCAN_LIMIT {
+        // When at least one in eight pieces belongs to this tier, scan in order
+        // and stop once we have enough. Keep edge and small sparse tiers in buckets.
+        if tier == 0 || (tier_total <= SEQ_BUCKET_SCAN_LIMIT && tier_total * 8 < n) {
             let cands: Vec<u64> = []
             for off in 0..span {
                 for x in pk.pick_buckets[base + off] {
@@ -365,13 +367,12 @@ priv fn PiecePicker.next_in_order(mut pk: PiecePicker, has_all: bool, peer_have:
                 out.push(c)
             }
         } else {
-            let prio = (8 - tier).to_u8()
             let taken: u64 = 0
             for i in pk.seq_hint..n {
                 if taken >= want { break }
                 if pk.pick_slot[i] == 0 { continue }
-                if i < pk.pick_edge.len() && pk.pick_edge[i] { continue }
-                if pk.piece_prio[i] != prio { continue }
+                // The indexed tier already accounts for edge pieces and clamps priorities.
+                if pk.pick_home[i].to_u64() / span != tier { continue }
                 if !(has_all || peer_have.has(i)) { continue }
                 out.push(i)
                 taken += 1

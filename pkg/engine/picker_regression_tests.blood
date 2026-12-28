@@ -34,6 +34,28 @@ priv fn picker_test_ctx(pid: u64, has_all: bool) -> PickContext {
     }
 }
 
+test "sequential picks preserve edge and clamped priority order for a partial peer" {
+    let info = picker_test_info([16 * wire.BLOCK_SIZE, 16 * wire.BLOCK_SIZE, 16 * wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    // The first file is skipped. Priority 8 maps to the same tier as 7.
+    let pk = PiecePicker.new(info, layout, [0u8, 1u8, 8u8], true)
+    let h = wire.Bitfield.new(48)
+    for i in 0u64..48 { if i != 31 && i != 33 && i != 47 { h.set(i) } }
+    pk.set_have(34)
+    let ctx = picker_test_ctx(9, false)
+    ctx.sequential = true
+    ctx.first_last = true
+
+    // Take both available edges, then the first available high-priority piece.
+    let a = pk.pick(ctx, h, layout, 3)
+    assert a.len() == 3 && a[0].index == 16 && a[1].index == 32 && a[2].index == 35
+    let b = pk.pick(ctx, h, layout, 13)
+    assert b.len() == 13
+    for k in 0u64..11 { assert b[k].index.to_u64() == 36 + k }
+    assert b[11].index == 17 && b[12].index == 18
+    assert pk.index_consistent()
+}
+
 test "interesting is false when open job remains after skipping all files" {
     let info = picker_test_info([3 * wire.BLOCK_SIZE, 3 * wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
     let layout = storage.Layout.new(info, "/save")
