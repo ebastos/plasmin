@@ -56,6 +56,30 @@ test "sequential picks preserve edge and clamped priority order for a partial pe
     assert pk.index_consistent()
 }
 
+test "fully requested small jobs stay eligible for release and endgame" {
+    let info = picker_test_info([6 * wire.BLOCK_SIZE], 2 * wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8], false)
+    let h = wire.Bitfield.new(3)
+    let a = pk.pick(picker_test_ctx(9, true), h, layout, 6)
+    assert a.len() == 6
+    pk.release_block(9, a[3].index, a[3].begin)
+    let b = pk.pick(picker_test_ctx(8, true), h, layout, 6)
+    assert b.len() == 1 && b[0] == a[3]
+    let c = pk.pick(picker_test_ctx(7, true), h, layout, 6)
+    assert c == a
+}
+
+test "a large job with only its last block free continues before endgame" {
+    let info = picker_test_info([17 * wire.BLOCK_SIZE], 17 * wire.BLOCK_SIZE)?
+    let layout = storage.Layout.new(info, "/save")
+    let pk = PiecePicker.new(info, layout, [1u8], false)
+    let h = wire.Bitfield.new(1)
+    assert pk.pick(picker_test_ctx(9, true), h, layout, 16).len() == 16
+    let got = pk.pick(picker_test_ctx(8, true), h, layout, 4)
+    assert got.len() == 1 && got[0].index == 0 && got[0].begin.to_u64() == 16 * wire.BLOCK_SIZE
+}
+
 test "interesting is false when open job remains after skipping all files" {
     let info = picker_test_info([3 * wire.BLOCK_SIZE, 3 * wire.BLOCK_SIZE], wire.BLOCK_SIZE)?
     let layout = storage.Layout.new(info, "/save")

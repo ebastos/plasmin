@@ -2,6 +2,8 @@ namespace engine
 
 pub const MAX_JOBS: u64 = 48
 
+/// Small pieces can have more open jobs, each cheap to check for free blocks.
+priv const SMALL_PIECE_BLOCKS: u64 = 16
 /// Rarity stops counting here: past this many copies, more make no difference to the order.
 priv const AVAIL_CAP: u64 = 63
 /// Histogram cap for O(1) distributed availability (`0..=AVAIL_HIST_MAX`).
@@ -442,6 +444,9 @@ pub fn PiecePicker.pick(mut pk: PiecePicker, ctx: PickContext, peer_have: wire.B
         let .Some(jv) = j else { continue }
         if !(ctx.has_all || peer_have.has(jv.index)) { continue }
         if (jv.solo != 0 && jv.solo != ctx.pid) || (ctx.parole && jv.solo != ctx.pid) { continue }
+        // Skip sorting fully requested small jobs. Avoid scanning large pieces twice.
+        // Endgame still considers every job below.
+        if jv.blocks.len() <= SMALL_PIECE_BLOCKS && !jv.blocks.contains(.Free) { continue }
         let missing = jv.blocks.len() - jv.received
         job_order.push((missing, k))
     }
@@ -467,7 +472,7 @@ pub fn PiecePicker.pick(mut pk: PiecePicker, ctx: PickContext, peer_have: wire.B
     let plen_max = std.num.max(pk.piece_length, 1)
     let per_piece = std.num.max(block_count(plen_max), 1)
     let by_bytes = std.num.max(ctx.inflight_budget / plen_max, 2)
-    let by_count = (MAX_JOBS + ctx.senders * 8) * std.num.max(16 / per_piece, 1)
+    let by_count = (MAX_JOBS + ctx.senders * 8) * std.num.max(SMALL_PIECE_BLOCKS / per_piece, 1)
     let cap = std.num.min(std.num.min(by_count, 1000), by_bytes)
     if out.len() < want && pk.jobs.len() < cap {
         let need = std.num.min((want - out.len()) / per_piece + 1, cap - pk.jobs.len())
