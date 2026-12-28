@@ -5,16 +5,6 @@ pub struct Bitfield { pub bits: Vec<u8>, pub len: u64, pub have_count: u64 = 0 }
 
 pub fn Bitfield.new(len: u64) -> Bitfield { Bitfield { bits: Vec.filled((len + 7) / 8, 0), len } }
 
-priv fn popcount_u8(b: u8) -> u64 {
-    let x = b
-    let n: u64 = 0
-    while x != 0 {
-        x = x & (x - 1)
-        n += 1
-    }
-    n
-}
-
 pub fn Bitfield.from_bytes(b: [u8], len: u64) -> Bitfield {
     let bf = Bitfield.new(len)
     let n = std.num.min(b.len(), bf.bits.len())
@@ -26,7 +16,7 @@ pub fn Bitfield.from_bytes(b: [u8], len: u64) -> Bitfield {
         bf.bits[last] = bf.bits[last] & keep.to_u8()
     }
     let count: u64 = 0
-    for byte in bf.bits { count += popcount_u8(byte) }
+    for byte in bf.bits { count += byte.popcount().to_u64() }
     bf.have_count = count
     move bf
 }

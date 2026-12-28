@@ -32,6 +32,22 @@ test "bitfield" {
     assert d.count() == 1 && d.have_count == 1 && !d.is_complete()
 }
 
+test "bitfield count ignores spare bits, excess bytes and zero-filled missing bytes" {
+    for n in 0u64..256 {
+        let input: Vec<u8> = [n.to_u8(), 0xa5]
+        for size in 0u64..18 {
+            let field = Bitfield.from_bytes(input, size)
+            let expected: u64 = 0
+            for i in 0..size {
+                let present = i < 16 && (input[i / 8] & (128u8 >> (i % 8).to_u8())) != 0
+                assert field.has(i) == present
+                if present { expected += 1 }
+            }
+            assert field.count() == expected
+        }
+    }
+}
+
 test "handshake round trip" {
     let ih: Vec<u8> = Vec.filled(20, 7)
     let pid: Vec<u8> = Vec.filled(20, 9)
