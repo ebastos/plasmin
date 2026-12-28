@@ -565,6 +565,25 @@ test "small pieces may have more jobs open at once" {
     assert t.job_count() == 200
 }
 
+test "request removal preserves order, drops duplicates and returns the first length" {
+    let p = PeerRec { id: 1, addr: .V4 { ip: std.sys.Ipv4Addr { addr: 1 }, port: 1 }, incoming: false }
+    let a = BlockReq { index: 1, begin: 0, length: 123 }
+    let b = BlockReq { index: 2, begin: 0, length: 7 }
+    let c = BlockReq { index: 1, begin: 16384, length: 22 }
+    let d = BlockReq { index: 1, begin: 0, length: 16 }
+    let e = BlockReq { index: 3, begin: 0, length: 42 }
+    p.outstanding = [a, b, c, e]
+    assert remove_outstanding(mut p, 4, 0) == 0 && p.outstanding == [a, b, c, e]
+    assert remove_outstanding(mut p, 1, 0) == 123 && p.outstanding == [b, c, e]
+    assert remove_outstanding(mut p, 3, 0) == 42 && p.outstanding == [b, c]
+
+    p.outstanding = [b, a, a, c, b, d, c, d]
+    assert remove_outstanding(mut p, 1, 0) == 123 && p.outstanding == [b, c, b, c]
+    assert remove_outstanding(mut p, 2, 0) == 7 && p.outstanding == [c, c]
+    assert remove_outstanding(mut p, 1, 16384) == 22 && p.outstanding.is_empty()
+    assert remove_outstanding(mut p, 1, 16384) == 0
+}
+
 test "a torrent with nothing on disk skips the check and keeps its peers" {
     let st = Session { settings: Settings { save_path: "/tmp/a" }, state_dir: "/tmp", peer_id: Vec.filled(20, 1) }
     let d: Vec<u8> = Vec.filled(100000, 7)

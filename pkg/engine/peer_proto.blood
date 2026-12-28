@@ -332,12 +332,25 @@ priv fn tick_peer_ready(mut t: TorrentRec, mut rt: ReadyTorrent, pi: u64, pid: u
     }
 }
 
-/// Forgets a request we sent. Returns its length, or 0 when we had no such request open.
+/// Forgets all requests for this block. Returns the first one's length, or 0 if absent.
 priv fn remove_outstanding(mut p: PeerRec, index: u32, begin: u32) -> u32 {
     let at = p.outstanding.find_index { r => r.index == index && r.begin == begin }
     let .Some(i) = at else { return 0 }
     let len = p.outstanding[i].length
-    p.outstanding.retain { r => !(r.index == index && r.begin == begin) }
+    // Leave the prefix intact and move each run between matches in bulk.
+    // For a unique request only the final tail needs to move.
+    let n = p.outstanding.len()
+    let dst = i
+    let src = i + 1
+    for k in src..n {
+        let r = p.outstanding[k]
+        if r.index != index || r.begin != begin { continue }
+        if k > src { p.outstanding.copy_within(dst, src, k - src) }
+        dst += k - src
+        src = k + 1
+    }
+    if src < n { p.outstanding.copy_within(dst, src, n - src) }
+    p.outstanding.truncate(dst + (n - src))
     len
 }
 
