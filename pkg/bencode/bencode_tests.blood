@@ -138,3 +138,21 @@ test "byte strings preserve arbitrary bytes" {
     let r = try decode(short[0..short.len() - 1])
     assert r is .Err(.Truncated)
 }
+
+test "lookup compares exact key bytes" {
+    let v: Value = .Dict([
+        entry("", .Int(1)),
+        entry("a", .Int(2)),
+        entry("ab", .Int(3)),
+        entry("a", .Int(4)),
+    ])
+    assert v.lookup("a").is_some()
+    let .Some(a) = v.lookup("a") else { assert false; return }
+    assert a.as_int() == .Some(2)
+    let .Some(ab) = v.lookup("ab") else { assert false; return }
+    assert ab.as_int() == .Some(3)
+    let .Some(empty) = v.lookup("") else { assert false; return }
+    assert empty.as_int() == .Some(1)
+    assert v.lookup("b").is_none()
+    assert v.lookup("abc").is_none()
+}
