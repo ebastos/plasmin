@@ -58,11 +58,17 @@ priv fn int_of(v: Option<view bencode.Value>) -> i64 {
     x.as_int() ?? 0
 }
 
+priv fn is_str(v: Option<view bencode.Value>, s: str) -> bool {
+    let .Some(x) = v else { return false }
+    let .Some(b) = x.as_bytes() else { return false }
+    let want: [u8] = s
+    std.bytes.eq(b.view_of(), want)
+}
+
 pub fn decode(d: [u8]) -> Option<Msg> {
     let .Ok(v) = try bencode.decode(d) else { return .None }
     let t = bytes_of(v.lookup("t"))
-    let y = bytes_of(v.lookup("y"))
-    if y == std.bytes.of_str("q") {
+    if is_str(v.lookup("y"), "q") {
         let .Some(a) = v.lookup("a") else { return .None }
         let q = std.text.from_utf8(bytes_of(v.lookup("q"))) ?? ""
         return .Some(.Query {
@@ -71,7 +77,7 @@ pub fn decode(d: [u8]) -> Option<Msg> {
             implied_port: int_of(a.lookup("implied_port")) == 1,
         })
     }
-    if y == std.bytes.of_str("r") {
+    if is_str(v.lookup("y"), "r") {
         let .Some(r) = v.lookup("r") else { return .None }
         let values: Vec<std.sys.SocketAddr> = []
         if r.lookup("values") is .Some(vs) {
@@ -81,7 +87,7 @@ pub fn decode(d: [u8]) -> Option<Msg> {
         }
         return .Some(.Response { t, id: bytes_of(r.lookup("id")), nodes: parse_nodes(bytes_of(r.lookup("nodes"))), values: move values, token: bytes_of(r.lookup("token")) })
     }
-    if y == std.bytes.of_str("e") {
+    if is_str(v.lookup("y"), "e") {
         let code = if v.lookup("e") is .Some(e) { if e is .List(items) { if items.len() > 0 { items[0].as_int() ?? 0 } else { 0 } } else { 0 } } else { 0 }
         return .Some(.Error { t, code })
     }

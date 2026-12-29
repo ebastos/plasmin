@@ -293,3 +293,21 @@ test "announce_peer rejects effective port zero and accepts implied_port with no
     let .Some(.Response { values, .. }) = decode(r2) else { assert false; return }
     assert values.len() == 1 && values[0] == from
 }
+
+test "decode matches response type bytes and handles errors" {
+    let e = bencode.encode(.Dict([
+        bencode.entry("t", .Bytes([9, 8])),
+        bencode.entry("y", bencode.str_value("e")),
+        bencode.entry("e", .List([.Int(201), bencode.str_value("nope")])),
+    ]))
+    let .Some(m) = decode(e) else { assert false; return }
+    let .Error { t, code } = m else { assert false; return }
+    assert t == [9, 8] && code == 201
+    let bad = bencode.encode(.Dict([
+        bencode.entry("t", .Bytes([1])),
+        bencode.entry("y", bencode.str_value("x")),
+    ]))
+    assert decode(bad).is_none()
+    let missing = bencode.encode(.Dict([bencode.entry("t", .Bytes([1]))]))
+    assert decode(missing).is_none()
+}
