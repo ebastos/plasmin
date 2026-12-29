@@ -148,12 +148,16 @@ priv fn skip_value(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
     fail .Unexpected { at: pos }
 }
 
+priv fn key_eq(k: [u8], key: str) -> bool {
+    let want: [u8] = key
+    std.bytes.eq(k, want)
+}
+
 /// Finds the raw span of the value under `key` in a top-level dictionary without allocating
 /// the dictionary's value tree. Validates the whole dictionary and keeps the first span if `key`
 /// repeats, matching `decode_dict_extract` and `Value.lookup`.
 pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
     if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
-    let want = std.bytes.of_str(key)
     let found: Option<Span> = .None
     let p: u64 = 1
     while true {
@@ -165,7 +169,7 @@ pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
         if found.is_none() {
             let k = read_bytes(data, p)?
             let end = skip_value(data, k.1, 1)?
-            if k.0 == want { found = .Some(Span { start: k.1, end }) }
+            if key_eq(k.0, key) { found = .Some(Span { start: k.1, end }) }
             p = end
         } else {
             let k_end = skip_bytes(data, p)?
@@ -181,7 +185,6 @@ pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
 /// matching `dict_value_span` and `Value.lookup`.
 pub fn decode_dict_extract(data: [u8], raw_key: str) -> (Value, Span) fails { Error, NotFound } {
     if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
-    let want = std.bytes.of_str(raw_key)
     let entries: Vec<Entry> = []
     let found: Option<Span> = .None
     let p: u64 = 1
@@ -192,7 +195,7 @@ pub fn decode_dict_extract(data: [u8], raw_key: str) -> (Value, Span) fails { Er
             break
         }
         let k = read_bytes(data, p)?
-        if k.0 == want {
+        if key_eq(k.0, raw_key) {
             let end = skip_value(data, k.1, 1)?
             if found.is_none() { found = .Some(Span { start: k.1, end }) }
             p = end
@@ -251,9 +254,8 @@ pub fn entry(k: str, move v: Value) -> Entry { Entry { key: std.bytes.of_str(k),
 
 pub fn Value.lookup(v: Value, key: str) -> Option<view Value> {
     let .Dict(entries) = v else { return .None }
-    let want = std.bytes.of_str(key)
     for e in entries {
-        if e.key == want { return .Some(e.value) }
+        if key_eq(e.key, key) { return .Some(e.value) }
     }
     .None
 }
