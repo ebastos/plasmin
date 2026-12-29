@@ -168,3 +168,12 @@ test "ip_str and addr_str" {
     assert (try decode([14, 0])).is_err()
     assert (try decode([0])) is .Ok(.Choke)
 }
+
+test "metadata data encodes a full piece payload verbatim" {
+    let payload: Vec<u8> = Vec.with_capacity(16384)
+    for i in 0u64..16384 { payload.push((i % 251).to_u8()) }
+    let m = encode_meta_data(5, 100000, payload.view_of())
+    let d = decode_meta(m)?
+    assert d.kind == .Data && d.piece == 5 && d.total_size == 100000
+    assert d.data == payload
+}
