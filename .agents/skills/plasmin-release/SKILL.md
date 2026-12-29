@@ -46,6 +46,7 @@ tools/release.sh patch
 - moves the changelog notes under `## [vX.Y.Z] - YYYY-MM-DD`;
 - commits `Release vX.Y.Z`, creates annotated tag `vX.Y.Z`, and pushes `main` and the tag.
 
+Use `--allow-current` when tagging the current `VERSION` for an initial release.
 Use `--no-push` to inspect the commit/tag locally before pushing. Pushing the tag triggers
 `.github/workflows/release.yml`, which verifies the tag matches `VERSION`, runs tests, builds
 release archives, writes `SHA256SUMS.txt`, and creates the GitHub Release with generated notes.
