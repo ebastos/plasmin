@@ -124,3 +124,17 @@ test "dict_value_span and decode_dict_extract reject the same malformed dicts" {
     assert e_aft is .Some(.BadInt { .. })
     assert e_aft == extract_error(bad_after, "info")
 }
+
+test "byte strings preserve arbitrary bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("d3:bin7:")
+    raw.push_bytes([0, 1, 2, 255, 128, 127, 10])
+    raw.push_byte('e')
+    let v = decode(raw.view_of())?
+    let .Some(b) = v.lookup("bin") else { assert false; return }
+    let .Some(x) = b.as_bytes() else { assert false; return }
+    assert x == [0, 1, 2, 255, 128, 127, 10]
+    let short = raw.view_of()
+    let r = try decode(short[0..short.len() - 1])
+    assert r is .Err(.Truncated)
+}

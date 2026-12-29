@@ -105,9 +105,9 @@ priv fn read_bytes(data: [u8], pos: u64) -> (Vec<u8>, u64) fails { Error } {
     let r = read_int(data, pos, ':')?
     let n = r.0.to_u64()
     if r.1 > data.len() || n > data.len() - r.1 { fail .Truncated }
-    let out: Vec<u8> = Vec.with_capacity(n)
-    for i in r.1..r.1 + n { out.push(data[i]) }
-    (move out, r.1 + n)
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(data[r.1..r.1 + n])
+    (std.bytes.Bytes.into_vec(move out), r.1 + n)
 }
 
 priv fn skip_bytes(data: [u8], pos: u64) -> u64 fails { Error } {
