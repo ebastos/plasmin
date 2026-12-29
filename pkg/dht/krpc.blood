@@ -36,14 +36,15 @@ pub fn parse_nodes(d: [u8]) -> Vec<Node> {
 }
 
 pub fn compact_nodes(nodes: [Node]) -> Vec<u8> {
-    let b: Vec<u8> = []
+    let b = std.bytes.Bytes.with_capacity(nodes.len() * 26)
     for n in nodes {
-        if n.addr is .V4 { .. } {
-            for x in n.id { b.push(x) }
-            for x in wire.compact_v4([n.addr]) { b.push(x) }
+        if n.addr is .V4 { ip, port } {
+            b.push_bytes(n.id)
+            b.push_u32_be(ip.addr)
+            b.push_u16_be(port)
         }
     }
-    move b
+    std.bytes.Bytes.into_vec(move b)
 }
 
 priv fn bytes_of(v: Option<view bencode.Value>) -> Vec<u8> {
