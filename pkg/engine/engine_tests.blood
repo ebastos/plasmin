@@ -1,6 +1,6 @@
 namespace engine
 
-priv fn tiny_torrent(data: [u8], plen: u64) -> Vec<u8> {
+priv fn single_file_torrent(data: [u8], plen: u64, name: str, comment: str, private: bool) -> Vec<u8> {
     let pieces = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < data.len() {
@@ -8,36 +8,27 @@ priv fn tiny_torrent(data: [u8], plen: u64) -> Vec<u8> {
         pieces.push_bytes(std.crypto.sha1(data[i..e]))
         i = e
     }
-    bencode.encode(.Dict([
+    let info_entries: Vec<bencode.Entry> = [
+        bencode.entry("length", .Int(data.len().to_i64())),
+        bencode.entry("name", bencode.str_value(name)),
+        bencode.entry("piece length", .Int(plen.to_i64())),
+        bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
+    ]
+    if private { info_entries.push(bencode.entry("private", .Int(1))) }
+    let entries: Vec<bencode.Entry> = [
         bencode.entry("announce", bencode.str_value("udp://t:1/announce")),
-        bencode.entry("comment", bencode.str_value("test comment")),
-        bencode.entry("info", .Dict([
-            bencode.entry("length", .Int(data.len().to_i64())),
-            bencode.entry("name", bencode.str_value("x.bin")),
-            bencode.entry("piece length", .Int(plen.to_i64())),
-            bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
-        ])),
-    ]))
+        bencode.entry("info", .Dict(move info_entries)),
+    ]
+    if !comment.is_empty() { entries.push(bencode.entry("comment", bencode.str_value(comment))) }
+    bencode.encode(.Dict(move entries))
+}
+
+priv fn tiny_torrent(data: [u8], plen: u64) -> Vec<u8> {
+    single_file_torrent(data, plen, "x.bin", "test comment", false)
 }
 
 priv fn private_torrent(data: [u8], plen: u64) -> Vec<u8> {
-    let pieces = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < data.len() {
-        let e = std.num.min(i + plen, data.len())
-        pieces.push_bytes(std.crypto.sha1(data[i..e]))
-        i = e
-    }
-    bencode.encode(.Dict([
-        bencode.entry("announce", bencode.str_value("udp://t:1/announce")),
-        bencode.entry("info", .Dict([
-            bencode.entry("length", .Int(data.len().to_i64())),
-            bencode.entry("name", bencode.str_value("priv.bin")),
-            bencode.entry("piece length", .Int(plen.to_i64())),
-            bencode.entry("pieces", .Bytes(std.bytes.Bytes.into_vec(move pieces))),
-            bencode.entry("private", .Int(1)),
-        ])),
-    ]))
+    single_file_torrent(data, plen, "priv.bin", "", true)
 }
 
 priv fn multifile_torrent(file_lens: [u64], plen: u64) -> Vec<u8> {

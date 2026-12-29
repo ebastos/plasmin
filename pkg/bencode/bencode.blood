@@ -31,33 +31,67 @@ pub fn decode_prefix(data: [u8], pos: u64) -> (Value, u64) fails { Error } {
     decode_at(data, pos, 0)?
 }
 
-priv fn read_int(data: [u8], pos: u64, stop: u8) -> (i64, u64) fails { Error } {
-    let start = pos
-    let neg = pos < data.len() && data[pos] == '-'
-    let p: u64 = if neg { pos + 1 } else { pos }
-    let first = p
-    let max_mag: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+priv fn read_magnitude(data: [u8], start: u64, stop: u8, max_mag: u64) -> (u64, u64) fails { Error } {
     let n: u64 = 0
-    let i = p
+    let i = start
     while true {
         if i >= data.len() { fail .Truncated }
         let c = data[i]
-        if c == stop { break }
+        if c == stop { return (n, i) }
         if c < '0' || c > '9' { fail .BadInt { at: i } }
         let d = (c - '0').to_u64()
         if n > (max_mag - d) / 10 { fail .BadInt { at: i } }
         n = n * 10 + d
         i += 1
     }
-    if i == first { fail .BadInt { at: start } }
+    (n, i)
+}
+
+priv fn check_canonical_int(data: [u8], start: u64, first: u64, end: u64, neg: bool) fails { Error } {
+    if end == first { fail .BadInt { at: start } }
     // canonical: no leading zeros, no -0
-    if data[first] == '0' && (i - first > 1 || neg) { fail .BadInt { at: start } }
+    if data[first] == '0' && (end - first > 1 || neg) { fail .BadInt { at: start } }
+}
+
+priv fn read_int(data: [u8], pos: u64, stop: u8) -> (i64, u64) fails { Error } {
+    let neg = pos < data.len() && data[pos] == '-'
+    let first: u64 = if neg { pos + 1 } else { pos }
+    let max_mag: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let r = read_magnitude(data, first, stop, max_mag)?
+    check_canonical_int(data, pos, first, r.1, neg)?
     let val: i64 = if neg {
-        if n == 9223372036854775808 { std.i64.MIN } else { 0 - n.to_i64() }
+        if r.0 == 9223372036854775808 { std.i64.MIN } else { 0 - r.0.to_i64() }
     } else {
-        n.to_i64()
+        r.0.to_i64()
     }
-    (val, i + 1)
+    (val, r.1 + 1)
+}
+
+priv fn decode_list(data: [u8], pos: u64, depth: u64) -> (Value, u64) fails { Error } {
+    let items: Vec<Value> = []
+    let p = pos + 1
+    while true {
+        if p >= data.len() { fail .Truncated }
+        if data[p] == 'e' { break }
+        let r = decode_at(data, p, depth + 1)?
+        items.push(move r.0)
+        p = r.1
+    }
+    (.List(move items), p + 1)
+}
+
+priv fn decode_dict(data: [u8], pos: u64, depth: u64) -> (Value, u64) fails { Error } {
+    let entries: Vec<Entry> = []
+    let p = pos + 1
+    while true {
+        if p >= data.len() { fail .Truncated }
+        if data[p] == 'e' { break }
+        let k = read_bytes(data, p)?
+        let v = decode_at(data, k.1, depth + 1)?
+        entries.push(Entry { key: move k.0, value: move v.0 })
+        p = v.1
+    }
+    (.Dict(move entries), p + 1)
 }
 
 priv fn decode_at(data: [u8], pos: u64, depth: u64) -> (Value, u64) fails { Error } {
@@ -72,31 +106,8 @@ priv fn decode_at(data: [u8], pos: u64, depth: u64) -> (Value, u64) fails { Erro
         let r = read_bytes(data, pos)?
         return (.Bytes(r.0), r.1)
     }
-    if c == 'l' {
-        let items: Vec<Value> = []
-        let p = pos + 1
-        while true {
-            if p >= data.len() { fail .Truncated }
-            if data[p] == 'e' { break }
-            let r = decode_at(data, p, depth + 1)?
-            items.push(move r.0)
-            p = r.1
-        }
-        return (.List(move items), p + 1)
-    }
-    if c == 'd' {
-        let entries: Vec<Entry> = []
-        let p = pos + 1
-        while true {
-            if p >= data.len() { fail .Truncated }
-            if data[p] == 'e' { break }
-            let k = read_bytes(data, p)?
-            let v = decode_at(data, k.1, depth + 1)?
-            entries.push(Entry { key: move k.0, value: move v.0 })
-            p = v.1
-        }
-        return (.Dict(move entries), p + 1)
-    }
+    if c == 'l' { return decode_list(data, pos, depth)? }
+    if c == 'd' { return decode_dict(data, pos, depth)? }
     fail .Unexpected { at: pos }
 }
 
@@ -118,6 +129,27 @@ priv fn skip_bytes(data: [u8], pos: u64) -> u64 fails { Error } {
     r.1 + n
 }
 
+priv fn skip_list(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
+    let p = pos + 1
+    while true {
+        if p >= data.len() { fail .Truncated }
+        if data[p] == 'e' { return p + 1 }
+        p = skip_value(data, p, depth + 1)?
+    }
+    p
+}
+
+priv fn skip_dict(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
+    let p = pos + 1
+    while true {
+        if p >= data.len() { fail .Truncated }
+        if data[p] == 'e' { return p + 1 }
+        let k_end = skip_bytes(data, p)?
+        p = skip_value(data, k_end, depth + 1)?
+    }
+    p
+}
+
 /// Validates and skips one bencoded value without allocating a `Value` tree.
 priv fn skip_value(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
     if depth > MAX_DEPTH { fail .TooDeep }
@@ -128,29 +160,42 @@ priv fn skip_value(data: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
         return r.1
     }
     if c >= '0' && c <= '9' { return skip_bytes(data, pos)? }
-    if c == 'l' {
-        let p = pos + 1
-        while true {
-            if p >= data.len() { fail .Truncated }
-            if data[p] == 'e' { return p + 1 }
-            p = skip_value(data, p, depth + 1)?
-        }
-    }
-    if c == 'd' {
-        let p = pos + 1
-        while true {
-            if p >= data.len() { fail .Truncated }
-            if data[p] == 'e' { return p + 1 }
-            let k_end = skip_bytes(data, p)?
-            p = skip_value(data, k_end, depth + 1)?
-        }
-    }
+    if c == 'l' { return skip_list(data, pos, depth)? }
+    if c == 'd' { return skip_dict(data, pos, depth)? }
     fail .Unexpected { at: pos }
 }
 
 priv fn key_eq(k: [u8], key: str) -> bool {
     let want: [u8] = key
     std.bytes.eq(k, want)
+}
+
+priv fn top_dict_end(data: [u8], p: u64) -> bool fails { Error } {
+    if p >= data.len() { fail .Truncated }
+    if data[p] != 'e' { return false }
+    if p + 1 != data.len() { fail .Trailing { at: p + 1 } }
+    true
+}
+
+priv fn span_entry(data: [u8], p: u64, key: str, found: Option<Span>) -> (u64, Option<Span>) fails { Error } {
+    if found.is_some() {
+        let k_end = skip_bytes(data, p)?
+        return (skip_value(data, k_end, 1)?, found)
+    }
+    let k = read_bytes(data, p)?
+    let end = skip_value(data, k.1, 1)?
+    let next: Option<Span> = if key_eq(k.0, key) { .Some(Span { start: k.1, end }) } else { .None }
+    (end, next)
+}
+
+priv fn extract_entry(data: [u8], p: u64, raw_key: str) -> (u64, Option<Span>, Option<Entry>) fails { Error } {
+    let k = read_bytes(data, p)?
+    if key_eq(k.0, raw_key) {
+        let end = skip_value(data, k.1, 1)?
+        return (end, .Some(Span { start: k.1, end }), .None)
+    }
+    let v = decode_at(data, k.1, 1)?
+    (v.1, .None, .Some(Entry { key: move k.0, value: move v.0 }))
 }
 
 /// Finds the raw span of the value under `key` in a top-level dictionary without allocating
@@ -160,21 +205,10 @@ pub fn dict_value_span(data: [u8], key: str) -> Span fails { Error, NotFound } {
     if data.len() == 0 || data[0] != 'd' { fail .Unexpected { at: 0 } }
     let found: Option<Span> = .None
     let p: u64 = 1
-    while true {
-        if p >= data.len() { fail .Truncated }
-        if data[p] == 'e' {
-            if p + 1 != data.len() { fail .Trailing { at: p + 1 } }
-            break
-        }
-        if found.is_none() {
-            let k = read_bytes(data, p)?
-            let end = skip_value(data, k.1, 1)?
-            if key_eq(k.0, key) { found = .Some(Span { start: k.1, end }) }
-            p = end
-        } else {
-            let k_end = skip_bytes(data, p)?
-            p = skip_value(data, k_end, 1)?
-        }
+    while !top_dict_end(data, p)? {
+        let r = span_entry(data, p, key, found)?
+        p = r.0
+        if found.is_none() { found = r.1 }
     }
     let .Some(span) = found else { fail NotFound {} }
     span
@@ -188,22 +222,13 @@ pub fn decode_dict_extract(data: [u8], raw_key: str) -> (Value, Span) fails { Er
     let entries: Vec<Entry> = []
     let found: Option<Span> = .None
     let p: u64 = 1
-    while true {
-        if p >= data.len() { fail .Truncated }
-        if data[p] == 'e' {
-            if p + 1 != data.len() { fail .Trailing { at: p + 1 } }
-            break
+    while !top_dict_end(data, p)? {
+        let r = extract_entry(data, p, raw_key)?
+        p = r.0
+        if found.is_none() {
+            if r.1 is .Some(span) { found = .Some(span) }
         }
-        let k = read_bytes(data, p)?
-        if key_eq(k.0, raw_key) {
-            let end = skip_value(data, k.1, 1)?
-            if found.is_none() { found = .Some(Span { start: k.1, end }) }
-            p = end
-        } else {
-            let v = decode_at(data, k.1, 1)?
-            entries.push(Entry { key: move k.0, value: move v.0 })
-            p = v.1
-        }
+        if r.2 is .Some(entry) { entries.push(entry) }
     }
     let .Some(span) = found else { fail NotFound {} }
     (.Dict(move entries), span)
@@ -263,6 +288,11 @@ pub fn Value.lookup(v: Value, key: str) -> Option<view Value> {
 pub fn Value.as_int(v: Value) -> Option<i64> {
     if v is .Int(n) { return .Some(n) }
     .None
+}
+
+pub fn opt_int(v: Option<view Value>, default: i64 = 0) -> i64 {
+    let .Some(x) = v else { return default }
+    x.as_int() ?? default
 }
 
 pub fn Value.as_bytes(v: Value) -> Option<view Vec<u8>> {

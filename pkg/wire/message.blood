@@ -79,38 +79,63 @@ priv fn empty(d: [u8]) fails { Error } {
     if d.len() != 1 { fail .BadLength { len: d.len() } }
 }
 
-/// Decodes a message body (without its 4-byte length prefix). Empty body is keep-alive.
-pub fn decode(d: [u8]) -> Message fails { Error } {
-    if d.is_empty() { return .KeepAlive }
-    let id = d[0]
+priv fn decode_state(d: [u8], id: u8) -> Message fails { Error } {
     match id {
         0 => { empty(d)?; .Choke }
         1 => { empty(d)?; .Unchoke }
         2 => { empty(d)?; .Interested }
         3 => { empty(d)?; .NotInterested }
+        _ => fail .BadMessage { id },
+    }
+}
+
+priv fn decode_piece(d: [u8]) -> Message fails { Error } {
+    if d.len() < 9 { fail .BadLength { len: d.len() } }
+    .Piece { index: be32(d, 1), begin: be32(d, 5), block: d[9..d.len()].to_vec() }
+}
+
+priv fn decode_port(d: [u8]) -> Message fails { Error } {
+    if d.len() != 3 { fail .BadLength { len: d.len() } }
+    .Port { port: (d[1].to_u16() << 8) | d[2].to_u16() }
+}
+
+priv fn decode_core(d: [u8], id: u8) -> Message fails { Error } {
+    match id {
         4 => .Have { index: single(d)? },
         5 => .Bitfield { bits: d[1..d.len()].to_vec() },
         6 => { let t = triple(d)?; .Request { index: t.0, begin: t.1, length: t.2 } }
-        7 => {
-            if d.len() < 9 { fail .BadLength { len: d.len() } }
-            .Piece { index: be32(d, 1), begin: be32(d, 5), block: d[9..d.len()].to_vec() }
-        }
+        7 => decode_piece(d)?,
         8 => { let t = triple(d)?; .Cancel { index: t.0, begin: t.1, length: t.2 } }
-        9 => {
-            if d.len() != 3 { fail .BadLength { len: d.len() } }
-            .Port { port: (d[1].to_u16() << 8) | d[2].to_u16() }
-        }
+        9 => decode_port(d)?,
+        _ => fail .BadMessage { id },
+    }
+}
+
+priv fn decode_fast(d: [u8], id: u8) -> Message fails { Error } {
+    match id {
         13 => .Suggest { index: single(d)? },
         14 => { empty(d)?; .HaveAll }
         15 => { empty(d)?; .HaveNone }
         16 => { let t = triple(d)?; .Reject { index: t.0, begin: t.1, length: t.2 } }
         17 => .AllowedFast { index: single(d)? },
-        20 => {
-            if d.len() < 2 { fail .BadLength { len: d.len() } }
-            .Extended { id: d[1], payload: d[2..d.len()].to_vec() }
-        }
         _ => fail .BadMessage { id },
     }
+}
+
+priv fn decode_extended(d: [u8]) -> Message fails { Error } {
+    if d.len() < 2 { fail .BadLength { len: d.len() } }
+    .Extended { id: d[1], payload: d[2..d.len()].to_vec() }
+}
+
+/// Decodes a message body (without its 4-byte length prefix). Empty body is keep-alive.
+pub fn decode(d: [u8]) -> Message fails { Error } {
+    if d.is_empty() { return .KeepAlive }
+    let id = d[0]
+    if id <= 3 { return decode_state(d, id)? }
+    if id <= 9 { return decode_core(d, id)? }
+    if id <= 17 { return decode_fast(d, id)? }
+    if id == 20 { return decode_extended(d)? }
+    fail .BadMessage { id }
 }
 
 /// For a piece message body (as passed to `decode`): its index, its offset and the block itself,
@@ -125,39 +150,84 @@ priv fn head(mut b: std.bytes.Bytes, len: u64, id: u8) {
     b.push_byte(id)
 }
 
+priv fn encoded(move b: std.bytes.Bytes) -> Option<Vec<u8>> {
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn encode_state(m: Message) -> Option<Vec<u8>> {
+    match m {
+        .KeepAlive => { let b = std.bytes.Bytes.with_capacity(4); b.push_u32_be(0); encoded(move b) }
+        .Choke => { let b = std.bytes.Bytes.with_capacity(5); head(mut b, 1, 0); encoded(move b) }
+        .Unchoke => { let b = std.bytes.Bytes.with_capacity(5); head(mut b, 1, 1); encoded(move b) }
+        .Interested => { let b = std.bytes.Bytes.with_capacity(5); head(mut b, 1, 2); encoded(move b) }
+        .NotInterested => { let b = std.bytes.Bytes.with_capacity(5); head(mut b, 1, 3); encoded(move b) }
+        _ => .None,
+    }
+}
+
+priv fn encode_core(m: Message) -> Option<Vec<u8>> {
+    match m {
+        .Have { index } => { let b = std.bytes.Bytes.with_capacity(9); head(mut b, 5, 4); b.push_u32_be(index); encoded(move b) }
+        .Request { index, begin, length } => {
+            let b = std.bytes.Bytes.with_capacity(17)
+            head(mut b, 13, 6); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length)
+            encoded(move b)
+        }
+        .Cancel { index, begin, length } => {
+            let b = std.bytes.Bytes.with_capacity(17)
+            head(mut b, 13, 8); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length)
+            encoded(move b)
+        }
+        .Port { port } => { let b = std.bytes.Bytes.with_capacity(7); head(mut b, 3, 9); b.push_u16_be(port); encoded(move b) }
+        _ => .None,
+    }
+}
+
+priv fn encode_payload(m: Message) -> Option<Vec<u8>> {
+    match m {
+        .Bitfield { bits } => { let b = std.bytes.Bytes.with_capacity(5 + bits.len()); head(mut b, 1 + bits.len(), 5); b.push_bytes(bits); encoded(move b) }
+        .Piece { index, begin, block } => {
+            let b = std.bytes.Bytes.with_capacity(13 + block.len())
+            head(mut b, 9 + block.len(), 7); b.push_u32_be(index); b.push_u32_be(begin); b.push_bytes(block)
+            encoded(move b)
+        }
+        _ => .None,
+    }
+}
+
+priv fn encode_fast(m: Message) -> Option<Vec<u8>> {
+    match m {
+        .Suggest { index } => { let b = std.bytes.Bytes.with_capacity(9); head(mut b, 5, 13); b.push_u32_be(index); encoded(move b) }
+        .Reject { index, begin, length } => {
+            let b = std.bytes.Bytes.with_capacity(17)
+            head(mut b, 13, 16); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length)
+            encoded(move b)
+        }
+        .AllowedFast { index } => { let b = std.bytes.Bytes.with_capacity(9); head(mut b, 5, 17); b.push_u32_be(index); encoded(move b) }
+        .HaveAll => { let b = std.bytes.Bytes.with_capacity(5); head(mut b, 1, 14); encoded(move b) }
+        .HaveNone => { let b = std.bytes.Bytes.with_capacity(5); head(mut b, 1, 15); encoded(move b) }
+        _ => .None,
+    }
+}
+
+priv fn encode_extended(m: Message) -> Option<Vec<u8>> {
+    match m {
+        .Extended { id, payload } => {
+            let b = std.bytes.Bytes.with_capacity(6 + payload.len())
+            head(mut b, 2 + payload.len(), 20); b.push_byte(id); b.push_bytes(payload)
+            encoded(move b)
+        }
+        _ => .None,
+    }
+}
+
 /// Encodes a message with its length prefix.
 pub fn encode(m: Message) -> Vec<u8> {
-    let cap: u64 = match m {
-        .KeepAlive => 4,
-        .Choke | .Unchoke | .Interested | .NotInterested | .HaveAll | .HaveNone => 5,
-        .Have { .. } | .Suggest { .. } | .AllowedFast { .. } => 9,
-        .Bitfield { bits } => 5 + bits.len(),
-        .Request { .. } | .Cancel { .. } | .Reject { .. } => 17,
-        .Piece { block, .. } => 13 + block.len(),
-        .Port { .. } => 7,
-        .Extended { payload, .. } => 6 + payload.len(),
-    }
-    let b = std.bytes.Bytes.with_capacity(cap)
-    match m {
-        .KeepAlive => b.push_u32_be(0),
-        .Choke => head(mut b, 1, 0),
-        .Unchoke => head(mut b, 1, 1),
-        .Interested => head(mut b, 1, 2),
-        .NotInterested => head(mut b, 1, 3),
-        .Have { index } => { head(mut b, 5, 4); b.push_u32_be(index) }
-        .Bitfield { bits } => { head(mut b, 1 + bits.len(), 5); b.push_bytes(bits) }
-        .Request { index, begin, length } => { head(mut b, 13, 6); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length) }
-        .Piece { index, begin, block } => { head(mut b, 9 + block.len(), 7); b.push_u32_be(index); b.push_u32_be(begin); b.push_bytes(block) }
-        .Cancel { index, begin, length } => { head(mut b, 13, 8); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length) }
-        .Port { port } => { head(mut b, 3, 9); b.push_u16_be(port) }
-        .Suggest { index } => { head(mut b, 5, 13); b.push_u32_be(index) }
-        .HaveAll => head(mut b, 1, 14),
-        .HaveNone => head(mut b, 1, 15),
-        .Reject { index, begin, length } => { head(mut b, 13, 16); b.push_u32_be(index); b.push_u32_be(begin); b.push_u32_be(length) }
-        .AllowedFast { index } => { head(mut b, 5, 17); b.push_u32_be(index) }
-        .Extended { id, payload } => { head(mut b, 2 + payload.len(), 20); b.push_byte(id); b.push_bytes(payload) }
-    }
-    std.bytes.Bytes.into_vec(move b)
+    if encode_state(m) is .Some(out) { return out }
+    if encode_core(m) is .Some(out) { return out }
+    if encode_payload(m) is .Some(out) { return out }
+    if encode_fast(m) is .Some(out) { return out }
+    encode_extended(m) ?? []
 }
 
 /// Splits complete length-prefixed frames off the front of `buf`; returns how many bytes were consumed.

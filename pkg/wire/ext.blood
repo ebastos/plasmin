@@ -26,21 +26,16 @@ pub fn encode_ext_handshake(metadata_size: u64, listen_port: u16, client: str, p
     bencode.encode(.Dict(move items))
 }
 
-priv fn small(v: Option<view bencode.Value>) -> i64 {
-    let .Some(x) = v else { return 0 }
-    x.as_int() ?? 0
-}
-
 pub fn decode_ext_handshake(d: [u8]) -> ExtHandshake fails { bencode.Error } {
     let v = bencode.decode(d)?
     let h = ExtHandshake {}
     if v.lookup("m") is .Some(m) {
-        h.ut_metadata = std.num.clamp(small(m.lookup("ut_metadata")), 0, 255).to_u8()
-        h.ut_pex = std.num.clamp(small(m.lookup("ut_pex")), 0, 255).to_u8()
+        h.ut_metadata = std.num.clamp(bencode.opt_int(m.lookup("ut_metadata")), 0, 255).to_u8()
+        h.ut_pex = std.num.clamp(bencode.opt_int(m.lookup("ut_pex")), 0, 255).to_u8()
     }
-    h.metadata_size = std.num.max(small(v.lookup("metadata_size")), 0).to_u64()
-    h.listen_port = std.num.clamp(small(v.lookup("p")), 0, 65535).to_u16()
-    h.reqq = std.num.max(small(v.lookup("reqq")), 0).to_u64()
+    h.metadata_size = std.num.max(bencode.opt_int(v.lookup("metadata_size")), 0).to_u64()
+    h.listen_port = std.num.clamp(bencode.opt_int(v.lookup("p")), 0, 65535).to_u16()
+    h.reqq = std.num.max(bencode.opt_int(v.lookup("reqq")), 0).to_u64()
     if v.lookup("v") is .Some(c) { h.client = c.as_str() ?? "" }
     move h
 }
@@ -74,12 +69,12 @@ pub fn encode_meta_data(piece: u64, total: u64, data: [u8]) -> Vec<u8> {
 pub fn decode_meta(d: [u8]) -> MetaMsg fails { bencode.Error } {
     let r = bencode.decode_prefix(d, 0)?
     let v = r.0
-    let t = small(v.lookup("msg_type"))
+    let t = bencode.opt_int(v.lookup("msg_type"))
     let kind: MetaKind = if t == 0 { .Request } else if t == 1 { .Data } else { .Reject }
     MetaMsg {
         kind,
-        piece: std.num.max(small(v.lookup("piece")), 0).to_u64(),
-        total_size: std.num.max(small(v.lookup("total_size")), 0).to_u64(),
+        piece: std.num.max(bencode.opt_int(v.lookup("piece")), 0).to_u64(),
+        total_size: std.num.max(bencode.opt_int(v.lookup("total_size")), 0).to_u64(),
         data: d[r.1..d.len()].to_vec(),
     }
 }

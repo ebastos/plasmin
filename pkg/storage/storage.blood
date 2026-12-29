@@ -133,6 +133,31 @@ priv fn Files.take(mut f: Files, path: str, write: bool) -> Option<i32> {
     .None
 }
 
+priv fn Files.upgrade_to_write(mut f: Files, path: str) -> Vec<i32> {
+    let close: Vec<i32> = []
+    for h in mut f.handles {
+        if !h.doomed && h.path == path && !h.write {
+            h.doomed = true
+            if h.pins == 0 { close.push(h.raw) }
+        }
+    }
+    f.handles.retain { h => !(h.doomed && h.pins == 0) }
+    move close
+}
+
+priv fn Files.evict_over_cap(mut f: Files) -> Vec<i32> {
+    let close: Vec<i32> = []
+    while f.handles.len() > f.cap {
+        let victim: i32 = -1
+        let oldest: u64 = std.u64.MAX
+        for h in f.handles { if h.pins == 0 && h.used < oldest { oldest = h.used; victim = h.raw } }
+        if victim < 0 { break }
+        close.push(victim)
+        f.handles.retain { h => h.raw != victim }
+    }
+    move close
+}
+
 /// Registers a freshly opened handle, pinned. Returns the handle to use and those to close:
 /// ours when another worker registered the same file first, and the least recently used idle
 /// handles above the cap.
@@ -144,23 +169,10 @@ priv fn Files.adopt(mut f: Files, path: str, write: bool, raw: i32) -> (i32, Vec
     }
     // upgrading from read-only to read-write: retire any cached read-only handle for the same path
     if write {
-        for h in mut f.handles {
-            if !h.doomed && h.path == path && !h.write {
-                h.doomed = true
-                if h.pins == 0 { close.push(h.raw) }
-            }
-        }
-        f.handles.retain { h => !(h.doomed && h.pins == 0) }
+        for c in f.upgrade_to_write(path) { close.push(c) }
     }
     f.handles.push(Handle { path: path.clone(), raw, write, pins: 1, used: f.clock })
-    while f.handles.len() > f.cap {
-        let victim: i32 = -1
-        let oldest: u64 = std.u64.MAX
-        for h in f.handles { if h.pins == 0 && h.used < oldest { oldest = h.used; victim = h.raw } }
-        if victim < 0 { break }
-        close.push(victim)
-        f.handles.retain { h => h.raw != victim }
-    }
+    for c in f.evict_over_cap() { close.push(c) }
     (raw, move close)
 }
 
@@ -176,15 +188,19 @@ priv fn Files.drop_pin(mut f: Files, raw: i32) -> Option<i32> {
     if f.handles.len() < before { .Some(raw) } else { .None }
 }
 
-/// Takes the idle handles among `paths` out for closing and marks the busy ones to close on
-/// release. Returns the handles to close now and how many are still busy.
-priv fn Files.doom(mut f: Files, paths: [str]) -> (Vec<i32>, u64) {
-    let close: Vec<i32> = []
-    if f.handles.is_empty() { return (move close, 0) }
+priv fn Files.matching_paths(f: Files, paths: [str]) -> Set<str> {
     let open: Set<str> = Set.new()
     for h in f.handles { open.insert(h.path.clone()) }
     let hit: Set<str> = Set.new()
     for p in paths { if open.contains(p) { hit.insert(p.clone()) } }
+    move hit
+}
+
+/// Takes the idle handles among `paths` out for closing and marks the busy ones to close on
+/// release. Returns the handles to close now and how many are still busy.
+priv fn Files.doom(mut f: Files, paths: [str]) -> (Vec<i32>, u64) {
+    let close: Vec<i32> = []
+    let hit = f.matching_paths(paths)
     if hit.is_empty() { return (move close, 0) }
     let busy: u64 = 0
     for h in mut f.handles {
@@ -196,14 +212,7 @@ priv fn Files.doom(mut f: Files, paths: [str]) -> (Vec<i32>, u64) {
     (move close, busy)
 }
 
-/// Pins an open handle for `path`, opening the file if none is cached. Every `pin` needs one
-/// `unpin`. A file opened for writing gets its folders created and is sized to `size` at once,
-/// so unwritten ranges read as zeros and the filesystem can lay the file out in one go.
-/// A symlink where a file should be written is refused, not followed: the data would land
-/// on whatever the link points to. Reads follow links, so linked data can be seeded.
-pub fn pin(files: std.sync.Shared<std.sync.Mutex<Files>>, path: str, write: bool, size: u64) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let hit = std.sync.Shared.with_mutex(files, { mut f => f.take(path, write) })
-    if hit is .Some(raw) { return raw }
+priv fn open_handle(path: str, write: bool, size: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     if write {
         if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
     }
@@ -213,6 +222,18 @@ pub fn pin(files: std.sync.Shared<std.sync.Mutex<Files>>, path: str, write: bool
         let short = if cur is .Some(st) { st.len < size } else { false }
         if short { std.sys.Fs.truncate(fd, size) ?? () }
     }
+    move fd
+}
+
+/// Pins an open handle for `path`, opening the file if none is cached. Every `pin` needs one
+/// `unpin`. A file opened for writing gets its folders created and is sized to `size` at once,
+/// so unwritten ranges read as zeros and the filesystem can lay the file out in one go.
+/// A symlink where a file should be written is refused, not followed: the data would land
+/// on whatever the link points to. Reads follow links, so linked data can be seeded.
+pub fn pin(files: std.sync.Shared<std.sync.Mutex<Files>>, path: str, write: bool, size: u64) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hit = std.sync.Shared.with_mutex(files, { mut f => f.take(path, write) })
+    if hit is .Some(raw) { return raw }
+    let fd = open_handle(path, write, size)?
     let raw = std.os.into_raw(move fd)
     let r = std.sync.Shared.with_mutex(files, { mut f => f.adopt(path, write, raw) })
     for c in r.1 { close_raw(c) }
@@ -271,6 +292,25 @@ priv fn read_some(fd: std.os.Fd, at: u64, want: u64, mut out: std.bytes.Bytes) -
     got
 }
 
+priv fn read_part(files: std.sync.Shared<std.sync.Mutex<Files>>, p: Part, strict: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pinned = try pin(files, p.path, false, 0)
+    let raw = match pinned {
+        .Ok(r) => r,
+        .Err(e) => {
+            if strict || !(e.kind is .NotFound) { fail e }
+            return
+        }
+    }
+    let fd = std.os.from_raw(raw)
+    let r = try read_some(fd, p.file_offset, p.len, mut out)
+    let _ = std.os.into_raw(move fd)
+    unpin(files, raw)
+    match r {
+        .Ok(got) => { if strict && got < p.len { fail std.sys.IoError { kind: .UnexpectedEof, path: p.path.clone() } } }
+        .Err(e) => fail e.with_path(p.path),
+    }
+}
+
 /// Reads `len` bytes described by `parts` into `out`, replacing its contents; the buffer can
 /// be reused from piece to piece. Without `strict`, a missing or short file reads as zeros,
 /// which is right for hash checks. With it, that is an error, which is right for serving
@@ -280,22 +320,7 @@ pub fn read_parts_into(files: std.sync.Shared<std.sync.Mutex<Files>>, parts: [Pa
     for p in parts {
         // parts come in order; anything skipped or short before this one reads as zeros
         if out.len() < p.buf_offset { out.resize(p.buf_offset, 0) }
-        let pinned = try pin(files, p.path, false, 0)
-        let raw = match pinned {
-            .Ok(r) => r,
-            .Err(e) => {
-                if strict || !(e.kind is .NotFound) { fail e }
-                continue
-            }
-        }
-        let fd = std.os.from_raw(raw)
-        let r = try read_some(fd, p.file_offset, p.len, mut out)
-        let _ = std.os.into_raw(move fd)
-        unpin(files, raw)
-        match r {
-            .Ok(got) => { if strict && got < p.len { fail std.sys.IoError { kind: .UnexpectedEof, path: p.path.clone() } } }
-            .Err(e) => fail e.with_path(p.path),
-        }
+        read_part(files, p, strict, mut out)?
     }
     if out.len() < len { out.resize(len, 0) }
 }
@@ -325,22 +350,31 @@ pub fn Layout.any_file_exists(l: Layout) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Full recheck: which pieces on disk already match their hashes. One buffer serves every
-/// piece, and a piece none of whose files exist is not read or hashed at all.
-pub fn Layout.check_all(l: Layout, files: std.sync.Shared<std.sync.Mutex<Files>>, info: metainfo.Info) -> Vec<bool> needs { std.sys.Fs } {
-    let out: Vec<bool> = []
+priv fn existing_files(l: Layout) -> Set<str> needs { std.sys.Fs } {
     let here: Set<str> = Set.new()
     for f in l.files {
         if f.pad { continue }
         if (std.sys.Fs.exists(f.path) ?? false) { here.insert(f.path.clone()) }
     }
+    move here
+}
+
+priv fn check_piece(l: Layout, i: u64, here: Set<str>, files: std.sync.Shared<std.sync.Mutex<Files>>, info: metainfo.Info, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let len = l.piece_len(i)
+    let parts = l.parts(l.piece_offset(i), len)
+    if parts.find_index({ p => here.contains(p.path) }).is_none() { return false }
+    let r = try read_parts_into(files, parts, len, false, mut buf)
+    r.is_ok() && piece_matches(info, i, buf.view_of())
+}
+
+/// Full recheck: which pieces on disk already match their hashes. One buffer serves every
+/// piece, and a piece none of whose files exist is not read or hashed at all.
+pub fn Layout.check_all(l: Layout, files: std.sync.Shared<std.sync.Mutex<Files>>, info: metainfo.Info) -> Vec<bool> needs { std.sys.Fs } {
+    let out: Vec<bool> = []
+    let here = existing_files(l)
     let buf = std.bytes.Bytes.with_capacity(l.piece_length)
     for i in 0..info.piece_count() {
-        let len = l.piece_len(i)
-        let parts = l.parts(l.piece_offset(i), len)
-        if parts.find_index({ p => here.contains(p.path) }).is_none() { out.push(false); continue }
-        let r = try read_parts_into(files, parts, len, false, mut buf)
-        out.push(r.is_ok() && piece_matches(info, i, buf.view_of()))
+        out.push(check_piece(l, i, here, files, info, mut buf))
     }
     move out
 }
@@ -363,6 +397,19 @@ priv fn move_file(src: str, dst: str, len: u64) needs { std.sys.Fs } fails { std
     std.sys.Fs.remove(src) ?? ()
 }
 
+priv fn relocation_path(new_root: str, old_root: str, f: LayoutFile) -> str {
+    std.path.join(new_root, std.path.relative(old_root, f.path))
+}
+
+priv fn move_layout_file(f: LayoutFile, dst: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.pad { return false }
+    let there: Option<bool> = try std.sys.Fs.exists(f.path)
+    if !(there ?? false) || dst == f.path { return false }
+    let r = try move_file(f.path, dst, f.length)
+    if r is .Err(e) { fail e.with_path(f.path) }
+    true
+}
+
 /// Moves the files to a new save directory. All or nothing: if one file cannot be moved,
 /// those already moved are put back and the layout is left as it was.
 pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -371,14 +418,11 @@ pub fn Layout.move_to(mut l: Layout, new_root: str) needs { std.sys.Fs } fails {
     let failure: Option<std.sys.IoError> = .None
     for i in 0..l.files.len() {
         let f = l.files[i]
-        let dst = std.path.join(new_root, std.path.relative(l.root, f.path))
-        if !f.pad {
-            let there: Option<bool> = try std.sys.Fs.exists(f.path)
-            if (there ?? false) && dst != f.path {
-                let r = try move_file(f.path, dst, f.length)
-                if r is .Err(e) { failure = .Some(e.with_path(f.path)); break }
-                relocated.push(i)
-            }
+        let dst = relocation_path(new_root, l.root, f)
+        let r = try move_layout_file(f, dst)
+        match move r {
+            .Ok(moved) => { if moved { relocated.push(i) } }
+            .Err(e) => { failure = .Some(e); break }
         }
         new_paths.push(move dst)
     }

@@ -53,11 +53,6 @@ priv fn bytes_of(v: Option<view bencode.Value>) -> Vec<u8> {
     []
 }
 
-priv fn int_of(v: Option<view bencode.Value>) -> i64 {
-    let .Some(x) = v else { return 0 }
-    x.as_int() ?? 0
-}
-
 priv fn is_str(v: Option<view bencode.Value>, s: str) -> bool {
     let .Some(x) = v else { return false }
     let .Some(b) = x.as_bytes() else { return false }
@@ -65,32 +60,48 @@ priv fn is_str(v: Option<view bencode.Value>, s: str) -> bool {
     std.bytes.eq(b.view_of(), want)
 }
 
+priv fn decode_query(v: bencode.Value, move t: Vec<u8>) -> Option<Msg> {
+    let .Some(a) = v.lookup("a") else { return .None }
+    let q = std.text.from_utf8(bytes_of(v.lookup("q"))) ?? ""
+    let port = std.num.clamp(bencode.opt_int(a.lookup("port")), 0, 65535).to_u16()
+    .Some(.Query {
+        t, q, id: bytes_of(a.lookup("id")), target: bytes_of(a.lookup("target")), info_hash: bytes_of(a.lookup("info_hash")),
+        port, token: bytes_of(a.lookup("token")),
+        implied_port: bencode.opt_int(a.lookup("implied_port")) == 1,
+    })
+}
+
+priv fn response_values(r: bencode.Value) -> Vec<std.sys.SocketAddr> {
+    let values: Vec<std.sys.SocketAddr> = []
+    let .Some(vs) = r.lookup("values") else { return move values }
+    let .List(items) = vs else { return move values }
+    for it in items {
+        if it.as_bytes() is .Some(b) {
+            for a in wire.parse_compact_v4(b.view_of()) { values.push(a) }
+        }
+    }
+    move values
+}
+
+priv fn decode_response(v: bencode.Value, move t: Vec<u8>) -> Option<Msg> {
+    let .Some(r) = v.lookup("r") else { return .None }
+    let values = response_values(r)
+    .Some(.Response { t, id: bytes_of(r.lookup("id")), nodes: parse_nodes(bytes_of(r.lookup("nodes"))), values: move values, token: bytes_of(r.lookup("token")) })
+}
+
+priv fn error_code(v: bencode.Value) -> i64 {
+    let .Some(e) = v.lookup("e") else { return 0 }
+    let .List(items) = e else { return 0 }
+    if items.is_empty() { return 0 }
+    items[0].as_int() ?? 0
+}
+
 pub fn decode(d: [u8]) -> Option<Msg> {
     let .Ok(v) = try bencode.decode(d) else { return .None }
     let t = bytes_of(v.lookup("t"))
-    if is_str(v.lookup("y"), "q") {
-        let .Some(a) = v.lookup("a") else { return .None }
-        let q = std.text.from_utf8(bytes_of(v.lookup("q"))) ?? ""
-        return .Some(.Query {
-            t, q, id: bytes_of(a.lookup("id")), target: bytes_of(a.lookup("target")), info_hash: bytes_of(a.lookup("info_hash")),
-            port: std.num.clamp(int_of(a.lookup("port")), 0, 65535).to_u16(), token: bytes_of(a.lookup("token")),
-            implied_port: int_of(a.lookup("implied_port")) == 1,
-        })
-    }
-    if is_str(v.lookup("y"), "r") {
-        let .Some(r) = v.lookup("r") else { return .None }
-        let values: Vec<std.sys.SocketAddr> = []
-        if r.lookup("values") is .Some(vs) {
-            if vs is .List(items) {
-                for it in items { if it.as_bytes() is .Some(b) { for a in wire.parse_compact_v4(b.view_of()) { values.push(a) } } }
-            }
-        }
-        return .Some(.Response { t, id: bytes_of(r.lookup("id")), nodes: parse_nodes(bytes_of(r.lookup("nodes"))), values: move values, token: bytes_of(r.lookup("token")) })
-    }
-    if is_str(v.lookup("y"), "e") {
-        let code = if v.lookup("e") is .Some(e) { if e is .List(items) { if items.len() > 0 { items[0].as_int() ?? 0 } else { 0 } } else { 0 } } else { 0 }
-        return .Some(.Error { t, code })
-    }
+    if is_str(v.lookup("y"), "q") { return decode_query(v, move t) }
+    if is_str(v.lookup("y"), "r") { return decode_response(v, move t) }
+    if is_str(v.lookup("y"), "e") { return .Some(.Error { t, code: error_code(v) }) }
     .None
 }
 
