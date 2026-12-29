@@ -84,10 +84,16 @@ pub struct Part { pub path: str, pub file_offset: u64, pub len: u64, pub buf_off
 /// never written and always read as zeros.
 pub fn Layout.parts(l: Layout, offset: u64, len: u64) -> Vec<Part> {
     let out: Vec<Part> = []
-    for s in l.spans(offset, len) {
-        let f = l.files[s.file]
-        if f.pad { continue }
-        out.push(Part { path: f.path.clone(), file_offset: s.file_offset, len: s.len, buf_offset: s.buf_offset, file_len: f.length })
+    let end = offset + len
+    for i in l.first_file(offset)..l.files.len() {
+        let f = l.files[i]
+        let fs = f.offset
+        if fs >= end { break }
+        let fe = fs + f.length
+        if fe <= offset || f.length == 0 || f.pad { continue }
+        let s = std.num.max(fs, offset)
+        let e = std.num.min(fe, end)
+        out.push(Part { path: f.path.clone(), file_offset: s - fs, len: e - s, buf_offset: s - offset, file_len: f.length })
     }
     move out
 }
