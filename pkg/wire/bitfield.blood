@@ -6,19 +6,21 @@ pub struct Bitfield { pub bits: Vec<u8>, pub len: u64, pub have_count: u64 = 0 }
 pub fn Bitfield.new(len: u64) -> Bitfield { Bitfield { bits: Vec.filled((len + 7) / 8, 0), len } }
 
 pub fn Bitfield.from_bytes(b: [u8], len: u64) -> Bitfield {
-    let bf = Bitfield.new(len)
-    let n = std.num.min(b.len(), bf.bits.len())
-    for i in 0..n { bf.bits[i] = b[i] }
+    let total = (len + 7) / 8
+    let raw = std.bytes.Bytes.with_capacity(total)
+    let n = std.num.min(b.len(), total)
+    raw.push_bytes(b[0..n])
+    if n < total { raw.resize(total, 0) }
+    let bits = std.bytes.Bytes.into_vec(move raw)
     // clear spare bits
-    if len % 8 != 0 && !bf.bits.is_empty() {
-        let last = bf.bits.len() - 1
+    if len % 8 != 0 && !bits.is_empty() {
+        let last = bits.len() - 1
         let keep = (0xff << (8 - (len % 8))) & 0xff
-        bf.bits[last] = bf.bits[last] & keep.to_u8()
+        bits[last] = bits[last] & keep.to_u8()
     }
     let count: u64 = 0
-    for byte in bf.bits { count += byte.popcount().to_u64() }
-    bf.have_count = count
-    move bf
+    for byte in bits { count += byte.popcount().to_u64() }
+    Bitfield { bits: move bits, len, have_count: count }
 }
 
 pub fn Bitfield.has(b: Bitfield, i: u64) -> bool {
