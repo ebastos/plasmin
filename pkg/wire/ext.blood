@@ -61,13 +61,14 @@ pub fn encode_meta_reject(piece: u64) -> Vec<u8> {
 }
 
 pub fn encode_meta_data(piece: u64, total: u64, data: [u8]) -> Vec<u8> {
-    let out = bencode.encode(.Dict([
+    let out = std.bytes.Bytes.with_capacity(64 + data.len())
+    bencode.encode_into(.Dict([
         bencode.entry("msg_type", .Int(1)),
         bencode.entry("piece", .Int(piece.to_i64())),
         bencode.entry("total_size", .Int(total.to_i64())),
-    ]))
-    for x in data { out.push(x) }
-    move out
+    ]), mut out)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn decode_meta(d: [u8]) -> MetaMsg fails { bencode.Error } {
