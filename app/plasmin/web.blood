@@ -162,7 +162,7 @@ priv fn handle_auth(s: std.sync.Shared<std.sync.Mutex<engine.Session>>, w: std.s
 priv fn api_app(mut st: engine.Session, method: str, f: Form) -> (http.Response, bool) {
     if method == "version" { return (http.Response.text(200, "v5.0.0"), false) }
     if method == "webapiVersion" { return (http.Response.text(200, "2.11.2"), false) }
-    if method == "buildInfo" { return (json("{\"qt\":\"none\",\"libtorrent\":\"plasmin-0.1.0\",\"boost\":\"none\",\"openssl\":\"blood-tls\",\"bitness\":64,\"app\":\"${engine.CLIENT_NAME}\"}"), false) }
+    if method == "buildInfo" { return (json("{\"qt\":\"none\",\"libtorrent\":\"plasmin-${engine.VERSION}\",\"boost\":\"none\",\"openssl\":\"blood-tls\",\"bitness\":64,\"app\":\"${engine.CLIENT_NAME}\"}"), false) }
     if method == "preferences" { return (json(std.json.encode(st.settings)), false) }
     if method == "setPreferences" {
         let res = apply_prefs(mut st, f.get_or("json", "{}"))

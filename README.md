@@ -15,6 +15,25 @@ blood build plasmin.main -o bin/plasmin
 tools/bench.sh                              # loopback speed test, see below
 ```
 
+## Versioning and releases
+
+`VERSION` is the single source of truth. `pkg/engine/version.blood` and the `version`
+field in `app/plasmin/package.blood` are generated/synchronized from it by
+`python3 tools/version.py sync`; `plasmin --version` and the Web API `buildInfo` report it.
+
+```sh
+python3 tools/version.py check              # verify version metadata
+tools/release.sh patch --dry-run            # preview: patch | minor | major | X.Y.Z
+tools/release.sh patch                      # test, bump, commit, tag, and push
+tools/build_release.sh --output dist        # build a local release archive
+```
+
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which verifies the tag,
+runs the checks, builds archives for macOS arm64, Linux x86-64, and Linux arm64, writes
+`SHA256SUMS.txt`, and creates the GitHub Release. Update `CHANGELOG.md` under
+`## [Unreleased]` before running `tools/release.sh`. A project-local agent skill with the
+same workflow is in `.agents/skills/plasmin-release/SKILL.md`.
+
 ## Use
 
 ```sh

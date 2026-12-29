@@ -1,6 +1,5 @@
 namespace engine
 
-pub const CLIENT_NAME: str = "Plasmin 0.1.0"
 pub const PEER_ID_PREFIX: str = "-PM0100-"
 
 /// Bounds on network-supplied peer sets so PEX/DHT floods cannot exhaust memory.

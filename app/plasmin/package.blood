@@ -1,5 +1,6 @@
 Package {
     name: "plasmin"
+    version: "0.1.0"
     entry: "plasmin.main"
     deps: [
         Dep { name: "bencode" }

@@ -285,3 +285,12 @@ test "cmd_create streams across multiple files and validates piece-size" {
         }
     }
 }
+
+test "version command and --version print the build version" {
+    assert version_line() == "plasmin ${engine.VERSION}\n"
+    assert version_line().contains(engine.VERSION)
+    let a = try parse_args(["version"])
+    assert a is .Ok(x) && x.cmd == "version"
+    let b = try parse_args(["--version"])
+    assert b is .Ok(x) && x.flag("version")
+}
