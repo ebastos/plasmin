@@ -89,7 +89,7 @@ Remote commands (talk to a running daemon, --url http://127.0.0.1:8080 [--user U
 pub fn version_line() -> str { "plasmin ${engine.VERSION}\n" }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.os.Libc, tls.Disabled, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let r = try {
             let a = parse_args(std.os.args())?
             dispatch(a)?
@@ -107,7 +107,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn dispatch(a: Args) -> u8 needs { std.sys.Poll, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+priv fn dispatch(a: Args) -> u8 needs { std.sys.Poll, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.os.Libc } fails { CliError } {
     let c = a.cmd
     if c == "version" || a.flag("version") || a.flag("v") { std.sys.Stdio.write_out(std.bytes.of_str(version_line())) ?? (); return 0 }
     if c == "" || c == "help" || a.flag("h") || a.flag("help") { std.sys.Stdio.write_out(std.bytes.of_str(USAGE)) ?? (); return 0 }

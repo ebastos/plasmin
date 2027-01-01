@@ -14,7 +14,7 @@ pub struct Accepted { pub raw: i32 }
 const DIAL_MAX: u64 = 48
 const DIAL_NS: u64 = 6_000_000_000
 
-priv fn close_socket(raw: i32) needs { std.sys.Net } {
+priv fn close_socket(raw: i32) needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     std.sys.Net.close_quiet(move fd)
 }
@@ -35,7 +35,7 @@ priv fn end_dial(s: std.sync.Shared<std.sync.Mutex<Session>>, h: Hello) {
     })
 }
 
-priv fn hand_over(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, raw: i32, h: Hello) needs { std.sys.Net } {
+priv fn hand_over(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, raw: i32, h: Hello) needs { std.sys.Net, std.os.Libc } {
     let sent = out.send(Dialed { raw, hello: h.clone() })
     if sent.is_err() {
         close_socket(raw)
@@ -46,7 +46,7 @@ priv fn hand_over(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sin
 /// Starts outgoing connections without waiting on any one of them and passes each to a peer
 /// worker once it is through. One thread and one readiness queue serve them all, so a peer
 /// that never answers costs neither a worker nor, at shutdown, its full timeout.
-pub fn dialer_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Dialed>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn dialer_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Dialed>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let slot = std.sync.IoSlot.new()
     let pending: Vec<Dial> = []
     dial_loop(s, out, mut slot, mut pending)
@@ -63,7 +63,7 @@ pub fn dialer_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out:
     std.sync.Sink.release(move out)
 }
 
-priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, mut slot: std.sync.IoSlot, mut pending: Vec<Dial>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sink<Dialed>, mut slot: std.sync.IoSlot, mut pending: Vec<Dial>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     while !is_shutdown(s) {
         while pending.len() < DIAL_MAX {
             let now = now_ns()
@@ -114,7 +114,7 @@ priv fn dial_loop(s: std.sync.Shared<std.sync.Mutex<Session>>, out: std.sync.Sin
 /// Runs outgoing peer connections. With `shared` the sockets arrive already connected from
 /// `dialer_worker`; without it (Windows, where the readiness queue is not used) each worker
 /// connects for itself and waits for the answer.
-pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, dials: std.sync.Channel<Dialed>, shared: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn outgoing_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, dials: std.sync.Channel<Dialed>, shared: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     while !is_shutdown(s) {
         if shared {
             let next = try dials.recv()
@@ -161,7 +161,7 @@ priv fn register_incoming(mut st: Session, info_hash: [u8], addr: std.sys.Socket
 
 /// Single acceptor waiting on `IoSlot(.Readable)` over `listener` (short sleep on Windows)
 /// and pushing accepted raw sockets into a bounded channel for `incoming_worker`s.
-pub fn acceptor_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Accepted>, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+pub fn acceptor_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move out: std.sync.Sink<Accepted>, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let use_poll = !(std.os.target() is .Windows)
     let slot = std.sync.IoSlot.new()
     let src = std.sync.WaitSource.none()
@@ -207,7 +207,7 @@ pub fn acceptor_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move ou
     std.sync.Sink.release(move out)
 }
 
-pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, accepts: std.sync.Channel<Accepted>) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn incoming_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move disk: std.sync.Sink<Finished>, accepts: std.sync.Channel<Accepted>) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     // One reusable IoSlot per incoming worker (instead of allocating/closing per connection)
     let slot = std.sync.IoSlot.new()
     while !is_shutdown(s) {

@@ -1,10 +1,11 @@
 Package {
     name: "engine"
+    ffi: Ffi {}
     deps: [
         Dep { name: "metainfo" }
         Dep { name: "wire" }
         Dep { name: "dht", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "storage", caps: [.Fs, .Env] }
+        Dep { name: "storage", caps: [.Fs, .Env], allow_ffi: true }
         Dep { name: "tracker", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

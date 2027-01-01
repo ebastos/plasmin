@@ -1,5 +1,6 @@
 Package {
     name: "storage"
+    ffi: Ffi {}
     deps: [Dep { name: "metainfo" }]
     test_deps: [Dep { name: "bencode" }]
 }

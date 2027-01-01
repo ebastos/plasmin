@@ -34,7 +34,7 @@ test "spans cross files" {
 }
 
 test "write read verify" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let files = std.sync.Shared.new_mutex(Files {})
@@ -89,7 +89,7 @@ test "first_file and parts skip padding files" {
 }
 
 test "writes refuse a symlink in place of a file, reads follow it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let files = std.sync.Shared.new_mutex(Files {})
@@ -114,7 +114,7 @@ test "writes refuse a symlink in place of a file, reads follow it" {
 }
 
 test "missing files read as zeros around the data that exists" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let files = std.sync.Shared.new_mutex(Files {})
@@ -138,7 +138,7 @@ test "missing files read as zeros around the data that exists" {
 }
 
 test "handles are reused, capped, and closed before a move" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let files = std.sync.Shared.new_mutex(Files { cap: 2 })
@@ -182,7 +182,7 @@ test "handles are reused, capped, and closed before a move" {
 }
 
 test "move_to puts every file back when one cannot be moved" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let files = std.sync.Shared.new_mutex(Files {})
@@ -236,7 +236,7 @@ priv fn three_file_info(data: [u8]) -> metainfo.Info fails { metainfo.Error } {
 }
 
 test "move_to rollback ignores pre-existing destination files for missing sources" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let data = std.bytes.of_str("abcdefgh")
@@ -282,7 +282,7 @@ priv layer FailWriteAt: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "copy_file and cross-fs move_to handle incomplete and empty files and clean partial dst" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         // shorter-than-declared file copied directly
@@ -333,7 +333,7 @@ test "copy_file and cross-fs move_to handle incomplete and empty files and clean
 }
 
 test "move_to ignores padding files on move and rollback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("plasmin")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let data = std.bytes.of_str("abcdefg")

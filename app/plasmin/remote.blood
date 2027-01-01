@@ -13,7 +13,7 @@ priv fn parse_addr(s: str) -> u32 {
     0x7f000001
 }
 
-pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.tasks.Tasks } fails { CliError } {
+pub fn cmd_daemon(a: Args) needs { std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { CliError } {
     let state = a.opt("state") ?? default_state_dir()
     std.sys.Fs.make_dir_all(state) catch { e => fail .Usage { msg: "$state: ${e.kind}" } }
     let st = engine.new_session(state)

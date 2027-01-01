@@ -82,7 +82,7 @@ pub fn url_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>) needs { http
 }
 
 /// Handles blocking storage maintenance off the manager loop: hash checks and file relocations.
-pub fn maintenance_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Fs } {
+pub fn maintenance_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>) needs { std.sys.Fs, std.os.Libc } {
     while !is_shutdown(s) {
         // 1. file moves (out of incomplete folder, or set_location)
         let mv = std.sync.Shared.with_mutex(s, { mut st => claim_move(mut st) })
@@ -112,7 +112,7 @@ pub fn maintenance_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move
 
 /// Closes the cached handles of `paths`, waiting up to about five seconds for workers still
 /// using them, so the files can be moved or deleted (an open handle blocks that on Windows).
-priv fn let_go(files: std.sync.Shared<std.sync.Mutex<storage.Files>>, paths: [str]) needs { std.sys.Fs } {
+priv fn let_go(files: std.sync.Shared<std.sync.Mutex<storage.Files>>, paths: [str]) needs { std.sys.Fs, std.os.Libc } {
     for _ in 0..1000 {
         if storage.release_paths(files, paths) == 0 { return }
         sleep_ms(5)
@@ -172,7 +172,7 @@ priv fn persist_now(s: std.sync.Shared<std.sync.Mutex<Session>>, dir: str, all: 
     }
 }
 
-pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, exit_when_done: bool) needs { std.sys.Fs, std.sys.Clock } {
+pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, exit_when_done: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let tick: u64 = 0
     let dir = std.sync.Shared.with_mutex(s, { st => st.state_dir.clone() })
     let last_manage = now_ns()
@@ -210,7 +210,7 @@ pub fn manager_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move fil
 }
 
 /// Runs the engine until `shutdown` is set. Opens the listening port and all workers.
-pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, options: RunOptions) needs { std.sys.Poll, std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(s: std.sync.Shared<std.sync.Mutex<Session>>, options: RunOptions) needs { std.sys.Poll, std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
     let cfg = std.sync.Shared.with_mutex(s, { mut st => apply_limits(mut st); st.outgoing_slots = options.peer_workers; st.dial_busy = 0; st.wait_slots = options.wait_slots; st.wait_used = 0; (st.settings.listen_port, st.state_dir.clone()) })
     let port = cfg.0
     let state_dir = cfg.1

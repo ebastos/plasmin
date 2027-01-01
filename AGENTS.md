@@ -1,6 +1,6 @@
 # Plasmin
 
-BitTorrent client written in Blood 0.0.26 with a CLI, background daemon, browser UI, and qBittorrent-compatible Web API v2.
+BitTorrent client written in Blood 0.0.30 with a CLI, background daemon, browser UI, and qBittorrent-compatible Web API v2.
 
 ## Commands
 
@@ -43,6 +43,11 @@ BitTorrent client written in Blood 0.0.26 with a CLI, background daemon, browser
 | --- | --- | --- |
 | Untrusted network peers (`known`, `failures`, `banned`, DHT) | Yes (keyed with `wire.AddrKey`) | — |
 | Trusted/local data (categories, `WebSync` snapshots) | — | Yes |
+
+### Blood 0.0.30 gates: raw descriptors and TLS
+
+- **Descriptor integers ↔ `std.os.Fd`** (`std.os.from_raw` / `into_raw`): `from_raw` now needs `std.os.Libc`. `pkg/storage` (shared `Files` handle cache passes descriptor numbers across workers) and `pkg/engine` (dialed/accepted sockets travel as `i32` through channels) declare `ffi: Ffi {}` in their `package.blood`; every function that converts or transitively calls one carries `needs { std.os.Libc }`. Dependents set `allow_ffi: true` on their `Dep` edge, and roots (`main` and tests) `provide { std.os.Libc }`. Keep new descriptor-number handoff in the existing helpers (`close_raw`, `close_socket`, `pin`/`unpin`) rather than spreading `from_raw`.
+- **HTTP client TLS:** `http.ClientFetch` needs `tls.Tls` (and `std.sys.TlsRoots`, provided by `std.sys.Host`). `app/plasmin/main.blood` provides `tls.Disabled` (cleartext-only, no FFI); HTTPS trackers and `.torrent` URLs still work through `tracker.http_fetch`'s `curl_get` fallback. `tls` is a direct `Dep` of `app/plasmin`, so no `Grant { via: ["http", "tls"] }` exists in `workspace.blood`.
 
 ## Workflows
 

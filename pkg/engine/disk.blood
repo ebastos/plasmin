@@ -20,7 +20,7 @@ pub fn assemble_blocks(len: u64, blocks: [Vec<u8>]) -> Vec<u8> {
 }
 
 /// Checks and writes finished pieces until the queue is closed and empty.
-pub fn disk_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, jobs: std.sync.Channel<Finished>) needs { std.sys.Fs, std.sys.Clock } {
+pub fn disk_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files: std.sync.Shared<std.sync.Mutex<storage.Files>>, jobs: std.sync.Channel<Finished>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     loop {
         let next = try jobs.recv()
         let .Ok(f) = move next else { break }
@@ -30,7 +30,7 @@ pub fn disk_worker(move s: std.sync.Shared<std.sync.Mutex<Session>>, move files:
     std.sync.Shared.release_mutex(move files)
 }
 
-priv fn store_piece(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move f: Finished) needs { std.sys.Fs, std.sys.Clock } {
+priv fn store_piece(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, move f: Finished) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let data = assemble_blocks(f.len, f.blocks)
     let ok = metainfo.sha1_eq(data, f.hash)
     if ok {

@@ -119,7 +119,7 @@ priv fn take_wait_slot(mut st: Session) -> bool {
 }
 
 /// Runs one peer connection to completion.
-pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { PeerError } {
     let on = std.sync.Shared.with_mutex(s, { mut st => take_wait_slot(mut st) })
     let w = Waiter { src: std.sync.WaitSource.none(), on }
     let slot = std.sync.IoSlot.new()
@@ -135,7 +135,7 @@ pub fn run_peer(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Sha
     if r is .Err(e) { fail e }
 }
 
-priv fn peer_session(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8], mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { PeerError } {
+priv fn peer_session(s: std.sync.Shared<std.sync.Mutex<Session>>, files: std.sync.Shared<std.sync.Mutex<storage.Files>>, disk: std.sync.Sink<Finished>, fd: std.os.Fd, hello: Hello, incoming: bool, pre: [u8], mut slot: std.sync.IoSlot, mut w: Waiter) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc } fails { PeerError } {
     let peer_id = std.sync.Shared.with_mutex(s, { st => st.peer_id.clone() })
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
     let buf = std.bytes.Bytes.new()

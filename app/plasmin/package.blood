@@ -1,13 +1,15 @@
 Package {
     name: "plasmin"
+    ffi: Ffi {}
     version: "0.1.0"
     entry: "plasmin.main"
     deps: [
         Dep { name: "bencode" }
         Dep { name: "metainfo" }
         Dep { name: "wire" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tracker", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env] }
+        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
