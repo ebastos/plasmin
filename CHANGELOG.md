@@ -5,6 +5,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.1.1] - 2027-01-01
+
 ### Changed
 
 - Upgraded to Blood 0.0.30 (was 0.0.26): workspace toolchain pin, `http`/`tls`/`schedule`
